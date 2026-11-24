@@ -41,9 +41,9 @@ function request(port, { method = "GET", path: p, headers = {}, body } = {}) {
   });
 }
 
-async function withHub(fn) {
+async function withHub(fn, extra = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-test-"));
-  const hub = await startHub({ home, copilotHome: home, appDbPath: null, tail: false, port: 0, writeHubInfo: false, runtimeTtlMs: 0, log: () => {} });
+  const hub = await startHub({ home, copilotHome: home, appDbPath: null, tail: false, port: 0, writeHubInfo: false, runtimeTtlMs: 0, log: () => {}, ...extra });
   const bearer = { Authorization: `Bearer ${hub.token}` };
   const browser = { Cookie: `agent_hub=${hub.token}`, Origin: `http://127.0.0.1:${hub.port}` };
   const state = async () => (await request(hub.port, { path: "/api/state", headers: bearer })).json;
@@ -298,6 +298,33 @@ test("flags: one click on an agent or a card; Flagged shows just those; pins fro
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("Open in Copilot: the hub opens ghapp://sessions/<id> only for a session id it knows", async () => {
+  const opened = [];
+  const known = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
+  const broken = "11111111-2222-4333-8444-555555555555";
+  const openLink = async (url) => {
+    if (url.endsWith(broken)) throw Object.assign(new Error("spawn rundll32.exe ENOENT"), { code: "ENOENT" });
+    opened.push(url);
+  };
+  await withHub(async ({ port, bearer, browser }) => {
+    await ingest(port, bearer, known, []);
+    await ingest(port, bearer, broken, []);
+    const open = (session_id, headers = browser) => request(port, { method: "POST", path: "/api/open-in-copilot", headers, body: { session_id } });
+    for (const bad of ["s1", "ghapp://sessions/x", `${known} & calc`, known.toUpperCase(), 42]) {
+      assert.equal((await open(bad)).status, 400, String(bad));
+    }
+    assert.equal((await open("00000000-0000-4000-8000-000000000000")).status, 404, "not a session the hub knows");
+    assert.equal((await open(known, { ...browser, Origin: "http://evil.example" })).status, 403);
+    assert.equal((await open(known, { Origin: browser.Origin })).status, 401);
+    const ok = await open(known);
+    assert.deepEqual([ok.status, ok.json.url], [200, `ghapp://sessions/${known}`]);
+    const failed = await open(broken);
+    assert.equal(failed.status, 502);
+    assert.match(failed.json.error, /ENOENT/);
+    assert.deepEqual(opened, [`ghapp://sessions/${known}`], "nothing else was launched");
+  }, { openLink });
 });
 
 test("a pending question puts its task in Needs you and the review queue until it completes", async () => {

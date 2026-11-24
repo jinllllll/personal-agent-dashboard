@@ -233,14 +233,28 @@
       fn(e);
     }
   };
+  // The app's browser canvas doesn't hand ghapp:// links to Windows, so the hub opens them for us. The href stays,
+  // and is followed as a fallback when the hub can't open it.
+  const GHAPP_SESSION = /^ghapp:\/\/sessions\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/;
+  async function openInApp(e, url) {
+    const m = GHAPP_SESSION.exec(url);
+    if (!m) return;
+    e.preventDefault();
+    const opened = await act(e.currentTarget, () => api("POST", "/api/open-in-copilot", { session_id: m[1] }), "Opened in the Copilot app");
+    if (!opened) window.location.href = url;
+  }
   function openInCopilot(sessionId, cls = "btn ghost", label = "Open in Copilot") {
     if (!sessionId) return null;
+    const url = `ghapp://sessions/${enc(sessionId)}`;
     return h("a", {
       class: cls,
-      href: `ghapp://sessions/${enc(sessionId)}`,
+      href: url,
       title: "Open this session in the GitHub Copilot app",
       "aria-label": label || "Open in Copilot",
-      onclick: (e) => e.stopPropagation(),
+      onclick: (e) => {
+        e.stopPropagation();
+        openInApp(e, url);
+      },
     }, icon("external"), label);
   }
   function emptyCard(title, text, ...actions) {
@@ -252,7 +266,15 @@
   const SAFE_URL = /^(https:\/\/|ghapp:\/\/)[^\s<>"']+$/;
   function link(url, text) {
     if (!SAFE_URL.test(url)) return document.createTextNode(text || url);
-    return h("a", { href: url, target: url.startsWith("https://") ? "_blank" : null, rel: "noopener noreferrer", onclick: (e) => e.stopPropagation() }, text || url);
+    return h("a", {
+      href: url,
+      target: url.startsWith("https://") ? "_blank" : null,
+      rel: "noopener noreferrer",
+      onclick: (e) => {
+        e.stopPropagation();
+        openInApp(e, url);
+      },
+    }, text || url);
   }
   const prLink = (p) => h("a", { class: "pr-chip", href: p.url, target: "_blank", rel: "noopener noreferrer", onclick: (e) => e.stopPropagation() },
     icon("pr"), prName(p.url), p.state ? h("span", { class: "muted" }, ` · ${String(p.state).toLowerCase()}`) : null);
@@ -1002,7 +1024,7 @@
 
   function noteAction(a, x, i) {
     const cls = i === 0 ? "btn sm primary" : "btn sm ghost";
-    if (x.type === "open_url") return h("a", { class: cls, href: x.url, target: x.url.startsWith("https://") ? "_blank" : null, rel: "noopener noreferrer" }, x.label);
+    if (x.type === "open_url") return h("a", { class: cls, href: x.url, target: x.url.startsWith("https://") ? "_blank" : null, rel: "noopener noreferrer", onclick: (e) => openInApp(e, x.url) }, x.label);
     if (x.type === "open_task") {
       return h("button", {
         class: cls,

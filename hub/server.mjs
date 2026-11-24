@@ -3,6 +3,7 @@ import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
+import { spawn } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { VERSION, DEFAULT_PORT, hubHome, copilotHome, loadOrCreateToken } from "./config.mjs";
 import { Store, LIVE_MS } from "./store.mjs";
@@ -21,6 +22,8 @@ const SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const AGENT_KEY_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const TASK_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,220}$/;
 const MESSAGE_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+// Copilot session ids are lowercase UUIDs; only those can be opened in the app.
+const COPILOT_SESSION_RE = MESSAGE_ID_RE;
 const LINK_RE = /^(https:\/\/|ghapp:\/\/)[^\s<>"']+$/;
 const MAX_MESSAGE_CHARS = 8000;
 const LOST_GRACE_MS = 10_000;
@@ -57,6 +60,25 @@ function safeEqual(a, b) {
   const ha = crypto.createHash("sha256").update(String(a)).digest();
   const hb = crypto.createHash("sha256").update(String(b)).digest();
   return crypto.timingSafeEqual(ha, hb);
+}
+
+/**
+ * Opens a URL with the handler the OS registered for its scheme (for ghapp://, the Copilot app), without a shell.
+ * Resolves once the handler process has started. Browser canvases don't hand custom-scheme links to Windows, so the
+ * dashboard asks the hub to do it.
+ */
+export function openWithSystem(url) {
+  const [cmd, args] = process.platform === "win32" ? ["rundll32.exe", ["url.dll,FileProtocolHandler", url]]
+    : process.platform === "darwin" ? ["open", [url]]
+    : ["xdg-open", [url]];
+  return new Promise((resolve, reject) => {
+    const child = spawn(cmd, args, { detached: true, stdio: "ignore", windowsHide: true, shell: false });
+    child.once("error", reject);
+    child.once("spawn", () => {
+      child.unref();
+      resolve();
+    });
+  });
 }
 
 function parseCookies(header) {
@@ -348,6 +370,7 @@ export async function startHub(options = {}) {
   // only: the runtime pid a 0.3.1+ sidecar reports, and the session's inuse.<pid>.lock files. (data.db's is_running
   // can't tell: it is 0 for loaded sessions that are idle.)
   const runtimeTtlMs = options.runtimeTtlMs ?? 5000;
+  const openLink = options.openLink ?? openWithSystem;
   const runtimeCache = new Map();
 
   function processAlive(pid) {
@@ -1039,6 +1062,20 @@ export async function startHub(options = {}) {
       await readJson(req, 1000);
       if (!sessionLive(id)) throw new HttpError(409, "This session isn't running, or its sidecar isn't connected, so there is nothing to stop from here.");
       return sendJson(res, 201, { ok: true, message: store.createMessage(id, "abort", null, null) });
+    }
+    if (req.method === "POST" && p === "/api/open-in-copilot") {
+      // The hub builds the link itself from a session id it knows; nothing else can be launched through here.
+      const body = await readJson(req, 1000);
+      const id = typeof body.session_id === "string" ? body.session_id : "";
+      if (!COPILOT_SESSION_RE.test(id)) fail("session_id must be a Copilot session id (a UUID)");
+      knownSession(id);
+      const link = `ghapp://sessions/${id}`;
+      try {
+        await openLink(link);
+      } catch (err) {
+        throw new HttpError(502, `Couldn't open the Copilot app (${err?.code || err?.message || err}).`);
+      }
+      return sendJson(res, 200, { ok: true, url: link });
     }
     if (req.method === "POST" && (m = p.match(/^\/api\/messages\/([^/]+)\/cancel$/))) {
       const result = store.cancel(idParam(m[1], MESSAGE_ID_RE));

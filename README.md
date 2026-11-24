@@ -456,6 +456,7 @@ The browser uses these with its cookie. Scripts can use the bearer token instead
 | `GET /api/state`, `GET /api/stream` (SSE `state` event) | The whole page model: `{ hub, settings, orchestrator, curator, sessions, model: { agents, tasks, review, scopes, schedule, usage, counts } }`. `scopes.today`, `week`, `flagged` and `all` each list `agents` (keys), `tasks` (card ids) and `moreNeeds`. |
 | `POST /api/sessions/{id}/messages` `{ text, mode: "immediate" \| "enqueue" }` | **Steer now** or **Queue** |
 | `POST /api/sessions/{id}/abort` | **Stop** the current turn (live sessions only) |
+| `POST /api/open-in-copilot` `{ session_id }` | **Open in Copilot**: the hub opens `ghapp://sessions/<id>` with the OS handler for the scheme. `400` unless `session_id` is a UUID, `404` unless the hub knows the session, `502` if the handler couldn't be started. |
 | `POST /api/messages/{id}/cancel` | Cancel a queued message |
 
 **Agents**
@@ -526,6 +527,9 @@ The `response` shape depends on `kind`:
 - **Contained auto-start:** auto-start only runs the `server.mjs` recorded at install time (an
   absolute path that must end in `server.mjs`). It respects the kill switch, uses a lock, and is
   throttled.
+- **Contained app links:** **Open in Copilot** only ever launches `ghapp://sessions/<id>`, which
+  the hub builds itself from a session id it knows. On Windows it runs
+  `rundll32.exe url.dll,FileProtocolHandler <link>` without a shell, like `Start-Process` would.
 
 ## Develop
 
@@ -578,7 +582,10 @@ npm test        # reducer, model, prompts and scopes, Project cards, auth/Origin
 - **"Steer now" is best effort.** It lands after any running tool call, and joins the queue if the
   turn ends first. If a sidecar dies mid-delivery, the message shows as *unconfirmed*; resend it
   yourself.
-- **"Open in Copilot" relies on the app's link.** It uses the app's `ghapp://sessions/<id>` deep
-  link, which works only where the Copilot app handles that scheme.
+- **"Open in Copilot" relies on the app's link.** The app's browser canvas doesn't pass
+  `ghapp://` links to Windows, so the button asks the hub to open the app's
+  `ghapp://sessions/<id>` deep link with the OS handler. That works only where the Copilot app
+  registered the `ghapp` scheme. If the hub can't open it, the page falls back to following the
+  link itself.
 - **Single local user.** There's one shared token per install, and cookies on `127.0.0.1` are
   shared across ports.
