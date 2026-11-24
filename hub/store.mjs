@@ -2,7 +2,7 @@ import { DatabaseSync } from "node:sqlite";
 import crypto from "node:crypto";
 import { newSessionState, applyEvent, activityLine } from "./reducer.mjs";
 
-export const LIVE_MS = 75_000;
+export const LIVE_MS = 90_000;
 const SEEN_LIMIT = 4000;
 const ACTIVITY_KEEP = 300;
 const PROMPT_TTL_MS = 24 * 3600_000;
@@ -187,12 +187,32 @@ export class Store {
     const wasLive = this.isLive(rec);
     const next = { ...(rec.sidecar || {}), lastSeen: Date.now() };
     if (Number.isInteger(info?.pid)) next.pid = info.pid;
+    // The runtime process that loaded the sidecar (reported since 0.3.1).
+    if (Number.isInteger(info?.ppid) && info.ppid > 4) {
+      next.ppid = info.ppid;
+      next.ppidSeen = next.lastSeen;
+    }
     if (typeof info?.version === "string") next.version = info.version.slice(0, 20);
     if (typeof info?.startedAt === "string") next.startedAt = info.startedAt.slice(0, 40);
     rec.sidecar = next;
     rec.source = "sidecar";
     this.dirty.add(id);
     if (!wasLive) this._emit(id);
+  }
+
+  /**
+   * Remembers that a runtime process of this session exited. A process seen dead never comes back, so if Windows
+   * later reuses its pid, the session's old lock file or sidecar must not make it look alive again.
+   */
+  noteDeadRuntime(id, pid) {
+    const rec = this.sessions.get(id);
+    if (!rec || !Number.isInteger(pid)) return;
+    const dead = (rec.flags.deadRuntimes ??= {});
+    if (dead[pid]) return;
+    dead[pid] = new Date().toISOString();
+    const keys = Object.keys(dead);
+    if (keys.length > 20) delete dead[keys[0]];
+    this.dirty.add(id);
   }
 
   /** Let a sidecar that vanished go stale after `graceMs` unless it reconnects first. */

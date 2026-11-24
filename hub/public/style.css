@@ -312,6 +312,8 @@ kbd { font: 11px var(--font); padding: 2px 6px; border-radius: 6px; background: 
 .tc-done .tc-title { color: var(--muted); font-weight: 500; }
 .done-at { display: inline-flex; align-items: center; gap: 4px; color: var(--muted); }
 .done-at .ic { width: 13px; height: 13px; color: var(--green); stroke-width: 2.4; }
+.tc-stopped { display: inline-flex; align-items: center; gap: 4px; color: var(--orange); font-weight: 600; }
+.tc-stopped .ic { width: 11px; height: 11px; }
 .tc-prs { display: flex; align-items: center; gap: 5px; font-size: 11px; color: var(--green); font-weight: 600; }
 .tc-prs .ic { width: 13px; height: 13px; }
 .tc-actions { display: flex; gap: 6px; margin-top: 2px; }

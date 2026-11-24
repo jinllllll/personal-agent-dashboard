@@ -90,12 +90,13 @@ function sidecarAtLeast(version, min = ANSWER_MIN_SIDECAR) {
 }
 
 /**
- * Why a pending request can't be answered from the dashboard, or null if it can:
- * "app-only" (permissions, URL or MCP forms), "offline" (no live sidecar) or "old-sidecar" (can't deliver answers).
+ * Why a pending request can't be answered from the dashboard, or null if it can: "app-only" (permissions, URL or
+ * MCP forms), "not-running" (its runtime is gone), "offline" (no live sidecar) or "old-sidecar" (can't deliver answers).
  */
 export function answerBlock(w, v) {
   if (!w?.requestId || !["question", "plan", "elicitation"].includes(w.kind)) return "app-only";
   if (w.kind === "elicitation" && (w.mode === "url" || w.source || !w.schema)) return "app-only";
+  if (v?.running === false) return "not-running";
   if (!v?.live) return "offline";
   if (v.sidecar && !sidecarAtLeast(v.sidecar.version)) return "old-sidecar";
   return null;
@@ -320,6 +321,7 @@ export function buildModel({ views, app, overlay = null, overrides = {}, outbox 
       column,
       state: v.state,
       live: !!v.live,
+      stopped: v.running === false,
       progressPct: v.todos?.total ? Math.round((v.todos.done / v.todos.total) * 100) : null,
       todo: v.todos?.total ? { done: v.todos.done, total: v.todos.total, current: v.todos.inProgress?.[0] ?? null } : null,
       startedAt: taskStart(v),
@@ -495,7 +497,7 @@ export function buildModel({ views, app, overlay = null, overrides = {}, outbox 
     if (t.column === "needs") {
       for (const n of t.needs) {
         const type = n.kind === "elicitation" && n.answerable ? "question" : n.kind;
-        items.push({ id: `${t.id}#${n.requestId}`, taskId: t.id, agentKey: t.agentKey, sessionId: t.sessionId, type, requestId: n.requestId, title: t.title, text: n.text, since: n.since, answerable: n.answerable, answerNote: n.answerNote });
+        items.push({ id: `${t.id}#${n.requestId}`, taskId: t.id, agentKey: t.agentKey, sessionId: t.sessionId, type, requestId: n.requestId, title: t.title, text: n.text, since: n.since, answerable: n.answerable, answerNote: n.answerNote, stopped: !!t.stopped });
       }
     } else if (t.column === "review" && t.result) {
       const type = t.result.failed ? "error" : t.result.prs.length ? "pr" : "result";

@@ -5,7 +5,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { VERSION, DEFAULT_PORT, hubHome, copilotHome, loadOrCreateToken } from "./config.mjs";
-import { Store } from "./store.mjs";
+import { Store, LIVE_MS } from "./store.mjs";
 import { emptyAppInfo, readAppDb, groupFor } from "./appdb.mjs";
 import { Tailer } from "./tail.mjs";
 import { STATE_PRIORITY, cut } from "./reducer.mjs";
@@ -342,6 +342,70 @@ export async function startHub(options = {}) {
     }
   }
 
+  // ---------- runtime liveness ----------
+  // A sidecar can outlive its session: when the app unloads a session without a shutdown event, the extension
+  // process may keep polling. So a session is live only while its runtime process exists too. The evidence is read
+  // only: the runtime pid a 0.3.1+ sidecar reports, and the session's inuse.<pid>.lock files. (data.db's is_running
+  // can't tell: it is 0 for loaded sessions that are idle.)
+  const runtimeTtlMs = options.runtimeTtlMs ?? 5000;
+  const runtimeCache = new Map();
+
+  function processAlive(pid) {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (err) {
+      return err?.code === "EPERM" ? true : err?.code === "ESRCH" ? false : null;
+    }
+  }
+
+  /** Whether a runtime pid of this session is alive. `since` is when the pid's lock was written, if known. */
+  function pidAlive(id, pid, since = 0) {
+    if (!Number.isInteger(pid) || pid <= 4) return null;
+    const deadAt = store.sessions.get(id)?.flags?.deadRuntimes?.[pid];
+    // Seen dead before, so a live process with this pid now is a reused number, unless the lock is newer.
+    if (deadAt && since <= ms(deadAt)) return false;
+    const alive = processAlive(pid);
+    if (alive === false) store.noteDeadRuntime(id, pid);
+    return alive;
+  }
+
+  function inuseLocks(id) {
+    const dir = path.join(cpHome, "session-state", id);
+    let names;
+    try {
+      names = fs.readdirSync(dir);
+    } catch {
+      return [];
+    }
+    const locks = [];
+    for (const name of names) {
+      const m = /^inuse\.(\d+)\.lock$/.exec(name);
+      if (!m) continue;
+      let mtime = 0;
+      try {
+        mtime = fs.statSync(path.join(dir, name)).mtimeMs;
+      } catch {}
+      locks.push({ pid: Number(m[1]), mtime });
+    }
+    return locks;
+  }
+
+  /** true while the session's runtime runs, false once it's gone, null without evidence either way. */
+  function runtimeAlive(id, now = Date.now()) {
+    const hit = runtimeCache.get(id);
+    if (hit && now - hit.at < runtimeTtlMs) return hit.alive;
+    const ppid = store.sessions.get(id)?.sidecar?.ppid;
+    const evidence = [ppid ? pidAlive(id, ppid) : null];
+    if (evidence[0] !== true) for (const lock of inuseLocks(id)) evidence.push(pidAlive(id, lock.pid, lock.mtime));
+    const alive = evidence.includes(true) ? true : evidence.includes(false) ? false : null;
+    runtimeCache.set(id, { alive, at: now });
+    return alive;
+  }
+
+  /** A session is live while its sidecar polls or reports, and its runtime hasn't gone away. */
+  const sessionLive = (id, now = Date.now()) => store.isLive(store.sessions.get(id), now) && runtimeAlive(id, now) !== false;
+
   // ---------- session views ----------
 
   // The app runs short-lived helper sessions inside ~/.copilot (e.g. canvas-catalog-probe); hide them.
@@ -388,32 +452,43 @@ export async function startHub(options = {}) {
     const s = rec.state;
     const a = app.sessions.get(id) || null;
     const ws = app.workspaceOf.get(id) || null;
-    const live = store.isLive(rec, now);
+    const heard = store.isLive(rec, now);
+    // With no runtime pid to check, a sidecar that went quiet without a shutdown went with its runtime.
+    const running = runtimeAlive(id, now) ?? (rec.sidecar && !heard ? false : null);
+    const stopped = running === false;
+    const live = heard && !stopped;
     const waiting = Object.entries(s.pending || {})
       .map(([requestId, p]) => ({ requestId, ...p }))
       .sort((x, y) => String(x.since).localeCompare(String(y.since)));
 
     let state = s.status;
     let note = null;
-    // A session the app reports as stopped can't still be waiting on you: its pending prompts died with its runtime.
-    if (!live && a?.isRunning === false) waiting.length = 0;
+    const oldest = now - cutoffDays() * DAY_MS;
+    if (stopped) {
+      // Prompts a stopped session left open still need the user (in the app), unless they're past the cutoff.
+      for (let i = waiting.length - 1; i >= 0; i--) if (ms(waiting[i].since) < oldest) waiting.splice(i, 1);
+    } else if (!live && a?.isRunning === false) {
+      // No live sidecar, and the app says no turn is in progress: nothing can still be waiting on you.
+      waiting.length = 0;
+    }
     if (state !== "offline" && waiting.length) state = "needs_input";
     if (!live) {
       const quietFor = now - (Date.parse(s.lastEventAt || "") || 0);
       const blockingTool = s.lastTool?.running ? WAITING_TOOLS[s.lastTool.name] : null;
-      if (a?.isRunning === false && (state === "working" || state === "needs_input")) {
-        state = "idle";
-        note = "not running";
-      } else if (state === "working" && blockingTool) {
+      if (state === "working" && blockingTool && (!stopped || ms(s.lastTool.at) >= oldest) && (stopped || a?.isRunning !== false)) {
         // user_input.requested is never written to events.jsonl; an unfinished ask_user call means the same thing.
         state = "needs_input";
         note = "inferred from log";
         waiting.push({ requestId: s.lastTool.callId, kind: blockingTool, text: s.lastTool.detail || "Waiting for your answer", since: s.lastTool.at, inferred: true });
+      } else if (state === "working" && (stopped || a?.isRunning === false)) {
+        // Its runtime is gone (often without a shutdown event), or the app says no turn is running.
+        state = "idle";
       } else if (state === "working" && s.lastType === "assistant.turn_end" && quietFor > QUIET_IDLE_MS) {
         // session.idle is never written to events.jsonl, so infer it from silence.
         state = "idle";
         note = "inferred from log";
       }
+      if (stopped) note = "not running";
     }
     const feed = live ? "live" : rec.source === "tail" || rec.sidecar || s.lastEventAt ? "log" : "none";
     const g = groupFor(id, app);
@@ -445,6 +520,7 @@ export async function startHub(options = {}) {
       context: a?.context ?? null,
       feed,
       live,
+      running,
       sidecar: rec.sidecar ? { pid: rec.sidecar.pid ?? null, version: rec.sidecar.version ?? null, lastSeen: rec.sidecar.lastSeen ?? null } : null,
       isCoordinator: app.coordinators.has(id),
       type: a?.type ?? null,
@@ -490,7 +566,7 @@ export async function startHub(options = {}) {
 
   function orchestratorView() {
     const id = orchestratorSessionId();
-    const base = { sessionId: id, name: orchestratorName(), title: id ? titleOf(id) : null, live: id ? store.isLive(store.sessions.get(id)) : false, ask: null };
+    const base = { sessionId: id, name: orchestratorName(), title: id ? titleOf(id) : null, live: id ? sessionLive(id) : false, ask: null };
     const ask = store.getSetting("orchestrator_last_ask");
     if (!id || !ask?.messageId) return base;
     const msg = store.getMessage(ask.messageId);
@@ -653,6 +729,7 @@ export async function startHub(options = {}) {
           branch: v.branch,
           cwd: v.cwd,
           live: v.live,
+          running: v.running,
         })),
     };
   }
@@ -672,7 +749,7 @@ export async function startHub(options = {}) {
     const now = Date.now();
     const ids = [];
     for (const id of visibleIds(now)) {
-      if (!store.isLive(store.sessions.get(id), now)) ids.push(id);
+      if (!sessionLive(id, now)) ids.push(id);
     }
     tailer.poll(ids);
   }
@@ -787,16 +864,30 @@ export async function startHub(options = {}) {
     const id = idParam(String(body.sessionId ?? ""));
     const events = Array.isArray(body.events) ? body.events.slice(0, 1000) : [];
     store.touchSidecar(id, body.sidecar);
+    if (Number.isInteger(body.sidecar?.ppid)) runtimeCache.delete(id);
     store.ingest(id, events, "sidecar");
     sendJson(res, 200, { ok: true });
   }
 
   function poll(req, res, url, id) {
     const pid = Number(url.searchParams.get("pid"));
+    const ppid = Number(url.searchParams.get("ppid"));
+    const reportsRuntime = Number.isInteger(ppid) && ppid > 4;
     const claimant = `pid:${Number.isInteger(pid) ? pid : "?"}`;
     const wait = Math.max(0, Math.min(Number(url.searchParams.get("wait")) || 0, 30_000));
-    store.touchSidecar(id, { pid: Number.isInteger(pid) ? pid : undefined });
-    const first = store.claim(id, claimant);
+    store.touchSidecar(id, { pid: Number.isInteger(pid) ? pid : undefined, ppid: reportsRuntime ? ppid : undefined });
+    if (reportsRuntime) runtimeCache.delete(id);
+    // Messages only go to a sidecar whose runtime is running. Sidecars before 0.3.1 don't say which runtime they
+    // belong to, so they get messages only while the session's runtime is up and no newer sidecar polls for it:
+    // an old sidecar that outlived its runtime would take the message and fail to deliver it.
+    const mayClaim = () => {
+      if (reportsRuntime) return pidAlive(id, ppid) !== false;
+      if (runtimeAlive(id) === false) return false;
+      const sc = store.sessions.get(id)?.sidecar;
+      return !(sc?.ppid && Date.now() - (sc.ppidSeen || 0) < LIVE_MS && pidAlive(id, sc.ppid) === true);
+    };
+    const claim = () => (mayClaim() ? store.claim(id, claimant) : []);
+    const first = claim();
     if (first.length || wait === 0) return sendJson(res, 200, { messages: first });
 
     const rec = store.ensure(id);
@@ -822,7 +913,7 @@ export async function startHub(options = {}) {
     timer = setTimeout(() => finish([]), wait);
     unsubscribe = store.addWaiter(id, () => {
       if (res.destroyed) return finish(null);
-      const messages = store.claim(id, claimant);
+      const messages = claim();
       if (messages.length) finish(messages);
     });
     res.on("close", () => finish(null));
@@ -898,7 +989,7 @@ export async function startHub(options = {}) {
       const id = idParam(m[1]);
       knownSession(id);
       await readJson(req, 1000);
-      if (!store.isLive(store.sessions.get(id))) throw new HttpError(409, "This session's sidecar isn't connected, so there is nothing to stop from here.");
+      if (!sessionLive(id)) throw new HttpError(409, "This session isn't running, or its sidecar isn't connected, so there is nothing to stop from here.");
       return sendJson(res, 201, { ok: true, message: store.createMessage(id, "abort", null, null) });
     }
     if (req.method === "POST" && (m = p.match(/^\/api\/messages\/([^/]+)\/cancel$/))) {
@@ -982,7 +1073,7 @@ export async function startHub(options = {}) {
         prompt = `New task from the Agent Hub dashboard${repo ? ` (repository: ${repo})` : ""}:\n\n${text}`;
       }
       const message = queuePrompt(target, prompt);
-      return sendJson(res, 201, { ok: true, message, target: { sessionId: target, title: titleOf(target), live: store.isLive(store.sessions.get(target)) } });
+      return sendJson(res, 201, { ok: true, message, target: { sessionId: target, title: titleOf(target), live: sessionLive(target) } });
     }
     if (req.method === "GET" && (m = p.match(/^\/api\/tasks\/([^/]+)$/))) {
       const task = findTask(idParam(m[1], TASK_ID_RE));
@@ -1049,6 +1140,7 @@ export async function startHub(options = {}) {
       knownSession(sessionId);
       // Build the view fresh: liveness and the pending request must be current when deciding to deliver an answer.
       const view = buildView(sessionId);
+      if (view.running === false) throw new HttpError(409, "This session isn't running any more, so it can only be picked up in the Copilot app.");
       if (!view.live) throw new HttpError(409, "This session's sidecar isn't connected. Answer it in the Copilot app.");
       const w = view.waiting.find((x) => x.requestId === requestId);
       if (!w) throw new HttpError(409, "This request is no longer pending.");

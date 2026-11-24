@@ -22,7 +22,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-const VERSION = "0.3.0";
+const VERSION = "0.3.1";
 const HOME = process.env.AGENT_HUB_HOME || path.join(os.homedir(), ".agent-hub");
 const FILES = {
   token: path.join(HOME, "token"),
@@ -279,7 +279,24 @@ async function ensureHub(reason) {
 
 const session = await joinSession();
 sessionId = session.sessionId;
-const sidecar = { pid: process.pid, version: VERSION, startedAt };
+// The runtime process that loaded this extension. The hub uses it to tell a live session from a sidecar that
+// outlived its runtime.
+const runtimePid = Number.isInteger(process.ppid) && process.ppid > 4 ? process.ppid : null;
+const sidecar = { pid: process.pid, ppid: runtimePid ?? undefined, version: VERSION, startedAt };
+
+// When the app unloads a session without stopping its extensions, this process would otherwise keep polling the
+// hub for a session it can no longer reach. Exit once the runtime is gone.
+if (runtimePid) {
+  setInterval(() => {
+    try {
+      process.kill(runtimePid, 0);
+    } catch (err) {
+      if (err?.code !== "ESRCH") return;
+      log(`runtime ${runtimePid} is gone; exiting`);
+      process.exit(0);
+    }
+  }, 10_000).unref?.();
+}
 
 // ---------- event forwarding ----------
 
@@ -736,7 +753,7 @@ async function pollLoop() {
         await sleep(jitter(backoff));
         continue;
       }
-      const url = `${hub.base}/api/outbox/${encodeURIComponent(sessionId)}?wait=${POLL_WAIT_MS}&pid=${process.pid}`;
+      const url = `${hub.base}/api/outbox/${encodeURIComponent(sessionId)}?wait=${POLL_WAIT_MS}&pid=${process.pid}${runtimePid ? `&ppid=${runtimePid}` : ""}`;
       const started = Date.now();
       const res = await fetch(url, { headers: { Authorization: `Bearer ${hub.token}` }, signal: AbortSignal.timeout(POLL_WAIT_MS + 10_000) });
       if (!res.ok) {

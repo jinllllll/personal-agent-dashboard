@@ -1,6 +1,6 @@
 {
   "name": "agent-hub",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "private": true,
   "description": "Local dashboard that tracks GitHub Copilot app sessions as an AI team and lets you review and steer them (POC)",
   "type": "module",

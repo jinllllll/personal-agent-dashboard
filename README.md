@@ -62,6 +62,9 @@ flowchart LR
   - Reports the session's open questions, forms and plans from the runtime's UI snapshot.
   - Delivers dashboard messages and answers addressed to its own session.
   - Starts the hub if the hub isn't running.
+
+  From 0.3.1, it also tells the hub which runtime process it belongs to, and exits within about
+  10 seconds if that process is gone.
 - **The hub** (`hub/server.mjs`) is a dependency-free Node server. It keeps state in SQLite
   (`node:sqlite`), builds the agent and task model (`hub/model.mjs`), streams it to the browser
   over Server-Sent Events, and serves the dashboard.
@@ -105,6 +108,32 @@ back if it needs you.
 **Precedence:** your overrides win over the curator overlay, which wins over the automatic
 baseline. Live signals always win over a curated snapshot. A pending question still puts the task
 in **Needs you**, whatever the curator wrote.
+
+### Live sessions
+
+A session is **live** only while both of these hold:
+
+- **Its sidecar is in touch.** It has polled or reported within the last 90 seconds, or has a
+  long-poll open. Sidecars poll about every 30 seconds.
+- **Its runtime is still running.** The hub checks the runtime's process, read-only, and caches
+  the result for 5 seconds. It learns the pid from the sidecar (0.3.1 and later) and from the
+  runtime's `inuse.<pid>.lock` files in `~/.copilot/session-state/<id>/`. Windows reuses pids, so
+  a pid once seen dead stays dead for that session, unless a newer lock file names it again.
+
+The app can unload a session without a shutdown event, and sidecars before 0.3.1 keep running
+after their runtime is gone. A session is **not running** when the hub finds its runtime gone, or
+when its sidecar went quiet without a shutdown and there's no runtime pid to check. Then:
+
+- A task that was **Working** leaves the Working column, and its agent card stops saying Working.
+- A **Needs you** item stays, marked **not running**, and offers only **Open in Copilot**. Prompts
+  older than the cutoff are dropped.
+- **Review** and **Done** tasks don't change.
+- Answers and **Stop** are refused. Messages wait for the session's next run. A sidecar whose
+  runtime is gone can't take them, and while a 0.3.1 sidecar serves the session, older sidecars
+  can't either.
+
+The app's `is_running` flag in `data.db` doesn't decide liveness, because it's 0 for sessions that
+are loaded but idle.
 
 ## Run it
 
@@ -177,8 +206,8 @@ sidecar resolves them through the SDK's `session.rpc.ui.handlePendingUserInput`,
 
 - **One answer per click:** an answer is sent only when you click for that exact request, and the
   hub accepts one answer per request. Answers expire if they aren't delivered within 10 minutes.
-- **Live sessions only:** the session's sidecar must be connected, and the request must still be
-  pending.
+- **Live sessions only:** the session's runtime must be running and its sidecar connected (see
+  [Live sessions](#live-sessions)), and the request must still be pending.
 - **No faked authority:** answers carry no `decisionContext`, so the runtime decides how much
   authority they have.
 - **Some prompts stay in the app.** **Permission requests** and repository trust are the last
@@ -222,7 +251,7 @@ Returns a compact snapshot for an LLM. Fields are snake_case, and timestamps are
 ```jsonc
 {
   "generated_at": "2026-11-24T00:10:00.000Z",
-  "hub": { "version": "0.3.0", "item_cutoff_days": 3 },
+  "hub": { "version": "0.3.1", "item_cutoff_days": 3 },
   "curator": { "curator_session_id": "…", "overlay_generated_at": "…" | null, "overlay_received_at": "…" | null },
   "orchestrator_session_id": "…" | null,
   "allowed": {
@@ -262,7 +291,9 @@ Returns a compact snapshot for an LLM. Fields are snake_case, and timestamps are
     "state": "…", "waiting_for": "question" | "plan" | "elicitation" | "permission" | null, "question": "…" | null,
     "intent": "…" | null, "latest_summary": "…" | null,
     "todos": { "done": 3, "total": 5, "in_progress": ["…"], "blocked": [] } | null,
-    "last_event_at": "…", "repo": "…" | null, "branch": "…" | null, "cwd": "…" | null, "live": true
+    "last_event_at": "…", "repo": "…" | null, "branch": "…" | null, "cwd": "…" | null,
+    "live": true,                             // sidecar in touch and runtime running
+    "running": true | false | null            // false once its runtime is gone (see Live sessions); null when unknown
   }]
 }
 ```
@@ -382,7 +413,7 @@ The browser uses these with its cookie. Scripts can use the bearer token instead
 
 | Endpoint | What it does |
 | --- | --- |
-| `POST /api/answers` `{ session_id, request_id, kind, response }` | Answers a pending prompt (shapes below). Permissions get `403`. |
+| `POST /api/answers` `{ session_id, request_id, kind, response }` | Answers a pending prompt (shapes below). Permissions get `403`, and sessions that aren't running get `409`. |
 | `POST /api/orchestrator/ask` `{ text }` | **Ask anything**. The reply appears in `state.orchestrator.ask.reply`. |
 
 The `response` shape depends on `kind`:
@@ -431,7 +462,7 @@ The `response` shape depends on `kind`:
 ## Develop
 
 ```powershell
-npm test        # reducer, model, auth/Origin/Host checks, outbox, answers, review, curator API
+npm test        # reducer, model, auth/Origin/Host checks, outbox, liveness, answers, review, curator API
 ```
 
 | Path | Purpose |
@@ -461,8 +492,12 @@ npm test        # reducer, model, auth/Origin/Host checks, outbox, answers, revi
 - **Status for "log only" sessions is approximate.** Idle is inferred from silence and questions
   from an unfinished `ask_user` call, because neither is written to `events.jsonl`. Sessions
   without a live sidecar can't be answered from the dashboard.
-- **Pending prompts in stopped sessions are dropped.** If the app reports a session as not
-  running, its old prompts no longer count as **Needs you**.
+- **"Not running" is detected, not reported.** The app doesn't always send a shutdown event, so
+  the hub notices a stopped session from its runtime process within seconds. A session with neither
+  a lock file nor a 0.3.1 sidecar is judged by its sidecar's 90-second heartbeat alone.
+- **Old sidecars outlive their sessions.** Sidecars before 0.3.1 keep running and polling after
+  their session is unloaded, until the app restarts. The hub ignores them once their runtime is
+  gone.
 - **The backfill relies on internal app files.** `data.db` and `events.jsonl` are undocumented and
   can change between app versions. The hub tolerates missing tables and columns.
 - **"Steer now" is best effort.** It lands after any running tool call, and joins the queue if the

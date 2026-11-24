@@ -823,7 +823,8 @@
     if (t.column === "queued") right = t.startsAt ? `Starts ${timeLabel(t.startsAt)}` : "Requested";
     else if (t.column === "working") right = t.progressPct != null ? h("b", {}, `${t.progressPct}%`) : null;
     else if (t.column === "review") right = `Ready ${agoText(t.readyAt)}`;
-    else if (t.column === "needs") right = `${NEED_LABEL[need?.kind] || "Needs you"} · ${ago(need?.since)}`;
+    else if (t.column === "needs") right = t.stopped ? h("span", { class: "tc-stopped", title: "Its session isn't running any more" }, icon("stop"), `Not running · ${ago(need?.since)}`)
+      : `${NEED_LABEL[need?.kind] || "Needs you"} · ${ago(need?.since)}`;
     else right = h("span", { class: "done-at" }, icon("check"), timeLabel(t.doneAt));
     const line = t.column === "needs" ? need?.text : t.column === "working" || t.column === "queued" ? t.oneLiner : null;
     return h("div", {
@@ -850,6 +851,8 @@
     };
     const review = h("button", { class: "btn sm soft", onclick: stop(() => go(reviewHref(id))) }, "Review");
     if (isSent(id)) return h("div", { class: "tc-actions" }, h("span", { class: "sent-note" }, icon("check"), "Answer sent"));
+    // A session that stopped can only be picked up in the app.
+    if (t.stopped) return h("div", { class: "tc-actions" }, openInCopilot(t.sessionId, "btn sm primary", "Open in Copilot"));
     if (n.kind === "plan" && n.answerable) {
       return h("div", { class: "tc-actions" }, h("button", { class: "btn sm primary", onclick: stop((e) => approvePlan(t, n, e.currentTarget)) }, "Approve"), review);
     }
@@ -1226,7 +1229,7 @@
     const a = D.agents.get(i.agentKey);
     return h("a", { class: `rq-item${sel?.id === i.id ? " on" : ""}${isBlocking(i) ? " blocking" : ""}`, href: reviewHref(i.id) },
       avatar(a, "sm"),
-      h("div", { class: "rq-body" }, h("div", { class: "rq-title" }, i.title), h("div", { class: "rq-sub" }, `${a?.name || "Agent"} · ${TYPE_LABEL[i.type] || i.type}`)),
+      h("div", { class: "rq-body" }, h("div", { class: "rq-title" }, i.title), h("div", { class: "rq-sub" }, `${a?.name || "Agent"} · ${TYPE_LABEL[i.type] || i.type}${i.stopped ? " · not running" : ""}`)),
       isSent(i.id) ? pill("blue", "Sent") : h("span", { class: "rq-age" }, ago(i.since)));
   }
 
@@ -1285,6 +1288,7 @@
     offline: "This session's sidecar isn't connected, so it can only be answered in the Copilot app.",
     "old-sidecar": "This session runs an older Agent Hub sidecar that can't deliver answers yet. Answer it in the Copilot app; the sidecar updates when the session restarts.",
     "app-only": "This request can only be answered in the Copilot app.",
+    "not-running": "This session isn't running any more, so it can only be picked up in the Copilot app.",
   };
   function offlineCallout(i) {
     return h("div", { class: "callout t-orange" }, icon("alert"),
@@ -1968,7 +1972,7 @@
       h("div", { class: "pop-head" }, h("b", {}, "Needs you"), h("span", { class: "muted small" }, items.length ? plural(items.length, "item") : "")),
       items.length ? h("div", { class: "pop-list" }, items.slice(0, 8).map((i) => h("a", { class: "pop-item", href: reviewHref(i.id), onclick: () => closeBell() },
         avatar(D.agents.get(i.agentKey), "sm"),
-        h("div", { class: "rq-body" }, h("div", { class: "rq-title" }, i.title), h("div", { class: "pop-text" }, `${TYPE_LABEL[i.type]}: ${cut(i.text, 140)}`)),
+        h("div", { class: "rq-body" }, h("div", { class: "rq-title" }, i.title), h("div", { class: "pop-text" }, `${TYPE_LABEL[i.type]}${i.stopped ? " · not running" : ""}: ${cut(i.text, 140)}`)),
         h("span", { class: "rq-age" }, ago(i.since)))))
         : h("div", { class: "pop-empty" }, icon("checks"), h("span", {}, "Nothing needs you right now.")),
       h("a", { class: "pop-foot", href: "#/review", onclick: () => closeBell() }, "Open the review queue", icon("forward")));

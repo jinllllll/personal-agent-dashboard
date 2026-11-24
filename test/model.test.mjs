@@ -151,6 +151,7 @@ test("only questions, plans and plain forms are answerable from the dashboard, a
   assert.equal(answerable({ kind: "question", requestId: "q" }, { live: false }), false);
   assert.equal(answerBlock({ kind: "question", requestId: "q" }, { live: true, sidecar: { version: "0.1.0" } }), "old-sidecar");
   assert.equal(answerBlock({ kind: "question", requestId: "q" }, { live: true, sidecar: { version: "0.10.0" } }), null);
+  assert.equal(answerBlock({ kind: "question", requestId: "q" }, { live: false, running: false }), "not-running");
   assert.equal(answerable({ kind: "plan", requestId: "p" }, live), true);
   assert.equal(answerable({ kind: "elicitation", requestId: "e", mode: "url", schema: {} }, live), false);
   assert.equal(answerable({ kind: "elicitation", requestId: "e", mode: "form", source: "some-mcp", schema: {} }, live), false);

@@ -4,6 +4,7 @@ import http from "node:http";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { spawnSync } from "node:child_process";
 import { startHub } from "../hub/server.mjs";
 
 function request(port, { method = "GET", path: p, headers = {}, body } = {}) {
@@ -41,7 +42,7 @@ function request(port, { method = "GET", path: p, headers = {}, body } = {}) {
 
 async function withHub(fn) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-test-"));
-  const hub = await startHub({ home, copilotHome: home, appDbPath: null, tail: false, port: 0, writeHubInfo: false, log: () => {} });
+  const hub = await startHub({ home, copilotHome: home, appDbPath: null, tail: false, port: 0, writeHubInfo: false, runtimeTtlMs: 0, log: () => {} });
   const bearer = { Authorization: `Bearer ${hub.token}` };
   const browser = { Cookie: `agent_hub=${hub.token}`, Origin: `http://127.0.0.1:${hub.port}` };
   const state = async () => (await request(hub.port, { path: "/api/state", headers: bearer })).json;
@@ -59,6 +60,17 @@ const ingest = (port, bearer, sessionId, events, version = "0.3.0") =>
 const ts = () => new Date().toISOString();
 let seq = 0;
 const e = (type, data = {}) => ({ id: `e${++seq}`, type, timestamp: ts(), data });
+
+// A pid that just exited, standing in for a session runtime that went away.
+const deadPid = () => spawnSync(process.execPath, ["-e", ""]).pid;
+// The runtime's inuse.<pid>.lock in the session's state folder, as the Copilot runtime writes it.
+function inuseLock(home, id, pid, mtime = null) {
+  const dir = path.join(home, "session-state", id);
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, `inuse.${pid}.lock`);
+  fs.writeFileSync(file, String(pid));
+  if (mtime) fs.utimesSync(file, mtime, mtime);
+}
 
 test("rejects missing tokens, foreign Hosts and cross-origin browser writes", async () => {
   await withHub(async ({ port, bearer, browser }) => {
@@ -160,6 +172,70 @@ test("a sidecar that drops its long-poll goes stale after a short grace period",
   });
 });
 
+test("a sidecar that outlives its runtime doesn't keep the session live or working; its question stays, marked not running", async () => {
+  await withHub(async ({ home, port, bearer, browser, state }) => {
+    const gone = deadPid();
+    inuseLock(home, "w", gone);
+    inuseLock(home, "q", gone);
+    // Both sidecars still report in, as orphaned sidecars do, but no shutdown event ever came.
+    await ingest(port, bearer, "w", [e("user.message", { content: "build it" }), e("assistant.turn_start", { turnId: "1" })]);
+    await ingest(port, bearer, "q", [e("assistant.turn_start", { turnId: "1" }), e("user_input.requested", { requestId: "q1", question: "Ship it?" })]);
+    const s = await state();
+    const session = (id) => s.sessions.find((x) => x.id === id);
+    const task = (id) => s.model.tasks.find((t) => t.id === id);
+    assert.deepEqual([session("w").live, session("w").state, task("w").column], [false, "idle", "done"]);
+    assert.deepEqual([session("q").live, task("q").column, task("q").stopped], [false, "needs", true]);
+    assert.deepEqual(s.model.review.items.map((i) => [i.requestId, i.answerable, i.answerNote, i.stopped]), [["q1", false, "not-running", true]]);
+    assert.deepEqual([s.model.counts.working, s.hub.liveSidecars], [0, 0]);
+    assert.equal(s.model.agents.find((a) => a.key === "other").status, "needs");
+    const answer = await request(port, { method: "POST", path: "/api/answers", headers: browser, body: { session_id: "q", request_id: "q1", kind: "question", response: { answer: "yes" } } });
+    assert.equal(answer.status, 409);
+    assert.match(answer.json.error, /isn't running/);
+  });
+});
+
+test("a sidecar that goes quiet without a shutdown, with no runtime pid to check, leaves its session not running", async () => {
+  await withHub(async ({ hub, port, bearer, state }) => {
+    await ingest(port, bearer, "w", [e("assistant.turn_start", { turnId: "1" })]);
+    await ingest(port, bearer, "q", [e("assistant.turn_start", { turnId: "1" }), e("user_input.requested", { requestId: "q1", question: "Ship it?" })]);
+    for (const id of ["w", "q"]) hub.store.sessions.get(id).sidecar.lastSeen = 0;
+    const context = (await request(port, { path: "/api/curator/context", headers: bearer })).json;
+    const brief = (id) => context.sessions.filter((x) => x.id === id).map((x) => [x.state, x.live, x.running])[0];
+    assert.deepEqual([brief("w"), brief("q")], [["idle", false, false], ["needs_input", false, false]]);
+    const tasks = (await state()).model.tasks;
+    assert.deepEqual(["w", "q"].map((id) => tasks.find((t) => t.id === id)).map((t) => [t.column, t.stopped]), [["done", true], ["needs", true]]);
+  });
+});
+
+test("messages wait for a running runtime: an orphaned sidecar can't take them, the session's new sidecar can", async () => {
+  await withHub(async ({ home, port, bearer, browser }) => {
+    inuseLock(home, "s1", deadPid());
+    await ingest(port, bearer, "s1", [e("user.message", { content: "hi" })]);
+    const send = (text) => request(port, { method: "POST", path: "/api/sessions/s1/messages", headers: browser, body: { text, mode: "enqueue" } });
+    const poll = (query) => request(port, { path: `/api/outbox/s1?wait=0&${query}`, headers: bearer }).then((r) => r.json.messages.map((m) => m.text));
+    await send("first");
+    assert.deepEqual(await poll("pid=42"), [], "the old sidecar's runtime is gone");
+    // The session is opened again: a new runtime, and a 0.3.1 sidecar that says which runtime it belongs to.
+    inuseLock(home, "s1", process.pid);
+    assert.deepEqual(await poll(`pid=43&ppid=${process.pid}`), ["first"]);
+    await send("second");
+    assert.deepEqual(await poll("pid=42"), [], "an older sidecar can't take messages while a newer one serves the session");
+    assert.deepEqual(await poll(`pid=43&ppid=${process.pid}`), ["second"]);
+  });
+});
+
+test("a runtime pid seen dead stays dead, even if Windows reuses the number", async () => {
+  await withHub(async ({ hub, home, port, bearer, state }) => {
+    // The lock predates the death, so a live process with that pid now is a different process.
+    inuseLock(home, "r", process.pid, new Date(Date.now() - 60_000));
+    await ingest(port, bearer, "r", []);
+    hub.store.noteDeadRuntime("r", process.pid);
+    await ingest(port, bearer, "r", [e("assistant.turn_start", { turnId: "1" })]);
+    const r = (await state()).sessions.find((x) => x.id === "r");
+    assert.deepEqual([r.live, r.state], [false, "idle"]);
+  });
+});
+
 test("a pending question puts its task in Needs you and the review queue until it completes", async () => {
   await withHub(async ({ port, bearer, state }) => {
     await ingest(port, bearer, "s1", [e("assistant.turn_start", { turnId: "1" }), e("user_input.requested", { requestId: "q1", question: "Ship it?" })]);
@@ -176,7 +252,7 @@ test("a pending question puts its task in Needs you and the review queue until i
 });
 
 test("dashboard answers: validated against the request, delivered once, never for permissions or offline sessions", async () => {
-  await withHub(async ({ hub, port, bearer, browser, state }) => {
+  await withHub(async ({ hub, home, port, bearer, browser, state }) => {
     await ingest(port, bearer, "s1", [
       e("assistant.turn_start", { turnId: "1" }),
       e("user_input.requested", { requestId: "q1", question: "Pick one", choices: ["a", "b"], allowFreeform: false }),
@@ -205,6 +281,8 @@ test("dashboard answers: validated against the request, delivered once, never fo
     assert.deepEqual((await state()).model.review.reviewedToday.map((r) => r.resolution), ["Answered: a"]);
 
     await ingest(port, bearer, "s2", [e("user_input.requested", { requestId: "q2", question: "Still there?" })]);
+    // The runtime still runs, but its sidecar went quiet.
+    inuseLock(home, "s2", process.pid);
     hub.store.sessions.get("s2").sidecar.lastSeen = 0;
     const offline = await answer({ session_id: "s2", request_id: "q2", kind: "question", response: { answer: "yes" } });
     assert.equal(offline.status, 409);
