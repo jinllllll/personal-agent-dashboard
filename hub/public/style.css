@@ -122,17 +122,18 @@ code { font: 12px var(--mono); background: var(--card-2); border: 1px solid var(
 .t-slate { --tc: var(--slate); --tb: var(--slate-bg); }
 .t-indigo { --tc: var(--indigo); --tb: var(--indigo-bg); }
 
-/* agent colours (round gradient icons) */
-.c-green { --c1: #64d98e; --c2: #1aa452; }
-.c-purple { --c1: #ad90ff; --c2: #6c3ef0; }
-.c-orange { --c1: #ffa865; --c2: #f0680d; }
-.c-slate { --c1: #a0a7b3; --c2: #4d5462; }
-.c-blue { --c1: #74a1ff; --c2: #2b5ff0; }
-.c-yellow { --c1: #ffd768; --c2: #e9a508; }
-.c-pink { --c1: #ff95c6; --c2: #dc327b; }
-.c-teal { --c1: #57dbc8; --c2: #0e9786; }
-.c-red { --c1: #ff8f86; --c2: #dd2f2a; }
-.c-indigo { --c1: #9693ff; --c2: #4840de; }
+/* agent colours: --c is the flat icon colour (white glyph at least 3:1, and 3:1 against the dark card);
+   --c1/--c2 tint the usage bars */
+.c-green { --c: #1c9a52; --c1: #64d98e; --c2: #1aa452; }
+.c-purple { --c: #7650f0; --c1: #ad90ff; --c2: #6c3ef0; }
+.c-orange { --c: #e45f12; --c1: #ffa865; --c2: #f0680d; }
+.c-slate { --c: #626b7c; --c1: #a0a7b3; --c2: #4d5462; }
+.c-blue { --c: #3a6cf4; --c1: #74a1ff; --c2: #2b5ff0; }
+.c-yellow { --c: #c08400; --c1: #ffd768; --c2: #e9a508; }
+.c-pink { --c: #db3a80; --c1: #ff95c6; --c2: #dc327b; }
+.c-teal { --c: #0d9488; --c1: #57dbc8; --c2: #0e9786; }
+.c-red { --c: #de3c36; --c1: #ff8f86; --c2: #dd2f2a; }
+.c-indigo { --c: #5650e8; --c1: #9693ff; --c2: #4840de; }
 
 /* ---------- atoms ---------- */
 .pill {
@@ -144,9 +145,7 @@ code { font: 12px var(--mono); background: var(--card-2); border: 1px solid var(
 .bar { height: 4px; border-radius: 4px; background: var(--line); overflow: hidden; }
 .bar-fill { display: block; height: 100%; border-radius: inherit; background: var(--tc); transition: width 0.4s ease; }
 .av {
-  display: inline-grid; place-items: center; flex: none; border-radius: 50%; color: #fff;
-  background: radial-gradient(circle at 32% 24%, var(--c1), var(--c2) 78%);
-  box-shadow: inset 0 -2px 5px rgba(0, 0, 0, 0.12), 0 3px 8px color-mix(in srgb, var(--c2) 30%, transparent);
+  display: inline-grid; place-items: center; flex: none; border-radius: 50%; color: #fff; background: var(--c);
 }
 .av .ic { stroke-width: 2; }
 .av-xs { width: 18px; height: 18px; } .av-xs .ic { width: 10px; height: 10px; stroke-width: 2.4; }
@@ -218,7 +217,7 @@ kbd { font: 11px var(--font); padding: 2px 6px; border-radius: 6px; background: 
 .rail { display: flex; flex-direction: column; align-items: center; padding: 22px 0 18px; gap: 10px; min-height: 0; }
 .logo {
   width: 44px; height: 44px; border-radius: 14px; background: #0f1115; color: #fff; display: grid; place-items: center;
-  box-shadow: 0 6px 16px rgba(0, 0, 0, 0.25); text-decoration: none; flex: none;
+  text-decoration: none; flex: none;
 }
 .logo .ic { width: 24px; height: 24px; stroke-width: 1.7; }
 .logo.big { width: 56px; height: 56px; border-radius: 18px; }
@@ -234,8 +233,7 @@ kbd { font: 11px var(--font); padding: 2px 6px; border-radius: 6px; background: 
 }
 .me {
   margin-top: auto; width: 42px; height: 42px; border-radius: 14px; display: grid; place-items: center;
-  font-weight: 600; font-size: 13px; color: #fff; background: linear-gradient(145deg, #3d4250, #15171c);
-  box-shadow: var(--shadow);
+  font-weight: 600; font-size: 13px; color: #fff; background: #2b2f38;
 }
 .content { display: flex; flex-direction: column; min-width: 0; min-height: 0; padding: 22px 24px 0 4px; }
 .head { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; margin-bottom: 18px; flex: none; }
@@ -518,7 +516,7 @@ a.urow:hover { background: var(--card-2); }
 .pick { border: 0; background: none; padding: 2px; border-radius: 50%; cursor: pointer; display: grid; place-items: center; }
 .pick.on { box-shadow: 0 0 0 2px var(--primary); }
 .color-row { display: flex; gap: 8px; flex-wrap: wrap; }
-.swatch { width: 26px; height: 26px; border-radius: 50%; border: 0; cursor: pointer; background: radial-gradient(circle at 32% 24%, var(--c1), var(--c2) 78%); }
+.swatch { width: 26px; height: 26px; border-radius: 50%; border: 0; cursor: pointer; background: var(--c); }
 .swatch.on { box-shadow: 0 0 0 2px var(--card), 0 0 0 4px var(--primary); }
 .pal { width: min(660px, 100%); background: var(--card); border-radius: 20px; box-shadow: var(--shadow-lg); border: 1px solid var(--line); overflow: hidden; }
 .pal-top { display: flex; align-items: center; gap: 10px; padding: 14px 16px; border-bottom: 1px solid var(--line); }
