@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { newSessionState, applyEvent } from "../hub/reducer.mjs";
+import { newSessionState, applyEvent, activityLine } from "../hub/reducer.mjs";
 
 const ev = (type, data = {}, extra = {}) => ({ type, data, timestamp: new Date().toISOString(), ...extra });
 
@@ -70,4 +70,49 @@ test("todos summarize progress and in-progress titles", () => {
   assert.equal(s.todos.total, 3);
   assert.equal(s.todos.done, 1);
   assert.deepEqual(s.todos.inProgress, ["Build hub"]);
+});
+
+test("activity lines carry a kind for the icon; create_session reads as a handoff", () => {
+  assert.deepEqual(activityLine(ev("tool.execution_start", { toolName: "create_session", arguments: { name: "Fix login", kickoff: { prompt: "go" } } })),
+    { kind: "handoff", text: "gave this task to Fix login" });
+  const mcp = activityLine(ev("tool.execution_start", { toolName: "kusto_query", mcpServerName: "kusto", mcpToolName: "query", arguments: {} }));
+  assert.equal(mcp.kind, "mcp");
+  assert.match(mcp.text, /^kusto · query/);
+  assert.deepEqual(activityLine(ev("user.message", { content: "hello\nthere" })), { kind: "user", text: "You: hello there" });
+  assert.equal(activityLine(ev("tool.execution_start", { toolName: "ask_user", arguments: {} })), null);
+});
+
+test("the sidecar's UI snapshot replaces open questions, forms and plans but keeps permissions", () => {
+  const s = newSessionState("s1");
+  applyEvent(s, ev("permission.requested", { requestId: "p1", permissionRequest: { kind: "shell", fullCommandText: "ls" } }));
+  applyEvent(s, ev("user_input.requested", { requestId: "gone", question: "Stale?" }));
+  applyEvent(s, ev("agenthub.pending", {
+    userInput: [{ requestId: "q2", question: "Which DB?", choices: ["sqlite", "pg"], allowFreeform: false }],
+    plans: [{ requestId: "pl", summary: "Plan", planContent: "# Plan", actions: ["interactive", "autopilot"], recommendedAction: "autopilot" }],
+  }));
+  assert.deepEqual(Object.keys(s.pending).sort(), ["p1", "pl", "q2"]);
+  assert.deepEqual(s.pending.q2.choices, ["sqlite", "pg"]);
+  assert.equal(s.pending.q2.allowFreeform, false);
+  assert.deepEqual(s.pending.pl.actions, ["interactive", "autopilot"]);
+  assert.equal(s.pending.pl.recommendedAction, "autopilot");
+});
+
+test("usage is counted once per API call, whichever event reports it", () => {
+  const s = newSessionState("s1");
+  applyEvent(s, ev("assistant.usage", { apiCallId: "c1", inputTokens: 100, outputTokens: 20 }));
+  applyEvent(s, ev("session.usage_record", { usage: { apiCallId: "c1", inputTokens: 100, outputTokens: 20 } }));
+  applyEvent(s, ev("session.usage_record", { apiCallId: "c2", inputTokens: 5, outputTokens: 1 }));
+  const days = Object.values(s.usageByDay);
+  assert.equal(days.length, 1);
+  assert.deepEqual(days[0], { input: 105, output: 21 });
+});
+
+test("create_session and create_pull_request results are remembered for handoffs and PRs", () => {
+  const s = newSessionState("s1");
+  applyEvent(s, ev("tool.execution_start", { toolCallId: "t1", toolName: "create_session", arguments: { name: "Child task" } }));
+  applyEvent(s, ev("tool.execution_complete", { toolCallId: "t1", success: true, result: { content: "Created session Child task (id: 0f8fad5b-d9cb-469f-a165-70867728950e)" } }));
+  assert.deepEqual(s.spawned.map((x) => [x.name, x.sessionId]), [["Child task", "0f8fad5b-d9cb-469f-a165-70867728950e"]]);
+  applyEvent(s, ev("tool.execution_start", { toolCallId: "t2", toolName: "create_pull_request", arguments: { title: "Fix" } }));
+  applyEvent(s, ev("tool.execution_complete", { toolCallId: "t2", success: true, result: { content: "Opened https://github.com/o/r/pull/12" } }));
+  assert.deepEqual(s.prs.map((p) => p.url), ["https://github.com/o/r/pull/12"]);
 });

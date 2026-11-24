@@ -44,18 +44,21 @@ async function withHub(fn) {
   const hub = await startHub({ home, copilotHome: home, appDbPath: null, tail: false, port: 0, writeHubInfo: false, log: () => {} });
   const bearer = { Authorization: `Bearer ${hub.token}` };
   const browser = { Cookie: `agent_hub=${hub.token}`, Origin: `http://127.0.0.1:${hub.port}` };
+  const state = async () => (await request(hub.port, { path: "/api/state", headers: bearer })).json;
   try {
-    await fn({ hub, port: hub.port, bearer, browser });
+    await fn({ hub, home, port: hub.port, bearer, browser, state });
   } finally {
     await hub.close();
     fs.rmSync(home, { recursive: true, force: true });
   }
 }
 
-const ingest = (port, bearer, sessionId, events) =>
-  request(port, { method: "POST", path: "/api/ingest", headers: bearer, body: { sessionId, sidecar: { pid: 42, version: "test" }, events } });
+const ingest = (port, bearer, sessionId, events, version = "0.3.0") =>
+  request(port, { method: "POST", path: "/api/ingest", headers: bearer, body: { sessionId, sidecar: { pid: 42, version }, events } });
 
 const ts = () => new Date().toISOString();
+let seq = 0;
+const e = (type, data = {}) => ({ id: `e${++seq}`, type, timestamp: ts(), data });
 
 test("rejects missing tokens, foreign Hosts and cross-origin browser writes", async () => {
   await withHub(async ({ port, bearer, browser }) => {
@@ -72,8 +75,39 @@ test("rejects missing tokens, foreign Hosts and cross-origin browser writes", as
   });
 });
 
+test("the dashboard page is served with a strict CSP", async () => {
+  await withHub(async ({ port }) => {
+    const page = await request(port, { path: "/" });
+    assert.equal(page.status, 200);
+    assert.match(page.headers["content-security-policy"], /script-src 'self'; style-src 'self'/);
+    assert.equal(page.headers["x-frame-options"], "DENY");
+  });
+});
+
+test("a second hub on the same port fails before it opens its database", async () => {
+  await withHub(async ({ port }) => {
+    const other = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-test-"));
+    try {
+      await assert.rejects(startHub({ home: other, copilotHome: other, appDbPath: null, tail: false, port, writeHubInfo: false, log: () => {} }), { code: "EADDRINUSE" });
+      assert.equal(fs.existsSync(path.join(other, "hub.db")), false);
+    } finally {
+      fs.rmSync(other, { recursive: true, force: true });
+    }
+  });
+});
+
+test("the app's internal helper sessions under the Copilot home are hidden, even with a \\\\?\\ path", async () => {
+  await withHub(async ({ home, port, bearer, state }) => {
+    const probe = `\\\\?\\${path.join(home, "canvas-catalog-probe")}`;
+    await ingest(port, bearer, "probe", [e("session.start", { context: { cwd: probe } }), e("user.message", { content: "probe" })]);
+    await ingest(port, bearer, "real", [e("session.start", { context: { cwd: "C:\\repo\\project" } }), e("user.message", { content: "work" })]);
+    const ids = (await state()).sessions.map((s) => s.id);
+    assert.deepEqual(ids, ["real"]);
+  });
+});
+
 test("a dashboard message is claimed once, then confirmed by the matching user.message", async () => {
-  await withHub(async ({ port, bearer, browser }) => {
+  await withHub(async ({ hub, port, bearer, browser, state }) => {
     await ingest(port, bearer, "s1", []);
     const created = await request(port, { method: "POST", path: "/api/sessions/s1/messages", headers: browser, body: { text: "please add tests", mode: "immediate" } });
     assert.equal(created.json.message.status, "pending");
@@ -89,11 +123,9 @@ test("a dashboard message is claimed once, then confirmed by the matching user.m
     const id = first.json.messages[0].id;
     const accepted = await request(port, { method: "POST", path: `/api/outbox/${id}/ack`, headers: bearer, body: { phase: "accepted", sentMessageId: "um-1" } });
     assert.equal(accepted.json.message.status, "accepted");
-    await ingest(port, bearer, "s1", [{ id: "e1", type: "user.message", timestamp: ts(), data: { content: "please add tests", messageId: "um-1" } }]);
-    const state = await request(port, { path: "/api/state", headers: bearer });
-    const view = state.json.sessions.find((s) => s.id === "s1");
-    assert.equal(view.messages[0].status, "delivered");
-    assert.equal(view.state, "working");
+    await ingest(port, bearer, "s1", [e("user.message", { content: "please add tests", messageId: "um-1" })]);
+    assert.equal(hub.store.getMessage(id).status, "delivered");
+    assert.equal((await state()).sessions.find((s) => s.id === "s1").state, "working");
   });
 });
 
@@ -128,58 +160,171 @@ test("a sidecar that drops its long-poll goes stale after a short grace period",
   });
 });
 
-test("pending waits surface as needs_input in the attention queue", async () => {
-  await withHub(async ({ port, bearer }) => {
-    await ingest(port, bearer, "s1", [
-      { id: "a", type: "assistant.turn_start", timestamp: ts(), data: { turnId: "1" } },
-      { id: "b", type: "user_input.requested", timestamp: ts(), data: { requestId: "q1", question: "Ship it?" } },
-    ]);
-    let view = (await request(port, { path: "/api/state", headers: bearer })).json.sessions.find((s) => s.id === "s1");
-    assert.equal(view.state, "needs_input");
-    assert.equal(view.attention, true);
-    assert.equal(view.waiting[0].text, "Ship it?");
-    await ingest(port, bearer, "s1", [{ id: "c", type: "user_input.completed", timestamp: ts(), data: { requestId: "q1" } }]);
-    view = (await request(port, { path: "/api/state", headers: bearer })).json.sessions.find((s) => s.id === "s1");
-    assert.equal(view.state, "working");
-    assert.equal(view.attention, false);
+test("a pending question puts its task in Needs you and the review queue until it completes", async () => {
+  await withHub(async ({ port, bearer, state }) => {
+    await ingest(port, bearer, "s1", [e("assistant.turn_start", { turnId: "1" }), e("user_input.requested", { requestId: "q1", question: "Ship it?" })]);
+    let s = await state();
+    assert.equal(s.sessions.find((x) => x.id === "s1").state, "needs_input");
+    assert.equal(s.model.tasks.find((t) => t.id === "s1").column, "needs");
+    assert.deepEqual(s.model.review.items.map((i) => [i.type, i.text, i.answerable]), [["question", "Ship it?", true]]);
+    assert.equal(s.model.counts.needs, 1);
+    await ingest(port, bearer, "s1", [e("user_input.completed", { requestId: "q1" })]);
+    s = await state();
+    assert.equal(s.model.tasks.find((t) => t.id === "s1").column, "working");
+    assert.deepEqual(s.model.review.items, []);
   });
 });
 
-test("curator overlay: validated PUT, merged items, and user overrides that survive a refresh", async () => {
-  await withHub(async ({ port, bearer, browser }) => {
-    await ingest(port, bearer, "s1", [{ id: "a", type: "user.message", timestamp: ts(), data: { content: "build the API" } }]);
-    await ingest(port, bearer, "s2", [{ id: "b", type: "user_input.requested", timestamp: ts(), data: { requestId: "q", question: "Which DB?" } }]);
-    let items = (await request(port, { path: "/api/items", headers: bearer })).json.items;
-    assert.deepEqual(items.map((i) => i.key).sort(), ["session:s1", "session:s2"]);
+test("dashboard answers: validated against the request, delivered once, never for permissions or offline sessions", async () => {
+  await withHub(async ({ hub, port, bearer, browser, state }) => {
+    await ingest(port, bearer, "s1", [
+      e("assistant.turn_start", { turnId: "1" }),
+      e("user_input.requested", { requestId: "q1", question: "Pick one", choices: ["a", "b"], allowFreeform: false }),
+      e("exit_plan_mode.requested", { requestId: "p1", summary: "Plan", planContent: "# Plan", actions: ["interactive", "autopilot"], recommendedAction: "autopilot" }),
+      e("permission.requested", { requestId: "perm1", permissionRequest: { kind: "shell", fullCommandText: "rm -rf build" } }),
+    ]);
+    const answer = (body) => request(port, { method: "POST", path: "/api/answers", headers: browser, body });
+    assert.equal((await answer({ session_id: "s1", request_id: "perm1", kind: "permission", response: { approved: true } })).status, 403);
+    assert.equal((await answer({ session_id: "s1", request_id: "perm1", kind: "question", response: { answer: "a" } })).status, 400, "kind must match the request");
+    assert.equal((await answer({ session_id: "s1", request_id: "q1", kind: "question", response: { answer: "c" } })).status, 400, "choices only");
+    assert.equal((await answer({ session_id: "s1", request_id: "gone", kind: "question", response: { answer: "a" } })).status, 409);
+    assert.equal((await answer({ session_id: "s1", request_id: "q1", kind: "question", response: { answer: "a" } })).status, 201);
+    assert.equal((await answer({ session_id: "s1", request_id: "q1", kind: "question", response: { answer: "b" } })).status, 409, "only once");
+    assert.equal((await answer({ session_id: "s1", request_id: "p1", kind: "plan", response: { approved: false } })).status, 400, "feedback required");
+    assert.equal((await answer({ session_id: "s1", request_id: "p1", kind: "plan", response: { approved: true, selectedAction: "fleet" } })).status, 400);
+    assert.equal((await answer({ session_id: "s1", request_id: "p1", kind: "plan", response: { approved: true, selectedAction: "autopilot" } })).status, 201);
 
-    const bad = await request(port, { method: "PUT", path: "/api/items", headers: bearer, body: { items: [{ key: "x", session_ids: [] }] } });
+    const polled = await request(port, { path: "/api/outbox/s1?wait=0&pid=42", headers: bearer });
+    const sent = polled.json.messages.map((m) => [m.kind, JSON.parse(m.text)]).sort((x, y) => x[1].requestId.localeCompare(y[1].requestId));
+    assert.deepEqual(sent, [
+      ["answer", { requestId: "p1", kind: "plan", response: { approved: true, selectedAction: "autopilot" } }],
+      ["answer", { requestId: "q1", kind: "question", response: { answer: "a", wasFreeform: false } }],
+    ]);
+    const q1 = polled.json.messages.find((m) => JSON.parse(m.text).requestId === "q1");
+    await request(port, { method: "POST", path: `/api/outbox/${q1.id}/ack`, headers: bearer, body: { phase: "delivered" } });
+    assert.deepEqual((await state()).model.review.reviewedToday.map((r) => r.resolution), ["Answered: a"]);
+
+    await ingest(port, bearer, "s2", [e("user_input.requested", { requestId: "q2", question: "Still there?" })]);
+    hub.store.sessions.get("s2").sidecar.lastSeen = 0;
+    const offline = await answer({ session_id: "s2", request_id: "q2", kind: "question", response: { answer: "yes" } });
+    assert.equal(offline.status, 409);
+    assert.match(offline.json.error, /isn't connected/);
+
+    await ingest(port, bearer, "s3", [e("user_input.requested", { requestId: "q3", question: "Old sidecar?" })], "0.1.0");
+    const item = (await state()).model.review.items.find((i) => i.requestId === "q3");
+    assert.deepEqual([item.answerable, item.answerNote], [false, "old-sidecar"]);
+    const old = await answer({ session_id: "s3", request_id: "q3", kind: "question", response: { answer: "yes" } });
+    assert.equal(old.status, 409);
+    assert.match(old.json.error, /older Agent Hub sidecar/);
+  });
+});
+
+test("review actions: mark reviewed, reopen, and send back with feedback", async () => {
+  await withHub(async ({ port, bearer, browser, state }) => {
+    await ingest(port, bearer, "s3", [e("user.message", { content: "build it" }), e("session.task_complete", { summary: "Built it: https://github.com/o/r/pull/7", success: true })]);
+    const column = async () => (await state()).model.tasks.find((t) => t.id === "s3").column;
+    let model = (await state()).model;
+    assert.deepEqual(model.review.items.map((i) => [i.type, i.taskId]), [["pr", "s3"]]);
+    const review = (action) => request(port, { method: "POST", path: "/api/tasks/s3/review", headers: browser, body: { action } });
+    assert.equal((await review("reviewed")).status, 200);
+    model = (await state()).model;
+    assert.equal(model.tasks.find((t) => t.id === "s3").column, "done");
+    assert.equal(model.review.reviewedToday[0].resolution, "Marked reviewed");
+    await review("reopen");
+    assert.equal(await column(), "review");
+
+    const sendBack = (body) => request(port, { method: "POST", path: "/api/tasks/s3/send-back", headers: browser, body });
+    assert.equal((await sendBack({})).status, 400);
+    const back = await sendBack({ feedback: "Add tests" });
+    assert.equal(back.status, 201);
+    assert.equal(back.json.message.text, "Changes requested from review on the Agent Hub dashboard:\n\nAdd tests");
+    assert.equal(await column(), "done");
+    const queued = (await state()).model.tasks.find((t) => t.kind === "request");
+    assert.deepEqual([queued.title, queued.column], ["Add tests", "queued"]);
+  });
+});
+
+test("curator overlay v3: validated, groups sessions, renames tasks, and never beats the user's overrides", async () => {
+  await withHub(async ({ port, bearer, browser, state }) => {
+    await ingest(port, bearer, "s1", [e("user.message", { content: "build the API" })]);
+    await ingest(port, bearer, "s2", [e("user_input.requested", { requestId: "q", question: "Which DB?" })]);
+    const put = (body) => request(port, { method: "PUT", path: "/api/curator/overlay", headers: bearer, body });
+
+    let bad = await put({ agents: [{ key: "backend", icon: "unicorn" }] });
     assert.equal(bad.status, 400);
-    assert.equal(bad.json.error, "items[0].title is required");
+    assert.match(bad.json.error, /^agents\[0\]\.icon must be one of/);
+    bad = await put({ agents: [{ key: "b", note: { text: "x", actions: [{ label: "Go", type: "open_url", url: "http://example.com" }] } }] });
+    assert.equal(bad.status, 400);
+    assert.match(bad.json.error, /url must be an https/);
+    assert.equal((await request(port, { method: "PUT", path: "/api/items", headers: bearer, body: { items: [] } })).status, 410);
 
     const overlay = {
       generated_at: ts(),
-      items: [{ key: "backend", title: "Backend", summary: "API and DB", next_step: "Answer the DB question", status: "working", priority: 1,
-        session_ids: ["s1", "s2", "ghost"], breakdown: [{ text: "API", status: "in_progress", session_id: "s1" }, { text: "DB", session_id: "s2" }] }],
+      agents: [{
+        key: "backend", name: "Backend", description: "API and DB", icon: "code", color: "teal", session_ids: ["s1", "s2", "ghost"], target_session_id: "s1",
+        note: { text: "Answer the DB question", actions: [{ label: "Nudge", type: "message", text: "Please pick a DB" }, { label: "Open", type: "open_task", task_id: "s2" }] },
+      }],
+      tasks: [{ id: "s1", title: "API", one_liner: "Ship the API" }, { id: "nope" }],
     };
-    const put = await request(port, { method: "PUT", path: "/api/items", headers: bearer, body: overlay });
-    assert.equal(put.status, 200);
-    assert.deepEqual(put.json.unknown_session_ids, ["ghost"]);
-    items = (await request(port, { path: "/api/items", headers: bearer })).json.items;
-    assert.equal(items.length, 1);
-    assert.equal(items[0].status, "needs_you");
-    assert.equal(items[0].needs[0].text, "Which DB?");
+    const ok = await put(overlay);
+    assert.equal(ok.status, 200);
+    assert.deepEqual([ok.json.unknown_session_ids, ok.json.unknown_task_ids], [["ghost"], ["nope"]]);
+    let model = (await state()).model;
+    let agent = model.agents.find((a) => a.key === "backend");
+    assert.deepEqual([agent.name, agent.status, agent.sessionIds.sort().join()], ["Backend", "needs", "s1,s2"]);
+    assert.equal(model.tasks.find((t) => t.id === "s1").title, "API");
 
-    const renamed = await request(port, { method: "POST", path: "/api/items/backend/override", headers: browser, body: { title: "My backend", pinned: true } });
+    const note = (action) => request(port, { method: "POST", path: "/api/agents/backend/note", headers: browser, body: { action } });
+    assert.equal((await note(1)).status, 400, "open actions run in the browser");
+    const nudge = await note(0);
+    assert.equal(nudge.status, 200);
+    assert.deepEqual([nudge.json.message.sessionId, nudge.json.message.text], ["s1", "Please pick a DB"]);
+    assert.equal((await state()).model.agents.find((a) => a.key === "backend").note, null, "a used note is dismissed");
+    await put(overlay);
+    assert.equal((await state()).model.agents.find((a) => a.key === "backend").note, null, "the same note stays dismissed after a refresh");
+    await put({ ...overlay, agents: [{ ...overlay.agents[0], note: { text: "A new suggestion" } }] });
+    assert.equal((await state()).model.agents.find((a) => a.key === "backend").note.text, "A new suggestion");
+
+    const renamed = await request(port, { method: "POST", path: "/api/agents/backend/override", headers: browser, body: { name: "My backend", pinned: true } });
     assert.equal(renamed.status, 200);
-    await request(port, { method: "PUT", path: "/api/items", headers: bearer, body: overlay });
+    await put(overlay);
     const ctx = (await request(port, { path: "/api/curator/context", headers: bearer })).json;
-    const item = ctx.items.find((i) => i.key === "backend");
-    assert.equal(item.title, "My backend");
-    assert.equal(item.auto_title, "Backend");
-    assert.deepEqual(item.overrides, { pinned: true, hidden: false, done: false, title: "My backend" });
-    const s2 = ctx.sessions.find((s) => s.id === "s2");
-    assert.equal(s2.waiting_for, "question");
-    assert.equal(s2.question, "Which DB?");
+    const c = ctx.agents.find((a) => a.key === "backend");
+    assert.deepEqual([c.name, c.auto_name, c.pinned, c.user_overrides.name], ["My backend", "Backend", true, "My backend"]);
+    assert.equal(ctx.sessions.find((s) => s.id === "s2").question, "Which DB?");
+    assert.ok(ctx.allowed.icons.includes("code"));
+  });
+});
+
+test("New task goes to the chosen agent's session or the orchestrator, and says where it went", async () => {
+  await withHub(async ({ port, bearer, browser }) => {
+    await ingest(port, bearer, "s1", [e("user.message", { content: "hello" })]);
+    const task = (body) => request(port, { method: "POST", path: "/api/tasks", headers: browser, body });
+    assert.equal((await task({ text: "Do X" })).status, 409, "no orchestrator yet");
+    assert.equal((await task({ text: "Do X", agent_key: "other" })).status, 409, "'Other sessions' has no session to message");
+    await request(port, { method: "PUT", path: "/api/settings", headers: bearer, body: { orchestrator_session_id: "orch-1" } });
+    const sent = await task({ text: "Do X", repo: "agent-hub" });
+    assert.equal(sent.status, 201);
+    assert.deepEqual([sent.json.target.sessionId, sent.json.target.live], ["orch-1", false]);
+    assert.match(sent.json.message.text, /Repository: agent-hub\n\nDo X$/);
+  });
+});
+
+test("Ask anything goes to the orchestrator, and its reply is matched to the question", async () => {
+  await withHub(async ({ port, bearer, browser, state }) => {
+    const ask = (text) => request(port, { method: "POST", path: "/api/orchestrator/ask", headers: browser, body: { text } });
+    assert.equal((await ask("What's blocked?")).status, 409);
+    await request(port, { method: "PUT", path: "/api/settings", headers: bearer, body: { orchestrator_session_id: "orch-1", orchestrator_name: "Atlas" } });
+    await ingest(port, bearer, "orch-1", []);
+    assert.equal((await ask("What's blocked?")).status, 201);
+    const polled = await request(port, { path: "/api/outbox/orch-1?wait=0&pid=42", headers: bearer });
+    await request(port, { method: "POST", path: `/api/outbox/${polled.json.messages[0].id}/ack`, headers: bearer, body: { phase: "accepted", sentMessageId: "um-7" } });
+    await ingest(port, bearer, "orch-1", [
+      e("user.message", { content: "What's blocked?", messageId: "um-7" }),
+      e("assistant.message", { content: "Nothing is blocked.", originatingMessageId: "um-7" }),
+    ]);
+    const o = (await state()).orchestrator;
+    assert.deepEqual([o.name, o.ask.text, o.ask.status, o.ask.reply.text], ["Atlas", "What's blocked?", "delivered", "Nothing is blocked."]);
   });
 });
 
@@ -189,7 +334,7 @@ test("Refresh queues one normal message to the curator session, only once it is 
     const bad = await request(port, { method: "PUT", path: "/api/settings", headers: bearer, body: { item_cutoff_days: 500 } });
     assert.equal(bad.status, 400);
     const set = await request(port, { method: "PUT", path: "/api/settings", headers: bearer, body: { curator_session_id: "cur-1", item_cutoff_days: 2 } });
-    assert.deepEqual(set.json, { curator_session_id: "cur-1", item_cutoff_days: 2 });
+    assert.deepEqual(set.json, { curator_session_id: "cur-1", orchestrator_session_id: null, orchestrator_name: "Atlas", item_cutoff_days: 2 });
 
     const first = await request(port, { method: "POST", path: "/api/curator/refresh", headers: browser, body: {} });
     assert.equal(first.status, 201);
@@ -198,6 +343,6 @@ test("Refresh queues one normal message to the curator session, only once it is 
     const polled = await request(port, { path: "/api/outbox/cur-1?wait=0", headers: bearer });
     assert.equal(polled.json.messages.length, 1);
     assert.equal(polled.json.messages[0].mode, "enqueue");
-    assert.match(polled.json.messages[0].text, /Refresh the Agent Hub item list/);
+    assert.match(polled.json.messages[0].text, /Refresh the Agent Hub agents and tasks/);
   });
 });

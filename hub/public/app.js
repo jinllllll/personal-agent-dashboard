@@ -1,846 +1,1997 @@
-const STATE_LABEL = { needs_input: "Needs input", error: "Error", done: "Done", working: "Working", idle: "Idle", offline: "Offline" };
-const STATE_ORDER = ["needs_input", "error", "done", "working", "idle", "offline"];
-const ITEM_LABEL = { needs_you: "Needs you", error: "Error", working: "Working", blocked: "Blocked", idle: "Idle", done: "Done", hidden: "Hidden" };
-const WAIT_LABEL = { permission: "Permission", question: "Question", elicitation: "Input needed", plan: "Plan approval" };
-const FEED_LABEL = { live: "live", log: "log only", none: "no data" };
-const MSG_LABEL = {
-  pending: "waiting for sidecar",
-  claimed: "sending",
-  accepted: "accepted by session",
-  delivered: "delivered",
-  failed: "failed",
-  cancelled: "cancelled",
-  expired: "expired",
-  unconfirmed: "unconfirmed",
-};
-const GROUP_KIND = { project: "Project", coordinator: "Coordinator", repo: "Repository", other: "" };
-const TODO_ICON = { done: "✓", in_progress: "▶", blocked: "✗", pending: "○" };
-const QUIET_MS = 2 * 3600_000;
-const SECTIONS = ["needs", "active", "done", "hidden"];
-
-function loadExpanded() {
-  try {
-    return new Set(JSON.parse(sessionStorage.getItem("agentHub.expanded") || "[]"));
-  } catch {
-    return new Set();
-  }
-}
-
-const ui = {
-  sessions: new Map(),
-  items: [],
-  hub: null,
-  curator: null,
-  settings: null,
-  filter: "",
-  showQuiet: localStorage.getItem("agentHub.showQuiet") === "1",
-  tab: location.hash === "#agents" ? "agents" : "items",
-  connectedOnce: false,
-};
-const cards = new Map();
-const groupEls = new Map();
-const rows = new Map();
-const expanded = loadExpanded();
-let renderQueued = false;
-
-const $ = (sel) => document.querySelector(sel);
-
-function h(tag, props, ...children) {
-  const el = document.createElement(tag);
-  for (const [k, v] of Object.entries(props || {})) {
-    if (v == null || v === false) continue;
-    if (k === "class") el.className = v;
-    else if (k.startsWith("on") && typeof v === "function") el.addEventListener(k.slice(2), v);
-    else el.setAttribute(k, v === true ? "" : String(v));
-  }
-  for (const c of children.flat(Infinity)) {
-    if (c == null || c === false) continue;
-    el.append(c instanceof Node ? c : document.createTextNode(String(c)));
-  }
-  return el;
-}
-
-// Element.replaceChildren() turns null into the text "null", so drop empty slots first.
-function fill(el, ...kids) {
-  el.replaceChildren(...kids.flat(Infinity).filter((k) => k != null && k !== false));
-}
-
-// Agent text is markdown; show it as plain text (it is always inserted with textContent).
-function plain(text) {
-  return String(text ?? "")
-    .replace(/\[([^\]]+)\]\((?:[^)]+)\)/g, "$1")
-    .replace(/\*\*|__|`/g, "");
-}
-
-const toMs = (v) => (typeof v === "number" ? v : /^\d+$/.test(String(v || "")) ? Number(v) : Date.parse(v || "") || 0);
-
-function ago(value) {
-  const t = toMs(value);
-  if (!t) return "—";
-  const s = Math.max(0, Math.round((Date.now() - t) / 1000));
-  if (s < 60) return `${s}s`;
-  const m = Math.round(s / 60);
-  if (m < 60) return `${m}m`;
-  const hours = Math.round(m / 60);
-  return hours < 48 ? `${hours}h` : `${Math.round(hours / 24)}d`;
-}
-
-function agoSpan(value, prefix = "", suffix = "") {
-  return h("span", { "data-ago": value ?? "", "data-prefix": prefix, "data-suffix": suffix }, prefix + ago(value) + suffix);
-}
-
-function tick() {
-  for (const el of document.querySelectorAll("[data-ago]")) {
-    el.textContent = (el.dataset.prefix || "") + ago(el.dataset.ago) + (el.dataset.suffix || "");
-  }
-}
-
-function fmtNum(n) {
-  if (n == null) return "—";
-  if (n >= 1e6) return `${(n / 1e6).toFixed(1)}M`;
-  if (n >= 1e3) return `${(n / 1e3).toFixed(1)}k`;
-  return String(n);
-}
-
-async function api(path, body) {
-  const res = await fetch(path, {
-    method: body ? "POST" : "GET",
-    headers: body ? { "Content-Type": "application/json" } : {},
-    body: body ? JSON.stringify(body) : undefined,
-    credentials: "same-origin",
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-  return data;
-}
-
-function toast(text, isError = false) {
-  const el = $("#toast");
-  el.textContent = text;
-  el.className = isError ? "toast error" : "toast";
-  el.hidden = false;
-  clearTimeout(toast.timer);
-  toast.timer = setTimeout(() => (el.hidden = true), 3500);
-}
-
-const sid = (id) => encodeURIComponent(id);
-
-async function sendMessage(sessionId, text, mode) {
-  await api(`/api/sessions/${sid(sessionId)}/messages`, { text, mode });
-  toast(mode === "immediate" ? "Steering message sent" : "Message queued");
-}
-
-async function stopSession(sessionId, title) {
-  if (!confirm(`Stop the current turn in "${title}"?`)) return;
-  try {
-    await api(`/api/sessions/${sid(sessionId)}/abort`, {});
-    toast("Stop request sent");
-  } catch (e) {
-    toast(`Stop failed: ${e.message}`, true);
-  }
-}
-
-async function cancelMessage(messageId) {
-  try {
-    await api(`/api/messages/${encodeURIComponent(messageId)}/cancel`, {});
-  } catch (e) {
-    toast(`Cancel failed: ${e.message}`, true);
-  }
-}
-
-function messageRow(m) {
-  const text = m.kind === "abort" ? "Stop request" : m.text || "";
-  return h("li", { title: m.error ? `${text}\n\n${m.error}` : text },
-    h("span", { class: `tag m-${m.status}` }, MSG_LABEL[m.status] || m.status),
-    m.mode === "immediate" ? h("span", { class: "tag" }, "steer") : null,
-    h("span", { class: "m-text" }, text),
-    agoSpan(m.updatedAt),
-    m.status === "pending" ? h("button", { class: "link", onclick: () => cancelMessage(m.id) }, "cancel") : null,
-  );
-}
-
-async function loadActivity(sessionId, list) {
-  try {
-    const { activity } = await api(`/api/sessions/${sid(sessionId)}/activity?limit=60`);
-    fill(list, ...activity.map((a) => h("li", {}, h("time", { title: a.ts }, new Date(a.ts).toLocaleTimeString()), plain(a.text))));
-    if (!activity.length) fill(list, h("li", {}, "No activity recorded yet."));
-  } catch (e) {
-    fill(list, h("li", {}, `Could not load activity: ${e.message}`));
-  }
-}
-
-function agentMeta(v) {
-  return [
-    STATE_LABEL[v.state] + (v.note ? ` (${v.note})` : ""),
-    v.live ? "live" : FEED_LABEL[v.feed] || v.feed,
-    v.isCoordinator ? "Project coordinator" : null,
-    v.mode,
-    v.model,
-    v.tokens?.input || v.tokens?.output ? `${fmtNum(v.tokens.input)} in · ${fmtNum(v.tokens.output)} out` : null,
-    v.context?.current && v.context?.limit ? `ctx ${Math.round((v.context.current / v.context.limit) * 100)}%` : null,
-    v.branch ? `branch ${v.branch}` : null,
-  ].filter(Boolean).join(" · ");
-}
-
-function agentRows(ids, limit = 6) {
-  const out = [];
-  for (const id of ids.slice(0, limit)) {
-    const v = ui.sessions.get(id);
-    if (!v) continue;
-    out.push(
-      h("div", { class: "pop-row" },
-        h("span", { class: `dot s-${v.state}` }),
-        h("div", { class: "pop-body" }, h("div", { class: "pop-title" }, v.title), h("div", { class: "pop-meta" }, agentMeta(v)), h("code", { class: "pop-id" }, v.id)),
-      ),
-    );
-  }
-  if (ids.length > limit) out.push(h("div", { class: "pop-more" }, `+${ids.length - limit} more`));
-  return out;
-}
-
-// ---------------- "Working on" items ----------------
-
-class ItemRow {
-  constructor(key) {
-    this.key = key;
-    this.item = null;
-    this.memberViews = [];
-    this.target = null;
-    this.optionsSig = "";
-    this.dot = h("span", { class: "dot" });
-    this.titleEl = h("span", { class: "item-title" });
-    this.progressEl = h("span", { class: "item-progress" });
-    this.agoEl = h("span", { class: "item-ago" });
-    this.summaryEl = h("div", { class: "item-summary" });
-    this.needEl = h("div", { class: "need" });
-    this.popover = h("div", { class: "popover", role: "tooltip" });
-    this.head = h("div", { class: "item-head", role: "button", tabindex: "0", "aria-expanded": "false" },
-      this.dot,
-      h("div", { class: "item-main" }, h("div", { class: "item-line" }, this.titleEl, this.progressEl, this.agoEl), this.summaryEl, this.needEl),
-      this.popover,
-    );
-    this.head.addEventListener("click", () => this.toggle());
-    this.head.addEventListener("keydown", (e) => {
-      if (e.target !== this.head) return;
-      if (e.key === "Enter" || e.key === " ") {
-        e.preventDefault();
-        this.toggle();
-      }
-    });
-
-    this.nextEl = h("div", { class: "next" });
-    this.needsFullEl = h("div", { class: "needs-full" });
-    this.breakdownEl = h("ul", { class: "breakdown" });
-    this.targetSel = h("select", { class: "target", "aria-label": "Send to" });
-    this.targetSel.addEventListener("change", () => {
-      this.target = this.targetSel.value;
-      this.renderTarget();
-      this.renderBreakdown();
-    });
-    this.textarea = h("textarea", { rows: "2", placeholder: "Message this agent…  (Ctrl+Enter = Steer now)" });
-    this.textarea.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
-        e.preventDefault();
-        this.send("immediate");
-      }
-    });
-    this.steerBtn = h("button", { class: "btn primary", title: "Deliver now. It lands after the tool call that is currently running.", onclick: () => this.send("immediate") }, "Steer now");
-    this.queueBtn = h("button", { class: "btn", title: "Queue it. The session picks it up when its current turn ends.", onclick: () => this.send("enqueue") }, "Queue");
-    this.stopBtn = h("button", { class: "btn danger", title: "Abort the current turn", onclick: () => this.stop() }, "Stop");
-    this.hintEl = h("div", { class: "hint" });
-    this.msgsEl = h("ul", { class: "msgs" });
-    this.composer = h("div", { class: "composer" },
-      h("label", { class: "target-row" }, h("span", {}, "To"), this.targetSel),
-      this.textarea,
-      h("div", { class: "actions" }, this.steerBtn, this.queueBtn, this.stopBtn),
-      this.hintEl,
-      this.msgsEl,
-    );
-    this.activityList = h("ol", { class: "activity" });
-    this.activity = h("details", { class: "more" }, h("summary", {}, "Activity"), this.activityList);
-    this.activity.addEventListener("toggle", () => this.activity.open && this.target && loadActivity(this.target, this.activityList));
-    this.pinBtn = h("button", { class: "btn small", onclick: () => this.override({ pinned: !this.item?.overrides.pinned }) });
-    this.renameBtn = h("button", { class: "btn small", onclick: () => this.rename() }, "Rename");
-    this.doneBtn = h("button", { class: "btn small", onclick: () => this.override({ done: !this.item?.overrides.done }) });
-    this.hideBtn = h("button", { class: "btn small", onclick: () => this.override({ hidden: !this.item?.overrides.hidden }) });
-    this.resetBtn = h("button", { class: "btn small", title: "Clear your pin, name, hide and done changes", onclick: () => this.override({ reset: true }) }, "Reset");
-    this.sourceEl = h("span", { class: "item-source" });
-    this.body = h("div", { class: "item-body" },
-      this.nextEl,
-      this.needsFullEl,
-      this.breakdownEl,
-      this.composer,
-      this.activity,
-      h("div", { class: "item-actions" }, this.pinBtn, this.renameBtn, this.doneBtn, this.hideBtn, this.resetBtn, this.sourceEl),
-    );
-    this.body.hidden = true;
-    this.el = h("article", { class: "item", id: `item-${key}` }, this.head, this.body);
-  }
-
-  get open() {
-    return expanded.has(this.key);
-  }
-
-  toggle() {
-    if (this.open) expanded.delete(this.key);
-    else expanded.add(this.key);
-    sessionStorage.setItem("agentHub.expanded", JSON.stringify([...expanded]));
-    this.render();
-  }
-
-  update(item) {
-    const members = item.sessionIds.map((id) => ui.sessions.get(id));
-    const same = this.item === item && members.length === this.memberViews.length && members.every((v, i) => v === this.memberViews[i]);
-    this.item = item;
-    this.memberViews = members;
-    if (!same) this.render();
-  }
-
-  render() {
-    const it = this.item;
-    if (!it) return;
-    const open = this.open;
-    this.el.className = `item s-${it.status}${open ? " open" : ""}${it.overrides.pinned ? " pinned" : ""}`;
-    this.head.setAttribute("aria-expanded", String(open));
-    this.dot.className = `dot s-${it.status}`;
-    this.dot.title = ITEM_LABEL[it.status] || it.status;
-    this.titleEl.textContent = (it.overrides.pinned ? "★ " : "") + it.title;
-    this.titleEl.title = it.title;
-    this.progressEl.textContent = it.progress ? `${it.progress.done}/${it.progress.total} ${it.progress.unit}` : "";
-    fill(this.agoEl, agoSpan(it.lastEventAt));
-    this.agoEl.title = it.lastEventAt ? `Last update ${new Date(it.lastEventAt).toLocaleString()}` : "";
-    const summary = plain(it.summary || "");
-    this.summaryEl.textContent = summary;
-    this.summaryEl.title = summary;
-    this.summaryEl.hidden = !summary;
-
-    const need = it.needs[0];
-    const asker = (n) => (n.sessionId !== it.primarySessionId ? `${n.sessionTitle}: ` : "");
-    if (need) {
-      this.needEl.className = "need";
-      const text = plain(asker(need) + need.text);
-      fill(this.needEl,
-        h("span", { class: "need-kind" }, WAIT_LABEL[need.kind] || "Needs you"),
-        h("span", { class: "need-text", title: text }, text),
-        it.needs.length > 1 ? h("span", { class: "need-more" }, `+${it.needs.length - 1} more`) : null,
-        agoSpan(need.since, "waiting "),
-      );
-      this.needEl.hidden = false;
-    } else if (it.error) {
-      this.needEl.className = "need error";
-      const text = plain((it.error.sessionId !== it.primarySessionId ? `${it.error.sessionTitle}: ` : "") + it.error.message);
-      fill(this.needEl, h("span", { class: "need-kind" }, "Error"), h("span", { class: "need-text", title: text }, text));
-      this.needEl.hidden = false;
-    } else {
-      this.needEl.hidden = true;
-    }
-
-    fill(this.popover, h("div", { class: "pop-head" }, it.sessionIds.length ? `Agents (${it.sessionIds.length})` : "No agents linked"), ...agentRows(it.sessionIds));
-
-    this.body.hidden = !open;
-    if (open) this.renderBody();
-  }
-
-  renderBody() {
-    const it = this.item;
-    this.nextEl.hidden = !it.nextStep;
-    fill(this.nextEl, it.nextStep ? [h("strong", {}, "Next step: "), plain(it.nextStep)] : []);
-
-    fill(this.needsFullEl, ...it.needs.map((n) =>
-      h("div", { class: "wait" },
-        h("div", { class: "wait-head" }, h("strong", {}, `${WAIT_LABEL[n.kind] || n.kind} from ${n.sessionTitle}`), agoSpan(n.since, "waiting ")),
-        h("div", { class: "wait-text" }, plain(n.text)),
-        n.choices?.length ? h("div", { class: "choices" }, n.choices.map((c) => h("span", { class: "choice" }, c))) : null,
-        h("div", { class: "wait-hint" }, "Answer it in the Copilot app, or steer the agent below."),
-      ),
-    ));
-
-    const ids = it.sessionIds;
-    if (!ids.includes(this.target)) this.target = it.primarySessionId && ids.includes(it.primarySessionId) ? it.primarySessionId : ids[0] ?? null;
-    const options = ids.map((id) => {
-      const v = ui.sessions.get(id);
-      return [id, v ? `${v.title} · ${STATE_LABEL[v.state] || v.state}${v.live ? "" : " · not connected"}` : id];
-    });
-    const sig = JSON.stringify(options);
-    if (sig !== this.optionsSig) {
-      this.optionsSig = sig;
-      fill(this.targetSel, ...options.map(([id, label]) => h("option", { value: id }, label)));
-    }
-    if (this.target) this.targetSel.value = this.target;
-    this.composer.hidden = !ids.length;
-
-    this.renderBreakdown();
-    this.renderTarget();
-
-    this.pinBtn.textContent = it.overrides.pinned ? "★ Unpin" : "☆ Pin";
-    this.doneBtn.textContent = it.overrides.done ? "Reopen" : "Mark done";
-    this.hideBtn.textContent = it.overrides.hidden ? "Unhide" : "Hide";
-    const o = it.overrides;
-    this.resetBtn.hidden = !(o.pinned || o.hidden || o.done || o.title);
-    fill(this.sourceEl,
-      it.source === "curator"
-        ? ["Curated", ui.curator?.overlayReceivedAt ? [" ", agoSpan(ui.curator.overlayReceivedAt, "", " ago")] : null]
-        : "Auto-generated from your sessions",
-      it.missingSessionIds?.length ? ` · ${it.missingSessionIds.length} linked session(s) not found` : null,
-    );
-  }
-
-  renderBreakdown() {
-    const it = this.item;
-    const pickable = it.kind !== "session";
-    fill(this.breakdownEl, ...it.breakdown.map((b) => {
-      const v = b.sessionId ? ui.sessions.get(b.sessionId) : null;
-      const canPick = pickable && b.sessionId && it.sessionIds.includes(b.sessionId);
-      const li = h("li", { class: `${canPick ? "pick" : ""}${canPick && b.sessionId === this.target ? " target" : ""}`, title: v ? agentMeta(v) : null },
-        h("span", { class: `dot s-${b.status}` }),
-        h("span", { class: "bd-text" }, plain(b.text)),
-        b.detail ? h("span", { class: "bd-detail", title: plain(b.detail) }, plain(b.detail)) : h("span", { class: "bd-detail" }),
-        b.progress ? h("span", { class: "bd-meta" }, `${b.progress.done}/${b.progress.total}`) : null,
-        b.lastEventAt ? h("span", { class: "bd-meta" }, agoSpan(b.lastEventAt)) : null,
-      );
-      if (canPick) {
-        li.addEventListener("click", () => {
-          this.target = b.sessionId;
-          this.targetSel.value = b.sessionId;
-          this.renderTarget();
-          this.renderBreakdown();
-          this.textarea.focus();
-        });
-      }
-      return li;
-    }));
-    this.breakdownEl.hidden = !it.breakdown.length;
-  }
-
-  renderTarget() {
-    const v = this.target ? ui.sessions.get(this.target) : null;
-    this.stopBtn.disabled = !v?.live || !["working", "needs_input"].includes(v?.state);
-    this.hintEl.textContent = v && !v.live
-      ? "This agent's sidecar isn't connected. The message waits and is delivered the next time the session runs with the extension loaded."
-      : "";
-    fill(this.msgsEl, ...(v?.messages || []).slice(0, 3).map(messageRow));
-    if (this.activity.open && this.target) {
-      clearTimeout(this.activityTimer);
-      this.activityTimer = setTimeout(() => loadActivity(this.target, this.activityList), 600);
-    }
-  }
-
-  async send(mode) {
-    const text = this.textarea.value.trim();
-    if (!text || !this.target) return this.textarea.focus();
-    this.steerBtn.disabled = this.queueBtn.disabled = true;
-    try {
-      await sendMessage(this.target, text, mode);
-      this.textarea.value = "";
-    } catch (e) {
-      toast(`Send failed: ${e.message}`, true);
-    } finally {
-      this.steerBtn.disabled = this.queueBtn.disabled = false;
-    }
-  }
-
-  stop() {
-    const v = ui.sessions.get(this.target);
-    if (v) stopSession(v.id, v.title);
-  }
-
-  async override(patch) {
-    try {
-      await api(`/api/items/${encodeURIComponent(this.key)}/override`, patch);
-    } catch (e) {
-      toast(`Could not update: ${e.message}`, true);
-    }
-  }
-
-  rename() {
-    const name = prompt("Rename this item. Leave it empty to go back to the generated name.", this.item?.title || "");
-    if (name !== null) this.override({ title: name.trim() || null });
-  }
-}
-
-function placeChildren(parent, desired, allowMove) {
-  const wanted = new Set(desired);
-  for (const el of [...parent.children]) if (!wanted.has(el)) el.remove();
-  if (!allowMove) {
-    for (const el of desired) if (el.parentNode !== parent) parent.append(el);
-    return;
-  }
-  desired.forEach((el, i) => {
-    if (parent.children[i] !== el) parent.insertBefore(el, parent.children[i] || null);
-  });
-}
-
-const interacting = () => ["TEXTAREA", "SELECT"].includes(document.activeElement?.tagName);
-
-function renderItems() {
-  const f = ui.filter.trim().toLowerCase();
-  const matches = (it) =>
-    !f || [it.title, it.summary, it.nextStep, ...it.sessionIds.map((id) => ui.sessions.get(id)?.title), ...it.needs.map((n) => n.text)]
-      .some((x) => x && String(x).toLowerCase().includes(f));
-  const bySection = Object.fromEntries(SECTIONS.map((s) => [s, []]));
-  for (const it of ui.items) if (matches(it)) (bySection[it.section] || bySection.active).push(it);
-  const allowMove = !interacting();
-  for (const name of SECTIONS) {
-    const els = bySection[name].map((it) => {
-      let row = rows.get(it.key);
-      if (!row) rows.set(it.key, (row = new ItemRow(it.key)));
-      row.update(it);
-      return row.el;
-    });
-    placeChildren($(`#list-${name}`), els, allowMove);
-    $(`#cnt-${name}`).textContent = String(bySection[name].length);
-  }
-  $("#cnt-needs").hidden = !bySection.needs.length;
-  $("#empty-needs").hidden = bySection.needs.length > 0 || !ui.connectedOnce;
-  $("#empty-active").hidden = bySection.active.length > 0 || !ui.connectedOnce;
-  $("#sec-done").hidden = !bySection.done.length;
-  $("#sec-hidden").hidden = !bySection.hidden.length;
-  const keys = new Set(ui.items.map((i) => i.key));
-  for (const [key, row] of rows) {
-    if (!keys.has(key)) {
-      row.el.remove();
-      rows.delete(key);
-    }
-  }
-
-  const working = ui.items.filter((i) => i.section === "active" && i.status === "working").length;
-  fill($("#counts"),
-    bySection.needs.length ? h("span", { class: "count hot" }, h("b", {}, String(bySection.needs.length)), " need you") : null,
-    h("span", { class: "count" }, h("b", {}, String(working)), " working"),
-    h("span", { class: "count" }, h("b", {}, String(bySection.active.length)), " active"),
-  );
-
-  const c = ui.curator;
-  fill($("#curatorNote"),
-    c?.sessionId
-      ? [`Items are curated by "${c.title}"`, c.overlayReceivedAt ? [", updated ", agoSpan(c.overlayReceivedAt, "", " ago")] : ", which hasn't sent a list yet", ". Press Refresh to regenerate."]
-      : "Items are generated automatically from your sessions: one per Project, plus one per standalone session.",
-  );
-  const refresh = $("#refresh");
-  refresh.disabled = !c?.sessionId;
-  refresh.title = c?.sessionId
-    ? `Ask the curator agent ("${c.title}") to regenerate the item list`
-    : "No curator agent is configured. Set curator_session_id (see README).";
-}
-
-// ---------------- "All agents" cards ----------------
-
-function feedTitle(v) {
-  if (v.live) return `Sidecar connected${v.sidecar?.pid ? ` (pid ${v.sidecar.pid})` : ""}: live status, messages delivered immediately.`;
-  if (v.sidecar?.lastSeen) return `Sidecar last seen ${ago(v.sidecar.lastSeen)} ago. Showing what the session log says.`;
-  if (v.feed === "log") return "No sidecar in this session yet. Status comes from its events log (no live intent or idle signal).";
-  return "No data from this session yet.";
-}
-
-class Card {
-  constructor(id) {
-    this.id = id;
-    this.v = null;
-    this.titleEl = h("h3", { class: "title" });
-    this.pillsEl = h("div", { class: "pills" });
-    this.waitingEl = h("div", { class: "waiting" });
-    this.outcomeEl = h("div", { class: "outcome" });
-    this.intentEl = h("div", { class: "intent" });
-    this.progressEl = h("div", { class: "progress" });
-    this.metaEl = h("div", { class: "meta" });
-    this.textarea = h("textarea", { rows: "2", placeholder: "Message this session…  (Ctrl+Enter = Steer now)" });
-    this.textarea.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
-        e.preventDefault();
-        this.send("immediate");
-      }
-    });
-    this.steerBtn = h("button", { class: "btn primary", onclick: () => this.send("immediate") }, "Steer now");
-    this.queueBtn = h("button", { class: "btn", onclick: () => this.send("enqueue") }, "Queue");
-    this.stopBtn = h("button", { class: "btn danger", onclick: () => this.v && stopSession(this.v.id, this.v.title) }, "Stop");
-    this.hintEl = h("div", { class: "hint" });
-    this.msgsEl = h("ul", { class: "msgs" });
-    this.activityList = h("ol", { class: "activity" });
-    this.activity = h("details", { class: "more" }, h("summary", {}, "Activity"), this.activityList);
-    this.activity.addEventListener("toggle", () => this.activity.open && loadActivity(this.id, this.activityList));
-    this.el = h("article", { class: "card", id: `card-${id}` },
-      h("div", { class: "card-head" }, this.titleEl, this.pillsEl),
-      this.waitingEl,
-      this.outcomeEl,
-      this.intentEl,
-      this.progressEl,
-      this.metaEl,
-      h("div", { class: "composer" }, this.textarea, h("div", { class: "actions" }, this.steerBtn, this.queueBtn, this.stopBtn), this.hintEl, this.msgsEl),
-      this.activity,
-      h("div", { class: "card-foot" }, h("code", { class: "sid", title: "Session id" }, id)),
-    );
-  }
-
-  update(v) {
-    if (this.v === v) return;
-    this.v = v;
-    this.el.dataset.state = v.state;
-    this.el.classList.toggle("coordinator", !!v.isCoordinator);
-    this.titleEl.textContent = v.title;
-    this.titleEl.title = `${v.title}\n${v.id}`;
-    fill(this.pillsEl,
-      h("span", { class: `pill s-${v.state}` }, STATE_LABEL[v.state] || v.state, v.note ? ` · ${v.note}` : ""),
-      h("span", { class: `feed f-${v.feed}`, title: feedTitle(v) }, FEED_LABEL[v.feed] || v.feed),
-      v.isCoordinator ? h("span", { class: "tag" }, "Project coordinator") : null,
-      v.mode ? h("span", { class: "tag" }, v.mode) : null,
-      v.subagents?.length ? h("span", { class: "tag", title: v.subagents.map((s) => s.name).join(", ") }, `${v.subagents.length} sub-agent${v.subagents.length > 1 ? "s" : ""}`) : null,
-    );
-    fill(this.waitingEl, ...v.waiting.map((w) =>
-      h("div", { class: "wait" },
-        h("div", { class: "wait-head" }, h("strong", {}, WAIT_LABEL[w.kind] || w.kind, w.subagent ? " (sub-agent)" : ""), agoSpan(w.since, "waiting ")),
-        h("div", { class: "wait-text" }, plain(w.text)),
-        w.choices?.length ? h("div", { class: "choices" }, w.choices.map((c) => h("span", { class: "choice" }, c))) : null,
-      ),
-    ));
-    if (v.state === "error" && v.error) {
-      this.outcomeEl.className = "outcome error";
-      fill(this.outcomeEl, h("strong", {}, "Error: "), plain(v.error.message) || "unknown error");
-    } else if (v.state === "done" && v.task) {
-      this.outcomeEl.className = "outcome done";
-      fill(this.outcomeEl, h("strong", {}, "Done: "), plain(v.task.summary) || "task complete");
-    } else {
-      fill(this.outcomeEl);
-    }
-    const said = plain(v.lastAssistant?.text);
-    fill(this.intentEl,
-      v.intent ? h("div", { class: "now" }, v.intent) : null,
-      said ? h("div", { class: "said", title: said }, said) : v.lastUser?.text ? h("div", { class: "said" }, `Last ask: ${plain(v.lastUser.text)}`) : null,
-    );
-    const t = v.todos;
-    if (t?.total) {
-      const pct = Math.round((t.done / t.total) * 100);
-      const bar = h("span");
-      bar.style.width = `${pct}%`;
-      const current = t.inProgress?.[0] ? `▶ ${t.inProgress[0]}` : t.blocked?.[0] ? `✗ blocked: ${t.blocked[0]}` : "";
-      fill(this.progressEl,
-        h("div", { class: "bar" }, bar),
-        h("div", { class: "progress-label" }, h("span", { class: "current", title: current }, current), h("span", {}, `${t.done}/${t.total} todos`)),
-      );
-    } else {
-      fill(this.progressEl);
-    }
-    const tool = v.lastTool ? plain(`${v.lastTool.name}${v.lastTool.detail ? `: ${v.lastTool.detail}` : ""}`) : null;
-    fill(this.metaEl,
-      tool ? h("span", { class: `tool${v.lastTool.running ? " running" : ""}`, title: tool }, tool) : null,
-      h("span", {}, "updated ", agoSpan(v.lastEventAt, "", " ago")),
-      v.model ? h("span", {}, v.model) : null,
-      v.tokens?.input || v.tokens?.output ? h("span", {}, `${fmtNum(v.tokens.input)} in · ${fmtNum(v.tokens.output)} out`) : null,
-      v.branch ? h("span", { title: v.cwd || "" }, `branch ${v.branch}`) : null,
-    );
-    this.stopBtn.disabled = !v.live || !["working", "needs_input"].includes(v.state);
-    this.hintEl.textContent = v.live ? "" : "Sidecar not connected. Messages wait and are delivered the next time this session runs with the extension loaded.";
-    fill(this.msgsEl, ...v.messages.map(messageRow));
-    if (this.activity.open) {
-      clearTimeout(this.activityTimer);
-      this.activityTimer = setTimeout(() => loadActivity(this.id, this.activityList), 800);
-    }
-  }
-
-  async send(mode) {
-    const text = this.textarea.value.trim();
-    if (!text) return this.textarea.focus();
-    try {
-      await sendMessage(this.id, text, mode);
-      this.textarea.value = "";
-    } catch (e) {
-      toast(`Send failed: ${e.message}`, true);
-    }
-  }
-}
-
-function groupEl(g) {
-  let ge = groupEls.get(g.id);
-  if (!ge) {
-    const label = h("h2");
-    const kind = h("span", { class: "group-kind" });
-    const stats = h("span", { class: "group-stats" });
-    const grid = h("div", { class: "grid" });
-    ge = { root: h("section", { class: "group" }, h("div", { class: "group-head" }, label, kind, stats), grid), label, kind, stats, grid };
-    groupEls.set(g.id, ge);
-  }
-  return ge;
-}
-
-const isQuiet = (v) =>
-  !(v.attention || v.live || v.isCoordinator || v.isRunning === true || Date.now() - toMs(v.lastEventAt) < QUIET_MS);
-
-function renderAgents() {
-  const all = [...ui.sessions.values()];
-  const f = ui.filter.trim().toLowerCase();
-  const matches = (v) => !f || [v.title, v.id, v.group.label, v.intent, v.cwd, v.branch, v.repo].some((x) => x && String(x).toLowerCase().includes(f));
-  const visible = all.filter((v) => matches(v) && (ui.showQuiet || !isQuiet(v)));
-  const counts = {};
-  for (const v of visible) counts[v.state] = (counts[v.state] || 0) + 1;
-  const hidden = all.filter(matches).length - visible.length;
-  fill($("#counts"),
-    ...STATE_ORDER.filter((s) => counts[s]).map((s) => h("span", { class: "count" }, h("b", {}, String(counts[s])), ` ${STATE_LABEL[s].toLowerCase()}`)),
-    hidden > 0 ? h("span", { class: "count", title: "Not running and quiet for 2h+. Use 'Show not running'." }, `${hidden} hidden`) : null,
-  );
-  const byGroup = new Map();
-  for (const v of visible) {
-    let g = byGroup.get(v.group.id);
-    if (!g) byGroup.set(v.group.id, (g = { ...v.group, items: [] }));
-    g.items.push(v);
-  }
-  const kindRank = { project: 0, coordinator: 1, repo: 2, other: 3 };
-  const ordered = [...byGroup.values()].sort((a, b) => (kindRank[a.kind] ?? 9) - (kindRank[b.kind] ?? 9) || String(a.label).localeCompare(String(b.label)));
-  const allowMove = !interacting();
-  const roots = [];
-  for (const g of ordered) {
-    g.items.sort((a, b) => (b.id === g.id) - (a.id === g.id) || (a.state === "offline") - (b.state === "offline") || String(a.title).localeCompare(String(b.title)));
-    const ge = groupEl(g);
-    ge.label.textContent = g.label;
-    ge.kind.textContent = GROUP_KIND[g.kind] || "";
-    ge.kind.hidden = !GROUP_KIND[g.kind];
-    const working = g.items.filter((v) => v.state === "working").length;
-    ge.stats.textContent = `${g.items.length} session${g.items.length > 1 ? "s" : ""}${working ? ` · ${working} working` : ""}`;
-    placeChildren(ge.grid, g.items.map((v) => {
-      let card = cards.get(v.id);
-      if (!card) cards.set(v.id, (card = new Card(v.id)));
-      card.update(v);
-      return card.el;
-    }), allowMove);
-    roots.push(ge.root);
-  }
-  placeChildren($("#groups"), roots, allowMove);
-  for (const [id, card] of cards) {
-    if (!ui.sessions.has(id)) {
-      card.el.remove();
-      cards.delete(id);
-    }
-  }
-  $("#empty").hidden = visible.length > 0 || !ui.connectedOnce;
-}
-
-// ---------------- shell ----------------
-
-function render() {
-  renderQueued = false;
-  if (ui.locked) return;
-  const items = ui.tab === "items";
-  $("#itemsView").hidden = !items;
-  $("#agentsView").hidden = items;
-  $("#tabItems").classList.toggle("on", items);
-  $("#tabAgents").classList.toggle("on", !items);
-  document.body.classList.toggle("tab-agents", !items);
-  if (items) renderItems();
-  else renderAgents();
-  const needs = ui.items.filter((i) => i.section === "needs").length;
-  document.title = needs ? `(${needs}) Agent Hub` : "Agent Hub";
-  const live = [...ui.sessions.values()].filter((v) => v.live).length;
-  const appDb = ui.hub?.appDb;
-  $("#footer").textContent =
-    `Agent Hub ${ui.hub?.version ?? ""} · ${ui.sessions.size} sessions tracked · ${live} live sidecar${live === 1 ? "" : "s"} · ` +
-    `app DB: ${appDb?.ok ? "read OK" : appDb?.error || "not read"} · items from the last ${ui.settings?.item_cutoff_days ?? "?"} days`;
-}
-
-function scheduleRender() {
-  if (renderQueued) return;
-  renderQueued = true;
-  // rAF is paused in background tabs; keep the tab title (needs-you count) fresh anyway.
-  if (document.hidden) setTimeout(render, 250);
-  else requestAnimationFrame(render);
-}
-
-function setTab(tab) {
-  ui.tab = tab;
-  history.replaceState(null, "", tab === "agents" ? "#agents" : location.pathname);
-  render();
-}
-
-function setConn(state) {
-  const el = $("#conn");
-  el.className = `conn ${state ? "on" : "off"}`;
-  el.title = state ? "Live: connected to the hub" : "Disconnected from the hub. Retrying…";
-}
-
-function showLocked() {
-  ui.locked = true;
-  $("#locked").hidden = false;
-  $("#itemsView").hidden = true;
-  $("#agentsView").hidden = true;
-  setConn(false);
-}
-
-function applyItems(payload) {
-  ui.items = payload.items || [];
-  ui.curator = payload.curator || null;
-  ui.settings = payload.settings || null;
-}
-
-function connect() {
-  const es = new EventSource("/api/stream");
-  es.addEventListener("snapshot", (e) => {
-    const snap = JSON.parse(e.data);
-    ui.hub = snap.hub;
-    ui.sessions = new Map(snap.sessions.map((v) => [v.id, v]));
-    applyItems(snap);
-    ui.connectedOnce = true;
-    setConn(true);
-    scheduleRender();
-  });
-  es.addEventListener("session", (e) => {
-    const v = JSON.parse(e.data);
-    ui.sessions.set(v.id, v);
-    scheduleRender();
-  });
-  es.addEventListener("remove", (e) => {
-    ui.sessions.delete(JSON.parse(e.data).id);
-    scheduleRender();
-  });
-  es.addEventListener("items", (e) => {
-    applyItems(JSON.parse(e.data));
-    scheduleRender();
-  });
-  es.onopen = () => setConn(true);
-  es.onerror = async () => {
-    setConn(false);
-    if (es.readyState !== EventSource.CLOSED) return;
-    try {
-      const res = await fetch("/api/state", { credentials: "same-origin" });
-      if (res.status === 401) return showLocked();
-    } catch {}
-    setTimeout(connect, 3000);
+"use strict";
+// Agent Hub dashboard (v0.3). Plain DOM, no dependencies, no build step.
+// The hub serves this page with a strict CSP (script-src 'self'; style-src 'self'): nothing here uses
+// inline scripts, style attributes or innerHTML. Dynamic sizes go through the CSSOM, which CSP allows.
+(() => {
+  const DAY = 86_400_000;
+  const app = document.getElementById("app");
+  const toastBox = document.getElementById("toasts");
+  const IS_MAC = /Mac|iPhone|iPad/.test(navigator.userAgent);
+  const AGENT_ICONS = ["briefcase", "chart", "megaphone", "building", "people", "scale", "code", "bug", "sparkle", "robot", "book",
+    "shield", "calendar", "mail", "search", "rocket", "flask", "database", "clock", "repeat", "chat", "globe"];
+  const AGENT_COLORS = ["green", "purple", "orange", "slate", "blue", "yellow", "pink", "teal", "red", "indigo"];
+  const COLUMNS = [
+    { id: "queued", label: "Queued", tone: "grey", empty: "Nothing scheduled in the next 24 hours" },
+    { id: "working", label: "Working", tone: "blue", empty: "No agent is working right now" },
+    { id: "review", label: "Review", tone: "orange", empty: "Nothing waiting for review" },
+    { id: "needs", label: "Needs you", tone: "purple", empty: "Nothing needs you" },
+    { id: "done", label: "Done", tone: "green", empty: "Nothing finished in this range" },
+  ];
+  const COLUMN_LABEL = Object.fromEntries(COLUMNS.map((c) => [c.id, c.label]));
+  const COLUMN_ORDER = { needs: 0, working: 1, review: 2, queued: 3, done: 4 };
+  const TONE = { needs: "purple", working: "blue", review: "orange", idle: "grey", done: "green", queued: "grey" };
+  const STATUS_LABEL = { needs: "Needs you", working: "Working", review: "Review", idle: "Idle", done: "Done", queued: "Queued" };
+  const NEED_LABEL = { question: "Question", elicitation: "Input request", plan: "Plan", permission: "Permission" };
+  const TYPE_LABEL = { question: "Question", elicitation: "Input request", permission: "Permission", plan: "Plan", result: "Result", pr: "Pull request", error: "Error" };
+  const BLOCKING = new Set(["question", "plan", "permission", "elicitation"]);
+  const PLAN_ACTION = { exit_only: "Approve plan only", interactive: "Approve & implement", autopilot: "Approve & autopilot", autopilot_fleet: "Approve & fleet" };
+  const RESULT_KIND = { handoff: "Handoff", task_complete: "Task complete", message: "Final message", error: "Error" };
+  const ACTIVITY = {
+    user: ["user", "slate"], agent: ["chat", "blue"], intent: ["bolt", "blue"], handoff: ["forward", "orange"], message: ["send", "blue"],
+    pr: ["pr", "green"], edit: ["edit", "yellow"], search: ["search", "slate"], shell: ["terminal", "slate"], mcp: ["plug", "purple"],
+    tool: ["tool", "slate"], error: ["alert", "red"], permission: ["shield", "purple"], question: ["help", "purple"], plan: ["list", "purple"],
+    subagent: ["robot", "indigo"], done: ["check", "green"], stop: ["stop", "red"], start: ["play", "green"],
   };
-}
+  const REVIEW_TABS = [
+    { id: "all", label: "All", types: null },
+    { id: "questions", label: "Questions", types: ["question", "elicitation", "permission"] },
+    { id: "plans", label: "Plans", types: ["plan"] },
+    { id: "results", label: "Results", types: ["result", "error"] },
+    { id: "prs", label: "PRs", types: ["pr"] },
+  ];
 
-async function boot() {
-  $("#tabItems").addEventListener("click", () => setTab("items"));
-  $("#tabAgents").addEventListener("click", () => setTab("agents"));
-  $("#filter").addEventListener("input", (e) => {
-    ui.filter = e.target.value;
+  // ---------- DOM ----------
+
+  const PROPS = new Set(["value", "checked", "selected", "disabled", "multiple", "readOnly"]);
+  function h(tag, props, ...kids) {
+    const el = document.createElement(tag);
+    if (props) {
+      for (const [k, v] of Object.entries(props)) {
+        if (v === null || v === undefined || v === false) continue;
+        if (k === "class") el.className = v;
+        else if (k === "style") for (const [p, val] of Object.entries(v)) el.style.setProperty(p, val);
+        else if (k.startsWith("on") && typeof v === "function") el.addEventListener(k.slice(2), v);
+        else if (PROPS.has(k)) el[k] = v;
+        else el.setAttribute(k, v === true ? "" : String(v));
+      }
+    }
+    for (const c of kids.flat(Infinity)) {
+      if (c === null || c === undefined || c === false || c === "") continue;
+      el.append(c instanceof Node ? c : document.createTextNode(String(c)));
+    }
+    return el;
+  }
+
+  const C = (cx, cy, r) => `M${cx - r} ${cy}a${r} ${r} 0 1 0 ${2 * r} 0a${r} ${r} 0 1 0 ${-2 * r} 0`;
+  const ICONS = {
+    logo: `${C(12, 12, 2.6)}${C(5.5, 5.5, 1.8)}${C(18.5, 5.5, 1.8)}${C(5.5, 18.5, 1.8)}${C(18.5, 18.5, 1.8)}M10.2 10.2 6.8 6.8M13.8 10.2l3.4-3.4M10.2 13.8l-3.4 3.4M13.8 13.8l3.4 3.4`,
+    grid: "M4 4h6.5v6.5H4zM13.5 4H20v6.5h-6.5zM4 13.5h6.5V20H4zM13.5 13.5H20V20h-6.5z",
+    review: `${C(12, 12, 9)}M8 12.3l2.7 2.7L16 9.7`,
+    calendar: "M4 6.5h16V20H4zM4 10.5h16M8.5 3.5v4M15.5 3.5v4",
+    usage: "M4 4v16h16M7.5 15l3.5-4 3 2.5 5-6",
+    settings: `M4 7h8.5M16.5 7H20M4 17h2.5M10.5 17H20${C(14.5, 7, 2)}${C(8.5, 17, 2)}`,
+    bell: "M6 16.5v-5a6 6 0 0 1 12 0v5l1.5 2h-15zM10 20.5a2 2 0 0 0 4 0",
+    sparkle: { fill: true, d: "M12 2.5c.7 4.6 2.9 6.8 7.5 7.5-4.6.7-6.8 2.9-7.5 7.5-.7-4.6-2.9-6.8-7.5-7.5 4.6-.7 6.8-2.9 7.5-7.5zM19 15.5c.3 1.9 1.1 2.7 3 3-1.9.3-2.7 1.1-3 3-.3-1.9-1.1-2.7-3-3 1.9-.3 2.7-1.1 3-3z" },
+    search: `${C(11, 11, 6.5)}M20 20l-4.3-4.3`,
+    plus: "M12 5v14M5 12h14",
+    people: `${C(9, 8, 3.2)}M3 19.5c0-3.3 2.7-5.5 6-5.5s6 2.2 6 5.5${C(17, 9, 2.4)}M16.5 14c2.7 0 4.5 2 4.5 4.8`,
+    user: `${C(12, 8, 4)}M4.5 20.5c0-4 3.4-6.5 7.5-6.5s7.5 2.5 7.5 6.5`,
+    back: "M19 12H5M11 6l-6 6 6 6",
+    forward: "M5 12h14M13 6l6 6-6 6",
+    close: "M6 6l12 12M18 6 6 18",
+    check: "M5 12.5l4.5 4.5L19 7.5",
+    checks: "M2.5 12.5l4 4L14 8.5M10.5 15.5l1 1L21 7",
+    send: "M21 3 10.5 13.5M21 3l-6.5 18-4-7.5L3 9.5z",
+    stop: "M7 7h10v10H7z",
+    edit: "M4 20h4L19 9l-4-4L4 16zM13.5 6.5l4 4",
+    external: "M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5",
+    refresh: "M20 11.5A8 8 0 1 1 17.6 6M20 4v5h-5",
+    undo: "M9 14 4 9l5-5M4 9h10.5a5.5 5.5 0 0 1 0 11H11",
+    clock: `${C(12, 12, 9)}M12 7.5V12l3 2`,
+    terminal: "M3.5 5h17v14h-17zM7 9.5l3 2.5-3 2.5M12.5 15H17",
+    file: "M6.5 3h7.5l4 4v14h-11.5zM14 3v4h4M9.5 13h5M9.5 17h5",
+    pr: `${C(6, 6, 2.2)}${C(6, 18, 2.2)}${C(18, 18, 2.2)}M6 8.2v7.6M18 15.8V9.5a3 3 0 0 0-3-3h-4M13 4l-2.5 2.5L13 9`,
+    chat: "M4 5h16v11H10l-4.5 3.5V16H4z",
+    alert: "M12 3.5 2.5 20h19zM12 10v4.5M12 17.2h.01",
+    shield: "M12 3l7.5 3v5.5c0 4.6-3.2 8.2-7.5 9.5-4.3-1.3-7.5-4.9-7.5-9.5V6z",
+    help: `${C(12, 12, 9)}M9.5 9.5a2.5 2.5 0 1 1 3.6 2.2c-.7.4-1.1 1-1.1 1.8v.3M12 17h.01`,
+    list: "M9 6h11M9 12h11M9 18h11M4.5 6h.01M4.5 12h.01M4.5 18h.01",
+    play: "M7.5 5v14l11-7z",
+    tool: "M15 3.5a5 5 0 0 0-4.6 7L3.5 17.4l3.1 3.1 6.9-6.9a5 5 0 0 0 7-4.6l-3 1.5-3-3z",
+    plug: "M9 3v5M15 3v5M6.5 8h11v3.5a5.5 5.5 0 0 1-11 0zM12 17v4",
+    bolt: "M13 2.5 4.5 14H12l-1 7.5L19.5 10H12z",
+    moon: "M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5z",
+    pin: "M9 3.5h6l-1 5.5 3.5 3.5v2h-11v-2L10 9zM12 14.5V21",
+    eyeOff: "M3 3l18 18M10.6 6.1c.5-.1.9-.1 1.4-.1 5 0 9 6 9 6a16 16 0 0 1-2.7 3.3M6.6 6.6C4.2 8.1 3 12 3 12s4 6 9 6c1.6 0 3-.4 4.3-1.1",
+    dot: C(12, 12, 3),
+    briefcase: "M4 8h16v11.5H4zM9 8V5.5h6V8M4 13h16",
+    chart: "M5 20v-8M10 20V5M15 20v-6M20 20v-10",
+    megaphone: "M4 10v4h3.5L16 18.5v-13L7.5 10zM19 9.5a3.5 3.5 0 0 1 0 5M7.5 14l1.2 5.5H11L10 14",
+    building: "M5.5 21V4h9v17M14.5 9H19v12M3 21h18M8.5 8h3M8.5 12h3M8.5 16h3",
+    scale: "M12 3.5v17M7.5 20.5h9M4.5 7h15M7.5 7l-3 7h6zM16.5 7l-3 7h6z",
+    code: "M9 7l-5 5 5 5M15 7l5 5-5 5",
+    bug: "M8 10h8v5a4 4 0 0 1-8 0zM9.5 10V8.5a2.5 2.5 0 0 1 5 0V10M4 13.5h4M16 13.5h4M5 8.5l3 2M19 8.5l-3 2M5 19.5l3-2.5M19 19.5l-3-2.5",
+    robot: "M5 9h14v10.5H5zM12 5.5V9M12 4.5h.01M9.5 13.5h.01M14.5 13.5h.01M9.5 16.5h5M3 13v3M21 13v3",
+    book: "M5 4.5h12.5V20H7a2 2 0 0 1-2-2zM5 18a2 2 0 0 1 2-2h10.5",
+    mail: "M3.5 6h17v12h-17zM3.5 7l8.5 6 8.5-6",
+    rocket: "M12 2.5c2.9 2 4.5 5.2 4.5 9.5v4.5h-9V12c0-4.3 1.6-7.5 4.5-9.5zM7.5 13.5l-3 3v3h3M16.5 13.5l3 3v3h-3M12 9.5h.01M10.5 19.5h3",
+    flask: "M9 3h6M10 3v6.5L5 18.5a1.8 1.8 0 0 0 1.6 2.5h10.8a1.8 1.8 0 0 0 1.6-2.5L14 9.5V3M7.5 15h9",
+    database: "M5 6c0-1.7 3.1-3 7-3s7 1.3 7 3-3.1 3-7 3-7-1.3-7-3zM5 6v12c0 1.7 3.1 3 7 3s7-1.3 7-3V6M5 12c0 1.7 3.1 3 7 3s7-1.3 7-3",
+    repeat: "M17 2.5l3 3-3 3M4 11.5v-2a4 4 0 0 1 4-4h12M7 21.5l-3-3 3-3M20 12.5v2a4 4 0 0 1-4 4H4",
+    globe: `${C(12, 12, 9)}M3 12h18M12 3c2.5 2.5 3.8 5.5 3.8 9s-1.3 6.5-3.8 9M12 3C9.5 5.5 8.2 8.5 8.2 12s1.3 6.5 3.8 9`,
+  };
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  function icon(name, cls) {
+    const def = ICONS[name] || ICONS.dot;
+    const svg = document.createElementNS(SVG_NS, "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("class", cls ? `ic ${cls}` : "ic");
+    svg.setAttribute("aria-hidden", "true");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    const path = document.createElementNS(SVG_NS, "path");
+    path.setAttribute("d", typeof def === "string" ? def : def.d);
+    if (def.fill) {
+      path.setAttribute("fill", "currentColor");
+      path.setAttribute("stroke", "none");
+    }
+    svg.append(path);
+    return svg;
+  }
+
+  // ---------- formatting ----------
+
+  const ms = (iso) => (iso ? Date.parse(iso) || 0 : 0);
+  const enc = encodeURIComponent;
+  const plural = (n, word, many = `${word}s`) => `${n} ${n === 1 ? word : many}`;
+  const cut = (s, n) => {
+    const t = String(s ?? "");
+    return t.length > n ? `${t.slice(0, n - 1)}…` : t;
+  };
+  const clampPct = (n) => Math.max(0, Math.min(100, Math.round(Number(n) || 0)));
+  function fmtNum(n) {
+    const v = Number(n) || 0;
+    if (v >= 1e6) return `${(v / 1e6).toFixed(v >= 1e7 ? 0 : 1)}M`;
+    if (v >= 1e3) return `${(v / 1e3).toFixed(v >= 1e4 ? 0 : 1)}K`;
+    return String(v);
+  }
+  function startOfToday() {
+    const d = new Date();
+    d.setHours(0, 0, 0, 0);
+    return d.getTime();
+  }
+  const sameDay = (a, b) => a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+  function ago(iso) {
+    const t = ms(iso);
+    if (!t) return "";
+    const d = Math.max(0, Date.now() - t);
+    if (d < 45_000) return "just now";
+    if (d < 3_600_000) return `${Math.round(d / 60_000)} min`;
+    if (d < DAY) return `${Math.round(d / 3_600_000)} h`;
+    return `${Math.round(d / DAY)} d`;
+  }
+  function agoText(iso) {
+    const a = ago(iso);
+    return !a || a === "just now" ? a : `${a} ago`;
+  }
+  const clockOnly = (iso) => (ms(iso) ? new Date(ms(iso)).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : "");
+  function timeLabel(iso) {
+    const t = ms(iso);
+    if (!t) return "";
+    const d = new Date(t);
+    const now = new Date();
+    const time = clockOnly(iso);
+    if (sameDay(d, now)) return time;
+    if (sameDay(d, new Date(now.getTime() + DAY))) return `tomorrow ${time}`;
+    if (sameDay(d, new Date(now.getTime() - DAY))) return `yesterday ${time}`;
+    return `${d.toLocaleDateString([], { weekday: "short", month: "short", day: "numeric" })} ${time}`;
+  }
+  function dayHeading(iso) {
+    const d = new Date(ms(iso));
+    const now = new Date();
+    if (sameDay(d, now)) return "Today";
+    if (sameDay(d, new Date(now.getTime() - DAY))) return "Yesterday";
+    return d.toLocaleDateString([], { weekday: "long", month: "short", day: "numeric" });
+  }
+  function dayLabel(key) {
+    const [y, m, d] = String(key).split("-").map(Number);
+    return new Date(y, m - 1, d).toLocaleDateString([], { weekday: "short" });
+  }
+  function dur(span) {
+    const m = Math.max(1, Math.round(span / 60_000));
+    if (m < 60) return `${m} min`;
+    const hrs = Math.floor(m / 60);
+    return m % 60 ? `${hrs} h ${m % 60} min` : `${hrs} h`;
+  }
+  function prName(url) {
+    const gh = /github\.com\/[^/]+\/([^/]+)\/pull\/(\d+)/.exec(url);
+    if (gh) return `${gh[1]}#${gh[2]}`;
+    const ado = /_git\/([^/]+)\/pullrequest\/(\d+)/i.exec(url);
+    return ado ? `${ado[1]}!${ado[2]}` : cut(url.replace(/^https:\/\//, ""), 40);
+  }
+  const baseName = (p) => String(p).split(/[\\/]/).filter(Boolean).pop() || String(p);
+
+  // ---------- atoms ----------
+
+  const pill = (tone, text) => h("span", { class: `pill t-${tone}` }, h("i", { class: "pdot" }), text);
+  const statusPill = (status) => pill(TONE[status] || "grey", STATUS_LABEL[status] || status);
+  function bar(pct, tone) {
+    return h("div", { class: "bar" }, h("i", { class: `bar-fill t-${tone}`, style: { width: `${clampPct(pct)}%` } }));
+  }
+  function avatar(agent, size = "md") {
+    return h("span", { class: `av av-${size} c-${agent?.color || "slate"}`, title: size === "xs" ? agent?.name : null }, icon(agent?.icon || "sparkle"));
+  }
+  const agentChip = (a) => h("span", { class: "achip" }, avatar(a, "xs"), h("span", { class: "achip-name" }, a?.name || "Unknown agent"));
+  const stat = (n, label) => h("div", { class: "stat" }, h("div", { class: "stat-n" }, n), h("div", { class: "stat-l" }, label));
+  const onEnter = (fn) => (e) => {
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+      e.preventDefault();
+      fn(e);
+    }
+  };
+  function openInCopilot(sessionId, cls = "btn ghost", label = "Open in Copilot") {
+    if (!sessionId) return null;
+    return h("a", {
+      class: cls,
+      href: `ghapp://sessions/${enc(sessionId)}`,
+      title: "Open this session in the GitHub Copilot app",
+      "aria-label": label || "Open in Copilot",
+      onclick: (e) => e.stopPropagation(),
+    }, icon("external"), label);
+  }
+  function emptyCard(title, text, ...actions) {
+    return h("section", { class: "card empty-card" }, h("h2", { class: "col-title" }, title), text ? h("p", { class: "muted" }, text) : null,
+      actions.length ? h("div", { class: "row gap" }, actions) : null);
+  }
+
+  // Safe Markdown subset: paragraphs, headings, lists, tables, quotes, code, bold and https/ghapp links.
+  const SAFE_URL = /^(https:\/\/|ghapp:\/\/)[^\s<>"']+$/;
+  function link(url, text) {
+    if (!SAFE_URL.test(url)) return document.createTextNode(text || url);
+    return h("a", { href: url, target: url.startsWith("https://") ? "_blank" : null, rel: "noopener noreferrer", onclick: (e) => e.stopPropagation() }, text || url);
+  }
+  const prLink = (p) => h("a", { class: "pr-chip", href: p.url, target: "_blank", rel: "noopener noreferrer", onclick: (e) => e.stopPropagation() },
+    icon("pr"), prName(p.url), p.state ? h("span", { class: "muted" }, ` · ${String(p.state).toLowerCase()}`) : null);
+  const INLINE = /(`[^`\n]+`)|(\*\*[^*\n]+\*\*)|(\[[^\]\n]+\]\([^)\s]+\))|((?:https:\/\/|ghapp:\/\/)[^\s<>"'`)\]]+)/g;
+  function inline(text) {
+    const out = [];
+    let last = 0;
+    for (const m of text.matchAll(INLINE)) {
+      if (m.index > last) out.push(text.slice(last, m.index));
+      const tok = m[0];
+      if (m[1]) out.push(h("code", {}, tok.slice(1, -1)));
+      else if (m[2]) out.push(h("strong", {}, tok.slice(2, -2)));
+      else if (m[3]) {
+        const parts = /^\[([^\]]+)\]\(([^)\s]+)\)$/.exec(tok);
+        out.push(link(parts[2], parts[1]));
+      } else {
+        let url = tok;
+        let trail = "";
+        while (/[.,;:!?]$/.test(url)) {
+          trail = url.slice(-1) + trail;
+          url = url.slice(0, -1);
+        }
+        out.push(link(url), trail);
+      }
+      last = m.index + tok.length;
+    }
+    if (last < text.length) out.push(text.slice(last));
+    return out;
+  }
+  const LIST_RE = /^\s*([-*+]|\d+[.)])\s+/;
+  const TABLE_RE = /^\s*\|.*\|\s*$/;
+  const SEP_RE = /^\s*\|?\s*:?-{2,}/;
+  function md(src, cls = "md") {
+    const root = h("div", { class: cls });
+    const lines = String(src ?? "").replace(/\r\n?/g, "\n").split("\n");
+    let para = [];
+    const flush = () => {
+      if (para.length) root.append(h("p", {}, inline(para.join(" "))));
+      para = [];
+    };
+    for (let i = 0; i < lines.length;) {
+      const line = lines[i];
+      if (/^\s*```/.test(line)) {
+        flush();
+        const buf = [];
+        for (i++; i < lines.length && !/^\s*```/.test(lines[i]); i++) buf.push(lines[i]);
+        i++;
+        root.append(h("pre", {}, h("code", {}, buf.join("\n"))));
+      } else if (/^#{1,6}\s+/.test(line)) {
+        flush();
+        const level = Math.min(6, line.match(/^#+/)[0].length + 2);
+        root.append(h(`h${level}`, {}, inline(line.replace(/^#+\s+/, ""))));
+        i++;
+      } else if (LIST_RE.test(line)) {
+        flush();
+        const list = h(/^\s*\d/.test(line) ? "ol" : "ul");
+        for (; i < lines.length && LIST_RE.test(lines[i]); i++) {
+          const item = lines[i].replace(LIST_RE, "");
+          const box = /^\[( |x|X)\]\s+/.exec(item);
+          list.append(h("li", {}, box ? h("span", { class: `tbox${box[1].trim() ? " on" : ""}` }) : null, inline(box ? item.slice(box[0].length) : item)));
+        }
+        root.append(list);
+      } else if (TABLE_RE.test(line)) {
+        flush();
+        const rows = [];
+        for (; i < lines.length && TABLE_RE.test(lines[i]); i++) rows.push(lines[i]);
+        const header = rows.length > 1 && SEP_RE.test(rows[1]);
+        const cells = (r) => r.trim().replace(/^\||\|$/g, "").split("|").map((c) => c.trim());
+        const body = rows.filter((r) => !SEP_RE.test(r));
+        root.append(h("div", { class: "table-wrap" }, h("table", {}, body.map((r, k) => h("tr", {}, cells(r).map((c) => h(header && k === 0 ? "th" : "td", {}, inline(c))))))));
+      } else if (/^\s*>/.test(line)) {
+        flush();
+        const buf = [];
+        for (; i < lines.length && /^\s*>/.test(lines[i]); i++) buf.push(lines[i].replace(/^\s*>\s?/, ""));
+        root.append(h("blockquote", {}, inline(buf.join(" "))));
+      } else if (/^\s*(---|\*\*\*|___)\s*$/.test(line)) {
+        flush();
+        root.append(h("hr"));
+        i++;
+      } else if (!line.trim()) {
+        flush();
+        i++;
+      } else {
+        para.push(line.trim());
+        i++;
+      }
+    }
+    flush();
+    return root;
+  }
+
+  // ---------- state ----------
+
+  let S = null; // latest /api/state payload
+  let D = { agents: new Map(), tasks: new Map(), items: new Map() };
+  let stateVer = 0;
+  const conn = { online: null, auth: true };
+  const ui = {
+    route: parseRoute(),
+    agent: "all", // pipeline agent filter
+    range: "today", // pipeline range: today | week
+    rtab: "all", // review tab
+    picked: new Map(), // agent key -> selected task id
+    expanded: new Set(),
+    feedAll: false, // activity feed: highlights only, or every tool call
+  };
+  const drafts = new Map(); // text typed into inputs, kept across re-renders
+  const sent = new Map(); // review item id -> time an answer was posted from this page
+  const cache = { task: new Map(), activity: new Map() };
+  const overlays = []; // close functions, topmost last
+
+  const orchName = () => S?.settings?.orchestrator_name || S?.orchestrator?.name || "Atlas";
+  const isBlocking = (i) => BLOCKING.has(i.type);
+  const isSent = (id) => Date.now() - (sent.get(id) || 0) < 120_000;
+  const theme = () => localStorage.getItem("agenthub.theme") || "light";
+  function effectiveTheme() {
+    const t = theme();
+    if (t !== "system") return t;
+    return window.matchMedia?.("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  }
+
+  function setState(payload) {
+    S = payload;
+    D = {
+      agents: new Map(S.model.agents.map((a) => [a.key, a])),
+      tasks: new Map(S.model.tasks.map((t) => [t.id, t])),
+      items: new Map(S.model.review.items.map((i) => [i.id, i])),
+    };
+    stateVer += 1;
+    conn.online = true;
+    conn.auth = true;
     scheduleRender();
-  });
-  const quiet = $("#showQuiet");
-  quiet.checked = ui.showQuiet;
-  quiet.addEventListener("change", () => {
-    ui.showQuiet = quiet.checked;
-    localStorage.setItem("agentHub.showQuiet", quiet.checked ? "1" : "0");
-    scheduleRender();
-  });
-  $("#refresh").addEventListener("click", async () => {
+    paintBell();
+    paintPalette();
+  }
+
+  // ---------- hub API ----------
+
+  async function api(method, url, body) {
+    let res;
     try {
-      const r = await api("/api/curator/refresh", {});
-      toast(r.deduplicated ? "A refresh request is already on its way to the curator" : "Asked the curator to refresh the item list");
-    } catch (e) {
-      toast(e.message, true);
+      res = await fetch(url, {
+        method,
+        credentials: "same-origin",
+        cache: "no-store",
+        headers: body === undefined ? undefined : { "Content-Type": "application/json" },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+    } catch {
+      throw new Error("The hub isn't reachable right now.");
+    }
+    let data = null;
+    try {
+      data = await res.json();
+    } catch {}
+    if (!res.ok) {
+      const err = new Error(data?.error || `Request failed (${res.status})`);
+      err.status = res.status;
+      throw err;
+    }
+    return data;
+  }
+
+  function toast(text, tone = "ok") {
+    const el = h("div", { class: `toast toast-${tone}`, role: "status" }, text);
+    toastBox.append(el);
+    setTimeout(() => el.classList.add("out"), tone === "error" ? 6000 : 3500);
+    setTimeout(() => el.remove(), tone === "error" ? 6500 : 4000);
+  }
+
+  /** Runs a user action: disables its button meanwhile and reports success or the hub's error. */
+  async function act(btn, fn, ok) {
+    if (btn) btn.disabled = true;
+    try {
+      const result = await fn();
+      if (ok) toast(typeof ok === "function" ? ok(result) : ok);
+      stateVer += 1;
+      return result || {};
+    } catch (err) {
+      toast(err.message, "error");
+      return null;
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  /** Cached GET for page details; refetched when the hub state changes, at most every `gap` ms. */
+  function ensure(map, key, url, gap = 2500) {
+    let c = map.get(key);
+    if (!c) {
+      c = { data: null, error: null, loading: false, at: 0, ver: -1, timer: null };
+      map.set(key, c);
+    }
+    if (c.loading || c.ver === stateVer) return c;
+    const wait = c.at + gap - Date.now();
+    if (wait > 0) {
+      if (!c.timer) {
+        c.timer = setTimeout(() => {
+          c.timer = null;
+          scheduleRender();
+        }, wait + 20);
+      }
+      return c;
+    }
+    c.loading = true;
+    c.at = Date.now();
+    c.ver = stateVer;
+    api("GET", url)
+      .then((data) => {
+        c.data = data;
+        c.error = null;
+      }, (err) => {
+        c.error = err;
+      })
+      .finally(() => {
+        c.loading = false;
+        scheduleRender();
+      });
+    return c;
+  }
+
+  // ---------- live connection ----------
+
+  let stream = null;
+  function connect() {
+    stream?.close();
+    stream = new EventSource("/api/stream");
+    stream.addEventListener("state", (e) => {
+      try {
+        setState(JSON.parse(e.data));
+      } catch {}
+    });
+    stream.onerror = () => {
+      probe();
+    };
+  }
+
+  async function probe() {
+    try {
+      const res = await fetch("/api/state", { cache: "no-store", credentials: "same-origin" });
+      if (res.status === 401) {
+        conn.auth = false;
+        conn.online = true;
+        stream?.close();
+        render(true);
+        return;
+      }
+      if (!res.ok) throw new Error(String(res.status));
+      setState(await res.json());
+      if (!stream || stream.readyState === EventSource.CLOSED) connect();
+    } catch {
+      if (conn.online !== false) {
+        conn.online = false;
+        render(true);
+      }
+    }
+  }
+
+  // ---------- rendering ----------
+
+  const pointer = { down: false };
+  document.addEventListener("pointerdown", () => {
+    pointer.down = true;
+  }, true);
+  const release = () => setTimeout(() => {
+    pointer.down = false;
+  }, 0);
+  document.addEventListener("pointerup", release, true);
+  document.addEventListener("pointercancel", release, true);
+
+  /** True while a re-render would disturb the user (mid-click, an open select, a text selection). */
+  function busy() {
+    if (pointer.down) return true;
+    const a = document.activeElement;
+    if (a && a.tagName === "SELECT" && app.contains(a)) return true;
+    const sel = document.getSelection();
+    const typing = a && (a.tagName === "INPUT" || a.tagName === "TEXTAREA");
+    return !!(sel && !sel.isCollapsed && sel.anchorNode && app.contains(sel.anchorNode) && !typing);
+  }
+
+  let queued = false;
+  let deferredSince = 0;
+  let lastPage = "";
+  function scheduleRender() {
+    if (queued) return;
+    queued = true;
+    requestAnimationFrame(() => render(false));
+  }
+  const rerender = () => render(true);
+
+  function render(force) {
+    queued = false;
+    if (!force && busy()) {
+      deferredSince ||= Date.now();
+      if (Date.now() - deferredSince < 20_000) {
+        setTimeout(scheduleRender, 400);
+        return;
+      }
+    }
+    deferredSince = 0;
+    document.documentElement.dataset.theme = effectiveTheme();
+    if (!S || !conn.auth) {
+      app.replaceChildren(bootScreen());
+      return;
+    }
+    const pageKey = `${ui.route.page}:${ui.route.key || ""}`;
+    const snap = pageKey === lastPage ? snapshot() : null;
+    lastPage = pageKey;
+    let page;
+    try {
+      page = (PAGES[ui.route.page] || PAGES.overview)();
+    } catch (err) {
+      console.error(err);
+      page = emptyCard("This page hit a snag", String(err?.message || err));
+    }
+    const main = h("main", { class: `main page-${ui.route.page}`, "data-scroll": `main:${pageKey}` }, page);
+    app.replaceChildren(h("div", { class: `frame${conn.online === false ? " is-offline" : ""}` },
+      rail(), h("div", { class: "content" }, header(), banners(), main)));
+    if (snap) restore(snap);
+    const needs = S.model.counts.needs;
+    document.title = needs ? `(${needs}) Agent Hub` : "Agent Hub";
+  }
+
+  function snapshot() {
+    const a = document.activeElement;
+    const focus = a?.dataset?.k ? { k: a.dataset.k, s: a.selectionStart, e: a.selectionEnd } : null;
+    const scroll = {};
+    for (const el of app.querySelectorAll("[data-scroll]")) scroll[el.dataset.scroll] = [el.scrollTop, el.scrollLeft];
+    return { focus, scroll };
+  }
+  function restore(snap) {
+    for (const el of app.querySelectorAll("[data-scroll]")) {
+      const v = snap.scroll[el.dataset.scroll];
+      if (v) [el.scrollTop, el.scrollLeft] = v;
+    }
+    if (!snap.focus) return;
+    const el = app.querySelector(`[data-k="${CSS.escape(snap.focus.k)}"]`);
+    if (!el) return;
+    el.focus({ preventScroll: true });
+    try {
+      if (snap.focus.s != null) el.setSelectionRange(snap.focus.s, snap.focus.e);
+    } catch {}
+  }
+
+  /** An input or textarea whose text survives re-renders (kept in `drafts` under key `k`). */
+  function draftInput(tag, k, props = {}) {
+    const el = h(tag, { ...props, "data-k": k, value: drafts.get(k) ?? props.value ?? "" });
+    el.addEventListener("input", () => drafts.set(k, el.value));
+    return el;
+  }
+
+  // ---------- routing ----------
+
+  function parseRoute() {
+    const raw = location.hash.replace(/^#\/?/, "");
+    const [path, query = ""] = raw.split("?");
+    let parts;
+    try {
+      parts = path.split("/").filter(Boolean).map(decodeURIComponent);
+    } catch {
+      parts = [];
+    }
+    const q = new URLSearchParams(query);
+    if (parts[0] === "agent" && parts[1]) return { page: "agent", key: parts[1], task: q.get("task") };
+    if (parts[0] === "review") return { page: "review", item: parts[1] || null };
+    if (["schedule", "usage", "settings"].includes(parts[0])) return { page: parts[0] };
+    return { page: "overview" };
+  }
+  function go(hash) {
+    if (location.hash === hash) {
+      ui.route = parseRoute();
+      rerender();
+    } else {
+      location.hash = hash;
+    }
+  }
+  function replaceRoute(hash) {
+    history.replaceState(null, "", hash);
+    ui.route = parseRoute();
+  }
+  window.addEventListener("hashchange", () => {
+    ui.route = parseRoute();
+    closeBell();
+    rerender();
+  });
+  const agentHref = (key, taskId) => `#/agent/${enc(key)}${taskId ? `?task=${enc(taskId)}` : ""}`;
+  const reviewHref = (id) => `#/review/${enc(id)}`;
+  function openTask(t) {
+    if (t.column === "needs" && t.needs?.[0]) return go(reviewHref(`${t.id}#${t.needs[0].requestId}`));
+    if (t.column === "review" && t.result) return go(reviewHref(`${t.id}#result`));
+    go(agentHref(t.agentKey, t.id));
+  }
+
+  // ---------- chrome ----------
+
+  function initials() {
+    const u = S?.hub?.user;
+    const name = String(u?.name || u?.login || "").trim();
+    if (!name) return "Me";
+    const words = name.split(/[\s._-]+/).filter(Boolean);
+    return (words.length > 1 ? words[0][0] + words[words.length - 1][0] : name.slice(0, 2)).toUpperCase();
+  }
+
+  function rail() {
+    const page = ui.route.page;
+    const c = S.model.counts;
+    const badge = c.needs ? h("span", { class: "badge t-purple", title: `${c.needs} need you` }, c.needs)
+      : c.review ? h("span", { class: "badge t-orange", title: `${c.review} to review` }, c.review) : null;
+    const item = (id, ic, label, extra) => h("a", {
+      class: `rail-item${page === id || (id === "overview" && page === "agent") ? " on" : ""}`,
+      href: id === "overview" ? "#/" : `#/${id}`,
+      title: label,
+      "aria-label": label,
+    }, icon(ic), extra);
+    return h("nav", { class: "rail" },
+      h("a", { class: "logo", href: "#/", title: "Agent Hub" }, icon("logo")),
+      h("div", { class: "rail-items" },
+        item("overview", "grid", "Your AI team"),
+        item("review", "review", "Review queue", badge),
+        item("schedule", "calendar", "Schedule"),
+        item("usage", "usage", "Usage"),
+        item("settings", "settings", "Settings")),
+      h("div", { class: "me", title: S.hub.user?.name || S.hub.user?.login || "You" }, initials()));
+  }
+
+  function titles() {
+    const visible = S.model.agents.filter((a) => a.visible).length;
+    const home = h("a", { href: "#/" }, "Agent Hub");
+    const sep = h("span", { class: "sep" }, "›");
+    switch (ui.route.page) {
+      case "agent": {
+        const a = D.agents.get(ui.route.key);
+        return [[home, sep, h("span", {}, a ? (a.kind === "project" ? "Project" : a.kind === "automation" ? "Automation" : a.kind === "workflow" ? "Workflow" : "Agent") : "Agent")], a?.name || "Agent"];
+      }
+      case "review": return [[home, sep, h("span", {}, "Review")], "Review queue"];
+      case "schedule": return [[home, sep, h("span", {}, "Schedule")], "Schedule"];
+      case "usage": return [[home, sep, h("span", {}, "Usage")], "Usage"];
+      case "settings": return [[home, sep, h("span", {}, "Settings")], "Settings"];
+      default: return [[home, h("span", {}, `· ${plural(visible, "agent")}`)], "Your AI team"];
+    }
+  }
+
+  function header() {
+    const [crumbs, title] = titles();
+    const needs = S.model.counts.needs;
+    return h("header", { class: "head" },
+      h("div", { class: "head-l" }, h("div", { class: "crumbs" }, crumbs), h("h1", { class: "title" }, title)),
+      h("div", { class: "head-r" },
+        h("button", { class: "ask", onclick: () => openPalette() }, icon("sparkle", "spark"),
+          h("span", { class: "ask-text" }, `Ask ${orchName()} anything…`), h("kbd", {}, IS_MAC ? "⌘K" : "Ctrl K")),
+        h("button", { class: "icon-btn bell", title: needs ? `${needs} need you` : "Nothing needs you", "aria-label": "Needs you", onclick: toggleBell },
+          icon("bell"), needs ? h("i", { class: "bell-dot" }) : null)));
+  }
+
+  function banners() {
+    const out = [];
+    if (conn.online === false) {
+      out.push(h("div", { class: "banner t-red" }, icon("alert"),
+        h("div", { class: "grow" }, h("b", {}, "Hub offline. "), "Reconnecting… Any running Copilot session's Agent Hub sidecar restarts it within a minute, or run ",
+          h("code", {}, "npm start"), " in the agent-hub folder. What you see is the last known state."),
+        h("button", { class: "btn sm soft", onclick: probe }, icon("refresh"), "Retry")));
+    }
+    if (S.hub.killSwitch) {
+      out.push(h("div", { class: "banner t-orange" }, icon("shield"),
+        h("div", { class: "grow" }, h("b", {}, "Kill switch is on. "), "Sidecars stay inert, so nothing is live and messages aren't delivered. Run ",
+          h("code", {}, "npm run enable"), " to turn it off.")));
+    }
+    if (S.hub.appDb && !S.hub.appDb.ok) {
+      out.push(h("div", { class: "banner t-orange" }, icon("alert"),
+        h("div", { class: "grow" }, h("b", {}, "Can't read the Copilot app's data. "), "Projects, automations and workflows may be missing",
+          S.hub.appDb.error ? ` (${cut(S.hub.appDb.error, 160)})` : "", ".")));
+    }
+    return out.length ? h("div", { class: "banners" }, out) : null;
+  }
+
+  function bootScreen() {
+    const logo = h("span", { class: "logo big" }, icon("logo"));
+    if (!conn.auth) {
+      return h("div", { class: "boot" }, h("div", { class: "boot-card" }, logo, h("h1", {}, "Sign in to Agent Hub"),
+        h("p", {}, "This browser doesn't have the hub's token yet. In the agent-hub folder run ", h("code", {}, "npm run url"), " and open the link it prints.")));
+    }
+    if (conn.online === false) {
+      return h("div", { class: "boot" }, h("div", { class: "boot-card" }, logo, h("h1", {}, "Agent Hub is offline"),
+        h("p", {}, "A running Copilot session's Agent Hub sidecar restarts the hub within a minute. You can also run ", h("code", {}, "npm start"), " in the agent-hub folder."),
+        h("button", { class: "btn primary", onclick: probe }, icon("refresh"), "Try again")));
+    }
+    return h("div", { class: "boot" }, h("div", { class: "boot-card" }, logo, h("h1", {}, "Connecting to Agent Hub…")));
+  }
+
+  // ---------- page: overview ("Your AI team") ----------
+
+  function pageOverview() {
+    const agents = S.model.agents.filter((a) => a.visible);
+    return h("div", { class: "overview" },
+      agents.length
+        ? h("div", { class: "strip", "data-scroll": "strip" }, agents.map(agentCard))
+        : emptyCard("No agents in view yet", "Projects, automations, workflows and sessions show up here as soon as they do something."),
+      pipeline(agents));
+  }
+
+  function agentCard(a) {
+    return h("a", { class: "card acard", href: agentHref(a.key), title: a.description || a.name },
+      h("div", { class: "acard-top" }, avatar(a), statusPill(a.status)),
+      h("div", { class: "acard-name" }, a.pinned ? icon("pin", "pin") : null, a.name),
+      h("div", { class: "acard-now" }, a.nowLine),
+      h("div", { class: "acard-foot" }, h("span", {}, `${plural(a.tasksToday, "task")} today`), h("b", {}, `${a.progressPct ?? 0}%`)),
+      bar(a.progressPct ?? 0, TONE[a.status]));
+  }
+
+  function pipelineTasks() {
+    const visible = new Set(S.model.agents.filter((a) => a.visible).map((a) => a.key));
+    const since = ui.range === "today" ? startOfToday() : Date.now() - 7 * DAY;
+    return S.model.tasks.filter((t) => !t.hidden && visible.has(t.agentKey)
+      && (ui.agent === "all" || t.agentKey === ui.agent)
+      && (t.column !== "done" || ms(t.doneAt || t.lastEventAt) >= since));
+  }
+
+  function pipeline(agents) {
+    const by = Object.fromEntries(COLUMNS.map((c) => [c.id, []]));
+    for (const t of pipelineTasks()) by[t.column]?.push(t);
+    by.queued.sort((a, b) => ms(a.startsAt || a.createdAt) - ms(b.startsAt || b.createdAt));
+    by.working.sort((a, b) => ms(b.lastEventAt) - ms(a.lastEventAt));
+    by.review.sort((a, b) => ms(b.readyAt) - ms(a.readyAt));
+    by.needs.sort((a, b) => ms(a.needs[0]?.since) - ms(b.needs[0]?.since));
+    by.done.sort((a, b) => ms(b.doneAt) - ms(a.doneAt));
+    if (ui.agent !== "all" && !agents.some((a) => a.key === ui.agent)) ui.agent = "all";
+    const scope = ui.agent === "all" ? agents : agents.filter((a) => a.key === ui.agent);
+    const count = ui.range === "today" ? scope.reduce((n, a) => n + a.tasksToday, 0) : scope.reduce((n, a) => n + a.tasksWeek, 0);
+    const needs = by.needs.length;
+    const agentSelect = h("label", { class: "chip" }, icon("people"),
+      h("select", {
+        class: "chip-select",
+        "aria-label": "Filter by agent",
+        onchange: (e) => {
+          ui.agent = e.target.value;
+          e.target.blur();
+          rerender();
+        },
+      }, h("option", { value: "all", selected: ui.agent === "all" }, "All agents"), agents.map((a) => h("option", { value: a.key, selected: ui.agent === a.key }, a.name))));
+    const range = h("div", { class: "seg" }, icon("calendar"),
+      [["today", "Today"], ["week", "This week"]].map(([id, label]) => h("button", {
+        class: ui.range === id ? "on" : null,
+        onclick: () => {
+          ui.range = id;
+          rerender();
+        },
+      }, label)));
+    return h("section", { class: "panel pipeline" },
+      h("div", { class: "panel-head" },
+        h("div", {}, h("h2", { class: "panel-title" }, "Task pipeline"),
+          h("div", { class: "sub" }, `${plural(count, "task")} ${ui.range === "today" ? "today" : "this week"} · ${needs} need${needs === 1 ? "s" : ""} you`)),
+        h("div", { class: "row gap" }, agentSelect, range,
+          h("button", { class: "btn primary", onclick: () => openNewTask(ui.agent === "all" ? null : ui.agent) }, icon("plus"), "New task"))),
+      h("div", { class: "kanban" }, COLUMNS.map((c) => column(c, by[c.id]))));
+  }
+
+  function column(col, list) {
+    const shown = list.slice(0, 40);
+    return h("div", { class: `kcol k-${col.id}` },
+      h("div", { class: "kcol-head" }, h("i", { class: `pdot t-${col.tone}` }), h("span", {}, col.label), h("span", { class: "kcount" }, list.length)),
+      h("div", { class: "kcol-body", "data-scroll": `col:${col.id}` },
+        shown.length ? shown.map(taskCard) : h("div", { class: "kempty" }, col.empty),
+        list.length > shown.length ? h("div", { class: "kempty" }, `+${list.length - shown.length} more`) : null));
+  }
+
+  function taskCard(t) {
+    const a = D.agents.get(t.agentKey);
+    const need = t.needs?.[0];
+    let right;
+    if (t.column === "queued") right = t.startsAt ? `Starts ${timeLabel(t.startsAt)}` : "Requested";
+    else if (t.column === "working") right = t.progressPct != null ? h("b", {}, `${t.progressPct}%`) : null;
+    else if (t.column === "review") right = `Ready ${agoText(t.readyAt)}`;
+    else if (t.column === "needs") right = `${NEED_LABEL[need?.kind] || "Needs you"} · ${ago(need?.since)}`;
+    else right = h("span", { class: "done-at" }, icon("check"), timeLabel(t.doneAt));
+    const line = t.column === "needs" ? need?.text : t.column === "working" || t.column === "queued" ? t.oneLiner : null;
+    return h("div", {
+      class: `tcard tc-${t.column}`,
+      role: "button",
+      tabindex: "0",
+      title: t.oneLiner || t.title,
+      onclick: () => openTask(t),
+      onkeydown: onEnter(() => openTask(t)),
+    },
+    h("div", { class: "tc-title" }, t.title),
+    line ? h("div", { class: "tc-line" }, line) : null,
+    h("div", { class: "tc-meta" }, agentChip(a), right ? h("span", { class: "tc-right" }, right) : null),
+    t.column === "working" && t.progressPct != null ? bar(t.progressPct, "blue") : null,
+    t.column === "review" && t.result?.prs?.length ? h("div", { class: "tc-prs" }, icon("pr"), plural(t.result.prs.length, "pull request")) : null,
+    t.column === "needs" && need ? needButtons(t, need) : null);
+  }
+
+  function needButtons(t, n) {
+    const id = `${t.id}#${n.requestId}`;
+    const stop = (fn) => (e) => {
+      e.stopPropagation();
+      fn(e);
+    };
+    const review = h("button", { class: "btn sm soft", onclick: stop(() => go(reviewHref(id))) }, "Review");
+    if (isSent(id)) return h("div", { class: "tc-actions" }, h("span", { class: "sent-note" }, icon("check"), "Answer sent"));
+    if (n.kind === "plan" && n.answerable) {
+      return h("div", { class: "tc-actions" }, h("button", { class: "btn sm primary", onclick: stop((e) => approvePlan(t, n, e.currentTarget)) }, "Approve"), review);
+    }
+    if (n.answerable) return h("div", { class: "tc-actions" }, h("button", { class: "btn sm primary", onclick: stop(() => go(reviewHref(id))) }, "Answer"));
+    return h("div", { class: "tc-actions" }, openInCopilot(t.sessionId, "btn sm primary", "Open"), review);
+  }
+
+  async function approvePlan(t, n, btn) {
+    const action = n.recommendedAction || (n.actions?.length ? n.actions[0] : null);
+    const response = action ? { approved: true, selectedAction: action } : { approved: true };
+    const done = await act(btn, () => api("POST", "/api/answers", { session_id: t.sessionId, request_id: n.requestId, kind: "plan", response }),
+      `Plan approved${action ? ` (${PLAN_ACTION[action] || action})` : ""}.`);
+    if (done) {
+      sent.set(`${t.id}#${n.requestId}`, Date.now());
+      rerender();
+    }
+  }
+
+  // ---------- page: agent ----------
+
+  function pageAgent() {
+    const key = ui.route.key;
+    const a = key ? D.agents.get(key) : null;
+    if (!a) {
+      return emptyCard("This agent isn't in view", "It may be hidden, or it hasn't done anything for a while.",
+        h("a", { class: "btn soft", href: "#/" }, icon("back"), "Back to your team"));
+    }
+    const tasks = S.model.tasks
+      .filter((t) => t.agentKey === key && !t.hidden)
+      .sort((x, y) => COLUMN_ORDER[x.column] - COLUMN_ORDER[y.column] || ms(y.lastEventAt || y.startsAt || y.createdAt) - ms(x.lastEventAt || x.startsAt || x.createdAt));
+    const want = ui.route.task || ui.picked.get(key);
+    const t = tasks.find((x) => x.id === want) || tasks[0] || null;
+    return h("div", { class: "agent-page" }, profile(a, t), currentTask(a, t, tasks), activityPanel(a));
+  }
+
+  function profile(a, t) {
+    return h("section", { class: "card col prof", "data-scroll": `prof:${a.key}` },
+      h("div", { class: "prof-top" },
+        h("button", { class: "round-btn", title: "Back", "aria-label": "Back", onclick: () => (history.length > 1 ? history.back() : go("#/")) }, icon("back")),
+        statusPill(a.status)),
+      avatar(a, "xl"),
+      h("h2", { class: "prof-name" }, a.name),
+      h("p", { class: "prof-desc" }, a.description),
+      h("div", { class: "stats" }, stat(a.tasksToday, "Tasks today"), stat(a.tasksWeek, "This week"), stat(a.donePct == null ? "–" : `${a.donePct}%`, "Done")),
+      h("div", { class: "label" }, "Tools"),
+      a.tools.length
+        ? h("div", { class: "tools" }, a.tools.map((x) => h("span", {
+          class: "tool-chip",
+          title: x.kind === "mcp" ? `MCP server · ${plural(x.count, "call")}` : `Repository · ${plural(x.count, "session")}`,
+        }, icon(x.kind === "mcp" ? "plug" : "code"), h("span", {}, x.name))))
+        : h("div", { class: "muted small tools" }, "No MCP servers or repositories used yet"),
+      h("div", { class: "label" }, "Limits"),
+      h("div", { class: "limits" }, limitRows(a)),
+      a.note ? noteCard(a) : null,
+      h("div", { class: "grow" }),
+      h("div", { class: "prof-actions" },
+        h("button", {
+          class: "btn soft",
+          disabled: !a.targetLive,
+          title: a.targetLive ? "Stop its current turn" : "Its session isn't running, so there's nothing to stop",
+          onclick: (e) => stopSession(a.targetSessionId, a.name, e.currentTarget),
+        }, icon("stop"), "Stop"),
+        h("button", { class: "btn ghost", onclick: () => openEdit(a) }, icon("edit"), "Edit"),
+        openInCopilot(a.targetSessionId || t?.sessionId || a.sessionIds[0], "btn ghost", "Open in Copilot")));
+  }
+
+  function limitRows(a) {
+    const rows = [];
+    const row = (tone, ic, text, title) => h("div", { class: "limit", title }, h("span", { class: `lim-ic t-${tone}` }, icon(ic)), h("span", {}, text));
+    if (a.mode === "autopilot") rows.push(row("green", "check", "Runs on its own (autopilot)"));
+    else if (a.mode === "interactive") rows.push(row("purple", "shield", "Asks you as it goes (interactive)"));
+    else if (a.mode === "plan") rows.push(row("purple", "list", "Plans first, then asks you"));
+    else if (a.mode) rows.push(row("grey", "dot", `Mode: ${a.mode}`));
+    if (a.autoApprove === true) rows.push(row("green", "check", "Approves tool permissions on its own"));
+    else if (a.autoApprove === false) rows.push(row("purple", "shield", "Tool permissions need your approval"));
+    for (const s of a.schedules) {
+      const when = s.paused ? "paused" : s.stalled ? `stalled, was due ${timeLabel(s.nextRunAt)}` : s.nextRunAt ? `next ${timeLabel(s.nextRunAt)}` : "";
+      rows.push(row(s.stalled ? "orange" : "blue", s.stalled ? "alert" : "clock", `${s.text}${when ? ` · ${when}` : ""}`, s.name));
+    }
+    if (!a.schedules.length) rows.push(row("grey", "chat", "No schedule: works when you message it"));
+    if (!a.mode && a.autoApprove == null) rows.unshift(row("grey", "help", "Mode unknown until its session reports in"));
+    return rows;
+  }
+
+  function noteCard(a) {
+    const n = a.note;
+    const actions = n.actions || [];
+    return h("div", { class: "note" },
+      h("div", { class: "note-head" }, h("span", { class: "note-ic" }, icon("sparkle")), `${orchName()} note`),
+      h("div", { class: "note-text" }, n.text),
+      h("div", { class: "note-actions" },
+        actions.map((x, i) => noteAction(a, x, i)),
+        actions.some((x) => x.type === "dismiss") ? null : h("button", { class: "btn sm ghost", onclick: (e) => noteDo(a, "dismiss", e.currentTarget) }, "Not now")));
+  }
+
+  function noteAction(a, x, i) {
+    const cls = i === 0 ? "btn sm primary" : "btn sm ghost";
+    if (x.type === "open_url") return h("a", { class: cls, href: x.url, target: x.url.startsWith("https://") ? "_blank" : null, rel: "noopener noreferrer" }, x.label);
+    if (x.type === "open_task") {
+      return h("button", {
+        class: cls,
+        onclick: () => {
+          const t = D.tasks.get(x.task_id);
+          if (t) openTask(t);
+          else toast("That task isn't in view any more.", "error");
+        },
+      }, x.label);
+    }
+    if (x.type === "dismiss") return h("button", { class: cls, onclick: (e) => noteDo(a, "dismiss", e.currentTarget) }, x.label);
+    return h("button", {
+      class: cls,
+      title: `Sends: ${x.text}`,
+      onclick: (e) => {
+        // The curator wrote this text, so show it before it goes out with your authority.
+        if (window.confirm(`Send this message${a.targetSessionId || x.session_id ? "" : ` to ${orchName()}`}?\n\n${x.text}`)) noteDo(a, i, e.currentTarget);
+      },
+    }, x.label);
+  }
+
+  function noteDo(a, action, btn) {
+    return act(btn, () => api("POST", `/api/agents/${enc(a.key)}/note`, { action }), action === "dismiss" ? "Note dismissed" : "Sent");
+  }
+
+  function stopSession(sessionId, name, btn) {
+    if (!sessionId || !window.confirm(`Stop the current turn in ${name}?`)) return;
+    act(btn, () => api("POST", `/api/sessions/${enc(sessionId)}/abort`, {}), "Stop requested");
+  }
+
+  function taskSwitcher(a, tasks, t) {
+    return h("label", { class: "switcher" }, h("span", { class: "muted small" }, `Task ${tasks.indexOf(t) + 1} of ${tasks.length}`),
+      h("select", {
+        class: "chip-select",
+        "aria-label": "Switch task",
+        onchange: (e) => {
+          const id = e.target.value;
+          e.target.blur();
+          ui.picked.set(a.key, id);
+          replaceRoute(agentHref(a.key, id));
+          rerender();
+        },
+      }, tasks.map((x) => h("option", { value: x.id, selected: x.id === t.id }, `${COLUMN_LABEL[x.column]} · ${cut(x.title, 70)}`))));
+  }
+
+  function currentTask(a, t, tasks) {
+    const box = (...kids) => h("section", { class: "card col task" }, kids);
+    const switcher = t && tasks.length > 1 ? taskSwitcher(a, tasks, t) : null;
+    if (!t) {
+      return box(h("h2", { class: "task-title" }, "Nothing in view"), h("p", { class: "muted" }, "This agent has no current or recent task."),
+        h("div", { class: "grow" }), a.targetSessionId ? composer(a.targetSessionId, a.targetLive, `Message ${a.name}…`) : null);
+    }
+    if (t.kind === "scheduled") {
+      return box(switcher, taskHead(t, `Starts ${timeLabel(t.startsAt)}`, pill("grey", "Queued")),
+        h("p", { class: "muted" }, `${t.oneLiner}. This run hasn't started yet; it shows up as working when it does.`));
+    }
+    if (t.kind === "request") {
+      return box(switcher, taskHead(t, `Requested ${agoText(t.createdAt)}`, pill("grey", "Queued")),
+        h("p", { class: "muted" }, t.oneLiner),
+        h("div", { class: "row gap" }, h("button", { class: "btn soft", onclick: (e) => cancelRequest(t, e.currentTarget) }, icon("close"), "Cancel request")));
+    }
+    const c = ensure(cache.task, t.id, `/api/tasks/${enc(t.id)}`);
+    const d = c.data?.detail || null;
+    const sub = t.column === "working" ? [t.startedAt ? `Started ${timeLabel(t.startedAt)}` : "Working", d?.etaAt ? `about ${dur(ms(d.etaAt) - Date.now())} left` : null].filter(Boolean).join(" · ")
+      : t.column === "review" ? `Ready ${agoText(t.readyAt)}`
+      : t.column === "needs" ? `Waiting on you since ${timeLabel(t.needs[0]?.since)}`
+      : t.doneAt ? `Done ${timeLabel(t.doneAt)}` : "";
+    const top = t.todo ? pill(TONE[t.column] || "grey", `${t.todo.done} of ${t.todo.total} done`) : statusPill(t.column);
+    const result = d?.result;
+    const latest = d?.latest && (!result || result.kind !== "message" || result.text !== d.latest.text) ? d.latest : null;
+    return box(
+      switcher,
+      taskHead(t, sub, top),
+      t.todo ? bar((t.todo.done / t.todo.total) * 100, TONE[t.column] || "blue") : null,
+      h("div", { class: "task-scroll", "data-scroll": `task:${t.id}` },
+        t.needs.map((n) => h("div", { class: "callout t-purple" }, icon(n.kind === "plan" ? "list" : n.kind === "permission" ? "shield" : "help"),
+          h("div", { class: "grow" }, h("b", {}, `${NEED_LABEL[n.kind] || "Needs you"}: `), cut(n.text, 400)),
+          h("a", { class: "btn sm primary", href: reviewHref(`${t.id}#${n.requestId}`) }, n.answerable ? "Answer" : "Review"))),
+        d?.steps?.length ? steps(d.steps) : h("p", { class: "muted small steps-empty" }, c.loading && !d ? "Loading…" : "No steps reported yet. Steps appear when the agent writes a todo list."),
+        d ? h("div", { class: "label" }, "Results so far") : null,
+        d ? resultTiles(d) : null,
+        d?.prs?.length ? h("div", { class: "pr-row" }, d.prs.map(prLink)) : null,
+        d?.recentFiles?.length ? h("div", { class: "files" }, d.recentFiles.map((f) => h("span", { class: "file-chip", title: f }, icon("file"), baseName(f)))) : null,
+        result && (t.column === "review" || t.column === "done") ? messageCard(result.kind === "error" ? "alert" : "checks", RESULT_KIND[result.kind] || "Result", result.at, result.text, `res:${t.id}`) : null,
+        latest ? messageCard("chat", "Latest message", latest.at, latest.text, `msg:${t.id}`) : null),
+      composer(t.sessionId, t.live, `Message ${cut(t.title, 40)}…`));
+  }
+
+  function taskHead(t, sub, right) {
+    return h("div", { class: "task-head" },
+      h("div", { class: "grow" }, h("h2", { class: "task-title" }, t.title), sub ? h("div", { class: "sub" }, sub) : null),
+      right);
+  }
+
+  function steps(list) {
+    const MAX = 7;
+    let start = 0;
+    if (list.length > MAX) {
+      const open = list.findIndex((s) => s.status !== "done");
+      start = Math.max(0, Math.min((open < 0 ? list.length : open) - 2, list.length - MAX));
+    }
+    const shown = list.slice(start, start + MAX);
+    const firstPending = list.findIndex((s) => s.status === "pending");
+    return h("ol", { class: "steps" },
+      start ? h("li", { class: "step s-done s-more" }, h("span", { class: "step-ic" }, icon("check")), h("div", { class: "step-sub" }, `${plural(start, "earlier step")} done`)) : null,
+      shown.map((s, k) => {
+        const n = start + k + 1;
+        const mark = s.status === "done" ? icon("check") : s.status === "working" ? h("i", { class: "step-dot" }) : s.status === "blocked" ? icon("alert") : h("span", {}, n);
+        const sub = s.status === "done" ? (s.doneAt ? `Done ${timeLabel(s.doneAt)}` : "Done")
+          : s.status === "working" ? (s.startedAt ? `Started ${timeLabel(s.startedAt)}` : "In progress")
+          : s.status === "blocked" ? "Blocked" : n - 1 === firstPending ? "Up next" : "Pending";
+        return h("li", { class: `step s-${s.status}` }, h("span", { class: "step-ic" }, mark),
+          h("div", { class: "step-body" }, h("div", { class: "step-title" }, s.title), h("div", { class: "step-sub" }, sub)),
+          s.status === "working" ? pill("blue", "Working") : null);
+      }),
+      list.length > start + MAX ? h("li", { class: "step s-pending s-more" }, h("span", { class: "step-ic" }, "…"), h("div", { class: "step-sub" }, `${plural(list.length - start - MAX, "more step")}`)) : null);
+  }
+
+  function resultTiles(d) {
+    const tile = (n, label, tone) => h("div", { class: "rtile" }, h("div", { class: "rnum" }, n), h("div", { class: "rlabel" }, h("i", { class: `pdot t-${tone}` }), label));
+    return h("div", { class: "rtiles" },
+      tile(d.results.files, d.results.files === 1 ? "file changed" : "files changed", "yellow"),
+      tile(d.results.prs, d.results.prs === 1 ? "pull request" : "pull requests", "green"),
+      tile(fmtNum(d.results.toolCalls), "tool calls", "blue"),
+      tile(fmtNum(d.results.tokens), "tokens", "purple"));
+  }
+
+  function messageCard(ic, label, at, text, key) {
+    const long = String(text || "").length > 700;
+    const open = ui.expanded.has(key);
+    return h("div", { class: "msg-card" },
+      h("div", { class: "msg-head" }, icon(ic), h("span", { class: "grow" }, label), h("span", { class: "muted small" }, timeLabel(at))),
+      h("div", { class: long && !open ? "clamp" : null }, md(text)),
+      long ? h("button", {
+        class: "link-btn",
+        onclick: () => {
+          if (open) ui.expanded.delete(key);
+          else ui.expanded.add(key);
+          rerender();
+        },
+      }, open ? "Show less" : "Show more") : null);
+  }
+
+  function composer(sessionId, live, placeholder) {
+    const k = `compose:${sessionId}`;
+    const send = async (mode, btn) => {
+      const text = (drafts.get(k) || "").trim();
+      if (!text) return toast("Type a message first.", "error");
+      const done = await act(btn, () => api("POST", `/api/sessions/${enc(sessionId)}/messages`, { text, mode }),
+        mode === "immediate" ? "Sent. It lands in the running turn." : live ? "Queued for its next turn." : "Queued. It's delivered when the session next runs.");
+      if (done) {
+        drafts.delete(k);
+        rerender();
+      }
+    };
+    const input = draftInput("textarea", k, {
+      class: "composer-input",
+      rows: "2",
+      placeholder,
+      onkeydown: (e) => {
+        if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+          e.preventDefault();
+          send(live ? "immediate" : "enqueue");
+        }
+      },
+    });
+    return h("div", { class: "composer" }, input,
+      h("div", { class: "composer-bar" },
+        h("span", { class: "muted small" }, h("i", { class: `pdot t-${live ? "green" : "grey"}` }), live ? " Live · Steer now lands in the running turn" : " Not running · a queued message waits for its next run"),
+        h("div", { class: "row gap-s" },
+          live ? h("button", { class: "btn sm ghost", title: "Stop the current turn", onclick: (e) => stopSession(sessionId, "this session", e.currentTarget) }, icon("stop"), "Stop") : null,
+          h("button", { class: "btn sm soft", onclick: (e) => send("enqueue", e.currentTarget) }, "Queue"),
+          h("button", { class: "btn sm primary", disabled: !live, onclick: (e) => send("immediate", e.currentTarget) }, icon("send"), "Steer now"))));
+  }
+
+  function cancelRequest(t, btn) {
+    act(btn, () => api("POST", `/api/messages/${enc(t.id.replace(/^msg:/, ""))}/cancel`, {}), "Request cancelled");
+  }
+
+  const LOW_SIGNAL = new Set(["search", "shell", "tool"]);
+  /** Shortens absolute Windows paths to their last two segments so feed rows stay readable. */
+  const shortPaths = (text) => String(text).replace(/\b[A-Za-z]:\\[^\s"'<>|,;]+/g, (p) => {
+    const parts = p.split("\\").filter(Boolean);
+    return parts.length > 3 ? `…\\${parts.slice(-2).join("\\")}` : p;
+  });
+
+  function activityPanel(a) {
+    const c = ensure(cache.activity, a.key, `/api/agents/${enc(a.key)}/activity?limit=200`);
+    const all = c.data?.activity || [];
+    const rows = [];
+    for (const r of ui.feedAll ? all : all.filter((x) => !LOW_SIGNAL.has(x.kind))) {
+      const prev = rows[rows.length - 1];
+      if (prev && prev.kind === r.kind && prev.text === r.text && prev.sessionId === r.sessionId) prev.repeat = (prev.repeat || 1) + 1;
+      else if (rows.length < 80) rows.push({ ...r });
+    }
+    const live = a.targetLive || S.sessions.some((s) => s.live && a.sessionIds.includes(s.id));
+    const items = [];
+    let day = null;
+    for (const r of rows) {
+      const heading = dayHeading(r.ts);
+      if (heading !== day) {
+        day = heading;
+        if (heading !== "Today" || items.length) items.push(h("div", { class: "fday" }, heading));
+      }
+      items.push(feedRow(r, a));
+    }
+    const toggle = h("div", { class: "seg mini" }, [[false, "Highlights"], [true, "All"]].map(([v, label]) => h("button", {
+      class: !!ui.feedAll === v ? "on" : null,
+      title: v ? "Every tool call" : "Hides searches, shell commands and other routine tool calls",
+      onclick: () => {
+        ui.feedAll = v;
+        rerender();
+      },
+    }, label)));
+    return h("section", { class: "card col act" },
+      h("div", { class: "act-head" }, h("h2", { class: "col-title" }, "Activity"), toggle),
+      h("div", { class: "sub live-line" }, h("i", { class: `pdot t-${live ? "green" : "grey"}` }), live ? "Live · today" : a.lastEventAt ? `Last update ${agoText(a.lastEventAt)}` : "No activity yet"),
+      h("div", { class: "feed", "data-scroll": `feed:${a.key}` },
+        items.length ? items : h("div", { class: "muted small pad-y" }, c.loading || !c.data ? "Loading…"
+          : all.length ? "Only routine tool calls so far. Switch to All to see them." : "Nothing recorded yet. Activity appears once its sessions report in.")));
+  }
+
+  function feedRow(r, a) {
+    const [ic, tone] = ACTIVITY[r.kind] || ACTIVITY.tool;
+    const actor = r.orchestrator ? orchName() : r.sessionId === a.targetSessionId ? a.name : r.sessionTitle;
+    const text = shortPaths(r.kind === "handoff" ? `${actor} ${r.text}` : r.text);
+    return h("div", { class: "frow" }, h("span", { class: `fic t-${tone}` }, icon(ic)),
+      h("div", { class: "fbody" }, h("div", { class: "ftext", title: r.text }, text, r.repeat ? h("span", { class: "repeat" }, ` ×${r.repeat}`) : null),
+        h("div", { class: "fmeta" }, clockOnly(r.ts), a.sessionIds.length > 1 && r.kind !== "handoff" ? ` · ${cut(r.sessionTitle, 40)}` : "")));
+  }
+
+  // ---------- page: review queue ----------
+
+  function pageReview() {
+    const r = S.model.review;
+    let tab = REVIEW_TABS.find((x) => x.id === ui.rtab) || REVIEW_TABS[0];
+    const inTab = (i, t) => !t.types || t.types.includes(i.type);
+    const routed = ui.route.item ? D.items.get(ui.route.item) : null;
+    if (routed && !inTab(routed, tab)) {
+      tab = REVIEW_TABS[0];
+      ui.rtab = "all";
+    }
+    const items = r.items.filter((i) => inTab(i, tab));
+    const sel = routed && items.includes(routed) ? routed : items[0] || null;
+    if (sel && sel.id !== ui.route.item) replaceRoute(reviewHref(sel.id));
+    return h("div", { class: "review-page" }, reviewList(r, items, tab, sel), reviewDetail(sel));
+  }
+
+  function reviewList(r, items, tab, sel) {
+    const blockingCount = r.items.filter(isBlocking).length;
+    return h("section", { class: "card col rq" },
+      h("div", { class: "rq-head" },
+        h("div", {}, h("h2", { class: "col-title" }, "Waiting for review"),
+          h("div", { class: "sub" }, r.items.length ? `${plural(r.items.length, "item")} · oldest ${ago(r.oldestAt)}${blockingCount ? ` · ${blockingCount} blocking` : ""}` : "All clear")),
+        h("button", { class: "round-btn", title: "Mark every result and PR reviewed", "aria-label": "Mark all reviewed", onclick: (e) => markAll(e.currentTarget) }, icon("checks"))),
+      h("div", { class: "tabs" }, REVIEW_TABS.map((x) => {
+        const n = x.types ? r.items.filter((i) => x.types.includes(i.type)).length : r.items.length;
+        return h("button", {
+          class: `tab${tab.id === x.id ? " on" : ""}`,
+          onclick: () => {
+            ui.rtab = x.id;
+            replaceRoute("#/review");
+            rerender();
+          },
+        }, x.label, h("span", { class: "tab-n" }, n));
+      })),
+      h("div", { class: "rq-items", "data-scroll": "rq-items" },
+        items.length ? items.map((i) => reviewRow(i, sel)) : h("div", { class: "kempty" }, tab.id === "all" ? "Nothing is waiting for you." : "Nothing here.")),
+      reviewedToday(r),
+      r.paceClearAt ? h("div", { class: "pace" }, h("span", { class: "note-ic" }, icon("sparkle")), `At this pace the queue is clear by ${clockOnly(r.paceClearAt)}.`) : null);
+  }
+
+  function reviewRow(i, sel) {
+    const a = D.agents.get(i.agentKey);
+    return h("a", { class: `rq-item${sel?.id === i.id ? " on" : ""}${isBlocking(i) ? " blocking" : ""}`, href: reviewHref(i.id) },
+      avatar(a, "sm"),
+      h("div", { class: "rq-body" }, h("div", { class: "rq-title" }, i.title), h("div", { class: "rq-sub" }, `${a?.name || "Agent"} · ${TYPE_LABEL[i.type] || i.type}`)),
+      isSent(i.id) ? pill("blue", "Sent") : h("span", { class: "rq-age" }, ago(i.since)));
+  }
+
+  function reviewedToday(r) {
+    if (!r.reviewedToday.length) return null;
+    return h("div", { class: "rq-done", "data-scroll": "rq-done" },
+      h("div", { class: "label" }, `Reviewed today · ${r.reviewedToday.length}`),
+      r.reviewedToday.slice(0, 12).map((x) => h("div", { class: "rq-done-row" }, avatar(D.agents.get(x.agentKey), "xs"),
+        h("div", { class: "rq-body" }, h("div", { class: "rq-title small" }, x.title), h("div", { class: "rq-sub" }, `${x.resolution} · ${clockOnly(x.at)}`)),
+        h("span", { class: "ok" }, icon("check")))));
+  }
+
+  function markAll(btn) {
+    if (!window.confirm("Mark every waiting result and pull request as reviewed? Questions and plans stay in the queue.")) return;
+    act(btn, () => api("POST", "/api/review/mark-all", {}), (res) => `Marked ${plural(res.count || 0, "item")} reviewed`);
+  }
+
+  function typePill(i) {
+    if (i.type === "error") return pill("red", "Failed");
+    if (isBlocking(i)) return pill("purple", TYPE_LABEL[i.type]);
+    return pill("orange", "Needs review");
+  }
+
+  function reviewDetail(i) {
+    if (!i) {
+      return h("section", { class: "card col rd rd-empty" }, h("span", { class: "big-ic" }, icon("checks")), h("h2", { class: "col-title" }, "You're all caught up"),
+        h("p", { class: "muted" }, "Questions, plans and results from your agents land here."));
+    }
+    const a = D.agents.get(i.agentKey);
+    const t = D.tasks.get(i.taskId);
+    const c = ensure(cache.task, i.taskId, `/api/tasks/${enc(i.taskId)}`);
+    const detail = c.data?.detail || null;
+    const pending = detail?.pending?.find((p) => p.requestId === i.requestId) || null;
+    const need = t?.needs?.find((n) => n.requestId === i.requestId) || null;
+    const asked = isBlocking(i);
+    const head = h("div", { class: "rd-head" }, avatar(a, "md"),
+      h("div", { class: "rd-titles" }, h("h2", { class: "col-title" }, i.title),
+        h("div", { class: "sub" }, `${asked ? "From" : "Written by"} ${a?.name || "an agent"} · ${asked ? "asked" : "ready"} ${agoText(i.since)}`)),
+      typePill(i),
+      h("a", { class: "round-btn", href: agentHref(i.agentKey, i.taskId), title: "Open the task on its agent page", "aria-label": "Open task" }, icon("forward")),
+      openInCopilot(i.sessionId, "round-btn", null));
+    let parts;
+    if (i.type === "question" && (need?.kind || pending?.kind) === "elicitation") parts = formDetail(i, pending, a);
+    else if (i.type === "question") parts = questionDetail(i, pending, a);
+    else if (i.type === "plan") parts = planDetail(i, pending, need, a);
+    else if (i.type === "permission" || i.type === "elicitation") parts = blockedDetail(i, pending);
+    else parts = resultDetail(i, t, detail, a);
+    return h("section", { class: "card col rd" }, head, h("div", { class: "rd-body", "data-scroll": `rd:${i.id}` }, parts[0]), parts[1]);
+  }
+
+  function sentCallout(i) {
+    return h("div", { class: "callout t-blue" }, icon("send"),
+      h("div", {}, h("b", {}, "Answer sent. "), `Sent at ${clockOnly(new Date(sent.get(i.id)).toISOString())}. The session's sidecar delivers it once, and the item clears when the session picks it up.`));
+  }
+  const ANSWER_NOTE = {
+    offline: "This session's sidecar isn't connected, so it can only be answered in the Copilot app.",
+    "old-sidecar": "This session runs an older Agent Hub sidecar that can't deliver answers yet. Answer it in the Copilot app; the sidecar updates when the session restarts.",
+    "app-only": "This request can only be answered in the Copilot app.",
+  };
+  function offlineCallout(i) {
+    return h("div", { class: "callout t-orange" }, icon("alert"),
+      h("div", { class: "grow" }, ANSWER_NOTE[i.answerNote] || ANSWER_NOTE.offline),
+      openInCopilot(i.sessionId, "btn sm soft", "Open in Copilot"));
+  }
+
+  async function sendAnswer(i, kind, response, btn, ok) {
+    const done = await act(btn, () => api("POST", "/api/answers", { session_id: i.sessionId, request_id: i.requestId, kind, response }), ok);
+    if (done) {
+      sent.set(i.id, Date.now());
+      rerender();
+    }
+  }
+
+  function questionDetail(i, p, a) {
+    const k = `ans:${i.id}`;
+    const choices = p?.choices || [];
+    const freeform = p ? p.allowFreeform !== false : true;
+    const done = isSent(i.id);
+    const submit = (btn) => {
+      const answer = String(drafts.get(k) || "").trim();
+      if (!answer) return toast(choices.length ? "Pick a choice or type an answer." : "Type an answer first.", "error");
+      sendAnswer(i, "question", { answer }, btn, `Answer sent to ${a?.name || "the agent"}`);
+    };
+    const body = h("div", { class: "doc" },
+      h("div", { class: "doc-label" }, icon("help"), "Question"),
+      md(p?.text || i.text),
+      choices.length ? h("div", { class: "choices" }, choices.map((choice) => h("button", {
+        class: `choice${drafts.get(k) === choice ? " on" : ""}`,
+        disabled: done || !i.answerable,
+        onclick: () => {
+          drafts.set(k, choice);
+          rerender();
+        },
+      }, choice))) : null,
+      done ? sentCallout(i) : !i.answerable ? offlineCallout(i) : null);
+    const input = freeform ? draftInput("input", k, {
+      class: "spark-input",
+      placeholder: choices.length ? "Pick a choice above, or type your own answer…" : "Type your answer…",
+      disabled: done || !i.answerable,
+      onkeydown: onEnter(() => submit(null)),
+    }) : null;
+    const foot = h("div", { class: "rd-bar" },
+      input ? h("div", { class: "spark-box" }, icon("sparkle"), input) : null,
+      h("div", { class: "rd-actions" }, h("span", { class: "muted small" }, "Your answer goes to this exact question, once."),
+        h("button", { class: "btn primary", disabled: done || !i.answerable, onclick: (e) => submit(e.currentTarget) }, icon("send"), "Send answer")));
+    return [body, foot];
+  }
+
+  function formField(i, name, s, required, disabled) {
+    const k = `form:${i.id}:${name}`;
+    const title = s.title || name;
+    let input;
+    if (s.type === "boolean") {
+      const on = drafts.has(k) ? drafts.get(k) : s.default === true;
+      input = h("label", { class: "check" }, h("input", { type: "checkbox", checked: !!on, disabled, onchange: (e) => drafts.set(k, e.target.checked) }), h("span", {}, title));
+    } else if (s.type === "array") {
+      const it = s.items || {};
+      const opts = Array.isArray(it.enum) ? it.enum.map((v) => [String(v), String(v)]) : Array.isArray(it.anyOf) ? it.anyOf.map((o) => [String(o.const), o.title || String(o.const)]) : [];
+      const cur = new Set(drafts.has(k) ? drafts.get(k) : Array.isArray(s.default) ? s.default.map(String) : []);
+      input = h("div", { class: "checks" }, opts.map(([v, label]) => h("label", { class: "check" }, h("input", {
+        type: "checkbox",
+        checked: cur.has(v),
+        disabled,
+        onchange: (e) => {
+          const next = new Set(drafts.has(k) ? drafts.get(k) : cur);
+          if (e.target.checked) next.add(v);
+          else next.delete(v);
+          drafts.set(k, [...next]);
+        },
+      }), h("span", {}, label))));
+    } else if (Array.isArray(s.enum) || Array.isArray(s.oneOf)) {
+      const opts = Array.isArray(s.enum) ? s.enum.map((v, j) => [String(v), s.enumNames?.[j] ?? String(v)]) : s.oneOf.map((o) => [String(o.const), o.title || String(o.const)]);
+      const cur = drafts.has(k) ? drafts.get(k) : s.default != null ? String(s.default) : "";
+      input = h("select", {
+        class: "input",
+        "data-k": k,
+        disabled,
+        onchange: (e) => {
+          drafts.set(k, e.target.value);
+          e.target.blur();
+        },
+      }, h("option", { value: "", selected: !cur }, required ? "Choose…" : "–"), opts.map(([v, label]) => h("option", { value: v, selected: v === cur }, label)));
+    } else {
+      const num = s.type === "number" || s.type === "integer";
+      input = draftInput("input", k, { class: "input", type: num ? "number" : "text", disabled, placeholder: s.default != null ? String(s.default) : "" });
+    }
+    return h("div", { class: "ffield" },
+      s.type === "boolean" ? null : h("div", { class: "flabel" }, title, required ? h("span", { class: "req" }, " *") : null),
+      input, s.description ? h("div", { class: "fdesc" }, s.description) : null);
+  }
+
+  function formContent(i, schema) {
+    const out = {};
+    for (const [name, s] of Object.entries(schema?.properties || {})) {
+      const k = `form:${i.id}:${name}`;
+      if (s.type === "boolean") {
+        out[name] = drafts.has(k) ? !!drafts.get(k) : s.default === true;
+        continue;
+      }
+      let v = drafts.has(k) ? drafts.get(k) : s.default;
+      if (v === undefined || v === null || v === "") continue;
+      if (s.type === "number" || s.type === "integer") {
+        v = Number(v);
+        if (!Number.isFinite(v)) continue;
+        if (s.type === "integer") v = Math.trunc(v);
+      } else if (s.type === "array") {
+        if (!Array.isArray(v)) continue;
+        v = v.map(String);
+      } else {
+        v = String(v);
+      }
+      out[name] = v;
+    }
+    return out;
+  }
+
+  function formDetail(i, p, a) {
+    const done = isSent(i.id);
+    const off = done || !i.answerable;
+    const schema = p?.schema || null;
+    const required = new Set(schema?.required || []);
+    const body = h("div", { class: "doc" },
+      h("div", { class: "doc-label" }, icon("help"), "Input requested"),
+      md(p?.text || i.text),
+      schema ? h("div", { class: "form" }, Object.entries(schema.properties || {}).map(([name, s]) => formField(i, name, s || {}, required.has(name), off)))
+        : h("p", { class: "muted small" }, "Loading the form…"),
+      done ? sentCallout(i) : !i.answerable ? offlineCallout(i) : null);
+    const foot = h("div", { class: "rd-bar" }, h("div", { class: "rd-actions" },
+      h("button", { class: "btn danger-text", disabled: off, onclick: (e) => sendAnswer(i, "elicitation", { action: "decline" }, e.currentTarget, "Declined") }, icon("close"), "Decline"),
+      h("button", {
+        class: "btn primary",
+        disabled: off || !schema,
+        onclick: (e) => sendAnswer(i, "elicitation", { action: "accept", content: formContent(i, schema) }, e.currentTarget, `Sent to ${a?.name || "the agent"}`),
+      }, icon("send"), "Submit")));
+    return [body, foot];
+  }
+
+  function planDetail(i, p, need, a) {
+    const k = `fb:${i.id}`;
+    const done = isSent(i.id);
+    const off = done || !i.answerable;
+    const actions = p?.actions?.length ? p.actions : need?.actions?.length ? need.actions : [];
+    const rec = p?.recommendedAction || need?.recommendedAction || actions[0] || null;
+    const approve = (action, btn) => sendAnswer(i, "plan", action ? { approved: true, selectedAction: action } : { approved: true }, btn,
+      `Plan approved${action ? ` (${PLAN_ACTION[action] || action})` : ""}`);
+    const sendBack = (btn) => {
+      const feedback = String(drafts.get(k) || "").trim();
+      if (!feedback) return toast("Say what should change before sending the plan back.", "error");
+      sendAnswer(i, "plan", { approved: false, feedback }, btn, "Plan sent back with your feedback");
+    };
+    const body = h("div", { class: "doc" },
+      h("div", { class: "doc-label" }, icon("list"), "Plan"),
+      md(p?.text || i.text),
+      p?.planContent ? h("div", { class: "plan-content" }, md(p.planContent)) : p ? null : h("p", { class: "muted small" }, "Loading the plan…"),
+      done ? sentCallout(i) : !i.answerable ? offlineCallout(i) : null);
+    const others = actions.filter((x) => x !== rec);
+    const foot = h("div", { class: "rd-bar" },
+      h("div", { class: "spark-box" }, icon("sparkle"), draftInput("input", k, { class: "spark-input", placeholder: `Ask ${a?.name || "the agent"} to change the plan…`, disabled: off, onkeydown: onEnter((e) => sendBack(e.currentTarget)) })),
+      h("div", { class: "rd-actions" },
+        h("button", { class: "btn danger-text", disabled: off, onclick: (e) => sendBack(e.currentTarget) }, icon("undo"), "Send back"),
+        h("div", { class: "row gap-s" },
+          others.map((x) => h("button", { class: "btn soft", disabled: off, onclick: (e) => approve(x, e.currentTarget) }, PLAN_ACTION[x] || x)),
+          h("button", { class: "btn primary", disabled: off, onclick: (e) => approve(rec, e.currentTarget) }, icon("check"), rec ? PLAN_ACTION[rec] || rec : "Approve"))));
+    return [body, foot];
+  }
+
+  function blockedDetail(i, p) {
+    const body = h("div", { class: "doc" },
+      h("div", { class: "doc-label" }, icon(i.type === "permission" ? "shield" : "help"), i.type === "permission" ? "Permission request" : "Input request"),
+      md(p?.text || i.text),
+      p?.url ? h("p", {}, link(p.url)) : null,
+      h("div", { class: "callout t-purple" }, icon("shield"),
+        h("div", {}, i.type === "permission"
+          ? "Permission requests are the last safety gate, so they're only answered in the Copilot app, never from the dashboard."
+          : "This request can only be answered in the Copilot app.")));
+    const foot = h("div", { class: "rd-bar" }, h("div", { class: "rd-actions" }, h("span", {}), openInCopilot(i.sessionId, "btn primary", "Open in Copilot")));
+    return [body, foot];
+  }
+
+  function resultDetail(i, t, d, a) {
+    const k = `sb:${i.taskId}`;
+    const r = d?.result || null;
+    const text = r?.text || d?.handoff?.text || t?.result?.preview || i.text;
+    const prs = d?.prs?.length ? d.prs : t?.result?.prs || [];
+    const field = (label, ...value) => [h("div", { class: "df-k" }, label), h("div", { class: "df-v" }, value)];
+    const sendBack = (btn) => {
+      const feedback = String(drafts.get(k) || "").trim();
+      if (!feedback) return toast(`Say what ${a?.name || "the agent"} should change first.`, "error");
+      act(btn, () => api("POST", `/api/tasks/${enc(i.taskId)}/send-back`, { feedback }), `Sent back to ${a?.name || "the agent"}`).then((done) => {
+        if (done) {
+          drafts.delete(k);
+          rerender();
+        }
+      });
+    };
+    const body = h("div", { class: "doc" },
+      h("div", { class: "doc-fields" },
+        field("Type", RESULT_KIND[r?.kind || t?.result?.kind] || TYPE_LABEL[i.type] || "Result"),
+        field("Session", t?.title || i.title),
+        d?.branch ? field("Branch", d.branch) : null,
+        prs.length ? field("Pull requests", h("div", { class: "pr-row" }, prs.map(prLink))) : null,
+        d?.recentFiles?.length ? field("Files", `${plural(d.results.files, "file")} changed · ${d.recentFiles.slice(0, 4).map(baseName).join(", ")}`) : null),
+      md(text));
+    const foot = h("div", { class: "rd-bar" },
+      h("div", { class: "spark-box" }, icon("sparkle"), draftInput("input", k, { class: "spark-input", placeholder: `Ask ${a?.name || "the agent"} for changes…`, onkeydown: onEnter((e) => sendBack(e.currentTarget)) })),
+      h("div", { class: "rd-actions" },
+        h("button", { class: "btn danger-text", onclick: (e) => sendBack(e.currentTarget) }, icon("undo"), "Send back"),
+        h("div", { class: "row gap-s" },
+          h("a", { class: "btn soft", href: agentHref(i.agentKey, i.taskId) }, "Open task"),
+          h("button", {
+            class: "btn primary",
+            onclick: (e) => act(e.currentTarget, () => api("POST", `/api/tasks/${enc(i.taskId)}/review`, { action: "reviewed" }), "Marked reviewed"),
+          }, icon("check"), "Mark reviewed"))));
+    return [body, foot];
+  }
+
+  // ---------- page: schedule ----------
+
+  function pageSchedule() {
+    const list = S.model.schedule;
+    const now = Date.now();
+    const upcoming = list.filter((s) => !s.paused && !s.stalled && s.nextRunAt).sort((a, b) => ms(a.nextRunAt) - ms(b.nextRunAt));
+    const section = (title, rows, note) => (rows.length ? h("section", { class: "card pad sched" },
+      h("div", { class: "panel-head" }, h("div", {}, h("h2", { class: "panel-title" }, title), note ? h("div", { class: "sub" }, note) : null), h("span", { class: "kcount" }, rows.length)),
+      rows.map(schedRow)) : null);
+    return h("div", { class: "narrow" },
+      section("Next 24 hours", upcoming.filter((s) => ms(s.nextRunAt) - now <= DAY), "Runs show up as Queued on the pipeline"),
+      section("Later", upcoming.filter((s) => ms(s.nextRunAt) - now > DAY)),
+      section("Stalled", list.filter((s) => s.stalled), "Their next run time has passed and the app hasn't started them. Re-arm them in the Copilot app."),
+      section("Manual or paused", list.filter((s) => s.paused || (!s.stalled && !s.nextRunAt))),
+      list.length ? null : emptyCard("No schedules", "Session automations and workflows from the Copilot app appear here."));
+  }
+
+  function schedRow(s) {
+    const a = s.agentKey ? D.agents.get(s.agentKey) : null;
+    const status = s.paused ? pill("grey", "Paused") : s.stalled ? pill("orange", "Stalled") : s.nextRunAt ? pill("blue", "Scheduled") : pill("grey", "Manual");
+    const when = s.nextRunAt ? (s.stalled ? `Was due ${timeLabel(s.nextRunAt)}` : timeLabel(s.nextRunAt)) : "–";
+    return h(a ? "a" : "div", { class: "srow", href: a ? agentHref(a.key) : null },
+      a ? avatar(a, "sm") : h("span", { class: "av av-sm c-slate" }, icon(s.kind === "workflow" ? "repeat" : "clock")),
+      h("div", { class: "srow-body" },
+        h("div", { class: "srow-title" }, s.name, s.isCurator ? h("span", { class: "tag" }, "curator") : null),
+        h("div", { class: "sub" }, `${s.kind === "workflow" ? "Workflow" : "Session automation"} · ${s.text}`)),
+      h("div", { class: "srow-when" }, h("div", {}, when), h("div", { class: "sub" }, s.lastRunAt ? `Last ran ${agoText(s.lastRunAt)}` : "Hasn't run yet")),
+      status);
+  }
+
+  // ---------- page: usage ----------
+
+  function pageUsage() {
+    const u = S.model.usage;
+    const totals = u.days.map((_, i) => u.agents.reduce((n, a) => n + (a.byDay[i] || 0), 0));
+    const max = Math.max(1, ...u.agents.flatMap((a) => a.byDay));
+    const week = totals.reduce((x, y) => x + y, 0);
+    return h("div", { class: "narrow" },
+      h("div", { class: "stats wide" }, stat(fmtNum(totals[totals.length - 1] || 0), "Tokens today"), stat(fmtNum(week), "Last 7 days"),
+        stat(u.agents[0] ? cut(u.agents[0].name, 28) : "–", "Top agent this week")),
+      h("section", { class: "card pad" },
+        h("div", { class: "panel-head" }, h("div", {}, h("h2", { class: "panel-title" }, "Tokens per agent per day"),
+          h("div", { class: "sub" }, "Input plus output tokens from each session's usage records, last 7 days"))),
+        u.agents.length ? h("div", { class: "usage" },
+          h("div", { class: "urow uhead" }, h("span", {}, "Agent"), u.days.map((d) => h("span", { class: "uday" }, dayLabel(d))), h("span", { class: "utotal" }, "Total")),
+          u.agents.map((a) => h("a", { class: "urow", href: agentHref(a.key) },
+            h("span", { class: "uname" }, avatar(a, "xs"), h("span", {}, a.name)),
+            a.byDay.map((n) => h("span", { class: "ucell", title: `${n.toLocaleString()} tokens` },
+              h("i", { class: `ubar c-${a.color}`, style: { height: `${n ? Math.max(4, Math.round((n / max) * 100)) : 0}%` } }))),
+            h("span", { class: "utotal" }, fmtNum(a.total)))),
+          h("div", { class: "urow ufoot" }, h("span", {}, "All agents"), totals.map((n) => h("span", { class: "uday" }, fmtNum(n))), h("span", { class: "utotal" }, fmtNum(week))))
+          : h("p", { class: "muted" }, "No token usage recorded in the last 7 days.")));
+  }
+
+  // ---------- page: settings ----------
+
+  function pageSettings() {
+    const st = S.settings;
+    const sessionSelect = (k, current) => {
+      const value = drafts.has(k) ? drafts.get(k) : current || "";
+      const sel = h("select", {
+        class: "input",
+        "data-k": k,
+        onchange: (e) => {
+          drafts.set(k, e.target.value);
+          e.target.blur();
+        },
+      }, h("option", { value: "", selected: !value }, "None"),
+      S.sessions.map((x) => h("option", { value: x.id, selected: x.id === value }, `${cut(x.title, 70)}${x.live ? " · live" : ""}`)));
+      if (value && !S.sessions.some((x) => x.id === value)) sel.append(h("option", { value, selected: true }, `${value.slice(0, 8)}… (not in view)`));
+      return sel;
+    };
+    const save = (btn, body, ok, keys) => act(btn, () => api("PUT", "/api/settings", body), ok).then((done) => {
+      if (done) {
+        for (const k of keys) drafts.delete(k);
+        rerender();
+      }
+    });
+    const val = (k, fallback) => (drafts.has(k) ? drafts.get(k) : fallback);
+    const row = (label, value) => h("div", { class: "kv" }, h("span", { class: "muted" }, label), h("span", {}, value));
+    const hiddenAgents = S.model.agents.filter((a) => a.hidden);
+    const pinned = S.model.agents.filter((a) => a.pinned);
+    const hiddenTasks = S.model.tasks.filter((t) => t.hidden);
+    const unhideAgent = (a, btn) => act(btn, () => api("POST", `/api/agents/${enc(a.key)}/override`, { hidden: false }), `${a.name} is visible again`);
+    const unpin = (a, btn) => act(btn, () => api("POST", `/api/agents/${enc(a.key)}/override`, { pinned: false }), `${a.name} unpinned`);
+    const unhideTask = (t, btn) => act(btn, () => api("POST", `/api/tasks/${enc(t.id)}/review`, { action: "unhide" }), "Task is visible again");
+    return h("div", { class: "narrow settings" },
+      h("section", { class: "card pad" },
+        h("h2", { class: "panel-title" }, "Orchestrator"),
+        h("p", { class: "sub" }, `The session that answers “Ask ${orchName()} anything” and takes new tasks when you let it decide. Messages go to it as if you typed them.`),
+        h("div", { class: "form two" },
+          h("label", { class: "ffield" }, h("span", { class: "flabel" }, "Session"), sessionSelect("set:orch", st.orchestrator_session_id)),
+          h("label", { class: "ffield" }, h("span", { class: "flabel" }, "Name"), draftInput("input", "set:name", { class: "input", value: st.orchestrator_name, placeholder: "Atlas" }))),
+        h("div", { class: "row gap" }, h("button", {
+          class: "btn primary",
+          onclick: (e) => save(e.currentTarget, {
+            orchestrator_session_id: val("set:orch", st.orchestrator_session_id) || null,
+            orchestrator_name: String(val("set:name", st.orchestrator_name) || "").trim() || null,
+          }, "Orchestrator saved", ["set:orch", "set:name"]),
+        }, "Save"), S.orchestrator.sessionId ? openInCopilot(S.orchestrator.sessionId, "btn ghost", "Open in Copilot") : null)),
+      h("section", { class: "card pad" },
+        h("h2", { class: "panel-title" }, "Curator"),
+        h("p", { class: "sub" }, "An always-on session that names agents, writes notes and hides noise through the curator API. Refresh queues one message to it."),
+        h("div", { class: "form" }, h("label", { class: "ffield" }, h("span", { class: "flabel" }, "Session"), sessionSelect("set:curator", st.curator_session_id))),
+        row("Last overlay", S.curator.overlayGeneratedAt ? `${timeLabel(S.curator.overlayGeneratedAt)} (${agoText(S.curator.overlayReceivedAt || S.curator.overlayGeneratedAt)})` : "None yet"),
+        h("div", { class: "row gap" },
+          h("button", { class: "btn primary", onclick: (e) => save(e.currentTarget, { curator_session_id: val("set:curator", st.curator_session_id) || null }, "Curator saved", ["set:curator"]) }, "Save"),
+          h("button", {
+            class: "btn soft",
+            disabled: !st.curator_session_id,
+            onclick: (e) => act(e.currentTarget, () => api("POST", "/api/curator/refresh", {}), (r) => (r.deduplicated ? "A refresh is already queued" : "Refresh requested")),
+          }, icon("refresh"), "Refresh now"))),
+      h("section", { class: "card pad" },
+        h("h2", { class: "panel-title" }, "View"),
+        h("div", { class: "form two" },
+          h("label", { class: "ffield" }, h("span", { class: "flabel" }, "Hide agents and results after (days)"),
+            draftInput("input", "set:cutoff", { class: "input", type: "number", min: "0.25", max: "90", step: "0.25", value: String(st.item_cutoff_days) })),
+          h("div", { class: "ffield" }, h("span", { class: "flabel" }, "Theme"), h("div", { class: "seg" }, [["light", "Light"], ["dark", "Dark"], ["system", "System"]].map(([id, label]) => h("button", {
+            class: theme() === id ? "on" : null,
+            onclick: () => {
+              localStorage.setItem("agenthub.theme", id);
+              rerender();
+            },
+          }, label))))),
+        h("div", { class: "row gap" }, h("button", {
+          class: "btn primary",
+          onclick: (e) => {
+            const days = Number(val("set:cutoff", st.item_cutoff_days));
+            save(e.currentTarget, { item_cutoff_days: days }, "Saved", ["set:cutoff"]);
+          },
+        }, "Save"))),
+      h("section", { class: "card pad" },
+        h("h2", { class: "panel-title" }, "Hidden and pinned"),
+        hiddenAgents.length || pinned.length || hiddenTasks.length ? h("div", { class: "list" },
+          pinned.map((a) => h("div", { class: "lrow" }, avatar(a, "xs"), h("span", { class: "grow" }, a.name, h("span", { class: "tag" }, "pinned")), h("button", { class: "btn sm soft", onclick: (e) => unpin(a, e.currentTarget) }, "Unpin"))),
+          hiddenAgents.map((a) => h("div", { class: "lrow" }, avatar(a, "xs"), h("span", { class: "grow" }, a.name, h("span", { class: "tag" }, "hidden agent")), h("button", { class: "btn sm soft", onclick: (e) => unhideAgent(a, e.currentTarget) }, "Show"))),
+          hiddenTasks.slice(0, 30).map((t) => h("div", { class: "lrow" }, icon("eyeOff"), h("span", { class: "grow" }, t.title, h("span", { class: "tag" }, "hidden task")), h("button", { class: "btn sm soft", onclick: (e) => unhideTask(t, e.currentTarget) }, "Show"))))
+          : h("p", { class: "muted" }, "Nothing is hidden or pinned. Use Edit on an agent's page to pin or hide it.")),
+      h("section", { class: "card pad" },
+        h("h2", { class: "panel-title" }, "Hub"),
+        h("div", { class: "kvs" },
+          row("Version", `${S.hub.version} · pid ${S.hub.pid}`),
+          row("Running since", `${timeLabel(S.hub.startedAt)} (${agoText(S.hub.startedAt)})`),
+          row("Live sidecars", String(S.hub.liveSidecars)),
+          row("Auto-start", S.hub.autostart ? "On: a sidecar restarts the hub when it's down" : "Off (run npm run install-extension to turn it on)"),
+          row("Kill switch", S.hub.killSwitch ? "On: sidecars are inert (npm run enable)" : "Off (npm run disable turns it on)"),
+          row("Copilot app data", S.hub.appDb?.ok ? "Readable (read-only)" : `Unavailable${S.hub.appDb?.error ? `: ${cut(S.hub.appDb.error, 80)}` : ""}`))));
+  }
+
+  const PAGES = { overview: pageOverview, agent: pageAgent, review: pageReview, schedule: pageSchedule, usage: pageUsage, settings: pageSettings };
+
+  // ---------- overlays ----------
+
+  function pushOverlay(close) {
+    overlays.push(close);
+  }
+  function popOverlay(close) {
+    const i = overlays.lastIndexOf(close);
+    if (i >= 0) overlays.splice(i, 1);
+  }
+
+  function modal(title, body, foot, cls = "") {
+    const close = () => {
+      overlay.remove();
+      popOverlay(close);
+    };
+    const overlay = h("div", {
+      class: "overlay",
+      onmousedown: (e) => {
+        if (e.target === overlay) close();
+      },
+    }, h("div", { class: `modal ${cls}`, role: "dialog", "aria-modal": "true", "aria-label": title },
+      h("div", { class: "modal-head" }, h("h2", { class: "panel-title" }, title), h("button", { class: "round-btn", "aria-label": "Close", onclick: () => close() }, icon("close"))),
+      h("div", { class: "modal-body" }, body),
+      foot ? h("div", { class: "modal-foot" }, foot) : null));
+    document.body.append(overlay);
+    pushOverlay(close);
+    return close;
+  }
+
+  function openNewTask(presetKey) {
+    const orch = S.settings.orchestrator_session_id;
+    const agents = S.model.agents.filter((a) => a.targetSessionId && (a.visible || a.key === presetKey));
+    let key = presetKey && agents.some((a) => a.key === presetKey) ? presetKey : orch ? "orchestrator" : agents[0]?.key || "orchestrator";
+    const text = h("textarea", { class: "input", rows: "4", placeholder: "What should be done? For example: “Check yesterday's Kusto errors and open an issue for the top one.”" });
+    const select = h("select", {
+      class: "input",
+      onchange: () => {
+        key = select.value;
+        paint();
+      },
+    },
+    h("option", { value: "orchestrator", disabled: !orch, selected: key === "orchestrator" }, `✦ Let ${orchName()} decide${orch ? "" : " (choose an orchestrator in Settings)"}`),
+    agents.map((a) => h("option", { value: a.key, selected: key === a.key }, `${a.name}${a.targetLive ? "" : " · not running"}`)));
+    const repos = [...new Set(S.model.agents.flatMap((a) => a.tools.filter((x) => x.kind === "repo").map((x) => x.name)))];
+    const repo = h("input", { class: "input", placeholder: "Optional, for example agent-hub or owner/repo", list: "repo-options" });
+    const warn = h("div");
+    const paint = () => {
+      const a = key === "orchestrator" ? null : D.agents.get(key);
+      warn.replaceChildren(a && !a.targetLive ? h("div", { class: "callout t-orange" }, icon("clock"),
+        h("div", { class: "grow" }, `${a.name} isn't running right now, so the task starts when its session next runs.`,
+          h("div", { class: "row gap-s mt" }, openInCopilot(a.targetSessionId, "btn sm soft", "Open in Copilot"),
+            orch ? h("button", {
+              class: "btn sm soft",
+              onclick: () => {
+                key = "orchestrator";
+                select.value = key;
+                paint();
+              },
+            }, `Send to ${orchName()} instead`) : null))) : "");
+    };
+    const submit = async (btn) => {
+      const body = { text: text.value.trim(), agent_key: key, repo: repo.value.trim() || null };
+      if (!body.text) return toast("Describe the task first.", "error");
+      const res = await act(btn, () => api("POST", "/api/tasks", body));
+      if (!res) return;
+      close();
+      toast(res.target?.live ? `Task sent to ${res.target.title}.` : `Queued for ${res.target?.title || "the agent"}. It starts when that session next runs.`);
+    };
+    text.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) submit(null);
+    });
+    const close = modal("New task",
+      h("div", { class: "form" },
+        h("label", { class: "ffield" }, h("span", { class: "flabel" }, "What should be done?"), text),
+        h("label", { class: "ffield" }, h("span", { class: "flabel" }, "Who should do it?"), select),
+        warn,
+        h("label", { class: "ffield" }, h("span", { class: "flabel" }, "Repository (optional)"), repo, h("datalist", { id: "repo-options" }, repos.map((r) => h("option", { value: r }))))),
+      [h("span", { class: "muted small grow" }, "It's sent to the session as a message from you."),
+        h("button", { class: "btn ghost", onclick: () => close() }, "Cancel"),
+        h("button", { class: "btn primary", onclick: (e) => submit(e.currentTarget) }, icon("send"), "Give task")]);
+    paint();
+    text.focus();
+  }
+
+  function openEdit(a) {
+    const o = a.overrides || {};
+    const picked = { icon: null, color: null };
+    const name = h("input", { class: "input", value: o.name || "", placeholder: a.autoName || a.name, maxlength: "80" });
+    const desc = h("textarea", { class: "input", rows: "2", value: o.description || "", placeholder: a.description, maxlength: "300" });
+    const pinned = h("input", { type: "checkbox", checked: !!a.pinned });
+    const hidden = h("input", { type: "checkbox", checked: !!a.hidden });
+    const icons = h("div", { class: "icon-grid" });
+    const colors = h("div", { class: "color-row" });
+    const paint = () => {
+      const ic = picked.icon || a.icon;
+      const col = picked.color || a.color;
+      icons.replaceChildren(...AGENT_ICONS.map((x) => h("button", {
+        class: `pick${x === ic ? " on" : ""}`,
+        title: x,
+        "aria-label": x,
+        onclick: () => {
+          picked.icon = x;
+          paint();
+        },
+      }, avatar({ icon: x, color: col }, "sm"))));
+      colors.replaceChildren(...AGENT_COLORS.map((x) => h("button", {
+        class: `swatch c-${x}${x === col ? " on" : ""}`,
+        title: x,
+        "aria-label": x,
+        onclick: () => {
+          picked.color = x;
+          paint();
+        },
+      })));
+    };
+    const save = async (btn) => {
+      const body = { name: name.value.trim() || null, description: desc.value.trim() || null, pinned: pinned.checked, hidden: hidden.checked };
+      if (picked.icon) body.icon = picked.icon;
+      if (picked.color) body.color = picked.color;
+      if (await act(btn, () => api("POST", `/api/agents/${enc(a.key)}/override`, body), "Saved")) close();
+    };
+    const reset = async (btn) => {
+      if (await act(btn, () => api("POST", `/api/agents/${enc(a.key)}/override`, { reset: true }), "Back to the automatic name, icon and description")) close();
+    };
+    const close = modal(`Edit ${a.name}`,
+      h("div", { class: "form" },
+        h("label", { class: "ffield" }, h("span", { class: "flabel" }, "Name"), name),
+        h("label", { class: "ffield" }, h("span", { class: "flabel" }, "Description"), desc),
+        h("div", { class: "ffield" }, h("span", { class: "flabel" }, "Icon"), icons),
+        h("div", { class: "ffield" }, h("span", { class: "flabel" }, "Colour"), colors),
+        h("label", { class: "check" }, pinned, h("span", {}, "Pin to the front of the team")),
+        h("label", { class: "check" }, hidden, h("span", {}, "Hide this agent (it comes back if it needs you)")),
+        h("p", { class: "muted small" }, "Edits are stored in the hub only and win over the curator's suggestions.")),
+      [h("button", { class: "btn ghost", onclick: (e) => reset(e.currentTarget) }, icon("undo"), "Reset"), h("span", { class: "grow" }),
+        h("button", { class: "btn ghost", onclick: () => close() }, "Cancel"),
+        h("button", { class: "btn primary", onclick: (e) => save(e.currentTarget) }, "Save")]);
+    paint();
+    name.focus();
+  }
+
+  // ---------- "Ask anything" palette (Ctrl/⌘+K) ----------
+
+  const pal = { open: false, q: "", sel: 0, items: [], nodes: [], overlay: null, input: null, list: null, convo: null };
+
+  function openPalette() {
+    if (pal.open) return pal.input.focus();
+    pal.open = true;
+    pal.q = drafts.get("palette") || "";
+    pal.sel = 0;
+    pal.input = h("input", { class: "pal-input", value: pal.q, placeholder: `Ask ${orchName()} anything, or jump to an agent or task…`, "aria-label": "Ask or search" });
+    pal.list = h("div", { class: "pal-list" });
+    pal.convo = h("div", { class: "pal-convo" });
+    pal.overlay = h("div", {
+      class: "overlay pal-overlay",
+      onmousedown: (e) => {
+        if (e.target === pal.overlay) closePalette();
+      },
+    }, h("div", { class: "pal", role: "dialog", "aria-modal": "true", "aria-label": "Ask or search" },
+      h("div", { class: "pal-top" }, icon("sparkle", "spark"), pal.input, h("kbd", {}, "Esc")), pal.list, pal.convo));
+    pal.input.addEventListener("input", () => {
+      pal.q = pal.input.value;
+      drafts.set("palette", pal.q);
+      pal.sel = 0;
+      paintPalette();
+    });
+    pal.input.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault();
+        pal.sel = Math.max(0, Math.min(pal.items.length - 1, pal.sel + (e.key === "ArrowDown" ? 1 : -1)));
+        paintSelection();
+      } else if (e.key === "Enter" && !e.isComposing) {
+        e.preventDefault();
+        pal.items[pal.sel]?.run();
+      }
+    });
+    document.body.append(pal.overlay);
+    pushOverlay(closePalette);
+    paintPalette();
+    pal.input.focus();
+    pal.input.select();
+  }
+
+  function closePalette() {
+    if (!pal.open) return;
+    pal.open = false;
+    pal.overlay.remove();
+    popOverlay(closePalette);
+  }
+
+  function paintSelection() {
+    pal.nodes.forEach((n, j) => n.classList.toggle("on", j === pal.sel));
+    pal.nodes[pal.sel]?.scrollIntoView({ block: "nearest" });
+  }
+
+  function paintPalette() {
+    if (!pal.open || !S) return;
+    const q = pal.q.trim().toLowerCase();
+    const has = (s) => String(s || "").toLowerCase().includes(q);
+    const items = [];
+    if (q) items.push({ group: "Ask", ic: "sparkle", label: `Ask ${orchName()}`, sub: `“${cut(pal.q.trim(), 100)}”`, run: () => askOrchestrator(pal.q.trim()) });
+    const agents = S.model.agents.filter((a) => (q ? has(a.name) || has(a.description) : a.visible)).slice(0, q ? 6 : 5);
+    for (const a of agents) {
+      items.push({ group: "Agents", agent: a, label: a.name, sub: a.nowLine, run: () => {
+        closePalette();
+        go(agentHref(a.key));
+      } });
+    }
+    const tasks = S.model.tasks.filter((t) => !t.hidden && (q ? has(t.title) || has(t.oneLiner) : t.column === "needs" || t.column === "working")).slice(0, q ? 8 : 6);
+    for (const t of tasks) {
+      items.push({ group: "Tasks", agent: D.agents.get(t.agentKey), label: t.title, sub: `${COLUMN_LABEL[t.column]} · ${D.agents.get(t.agentKey)?.name || ""}`, run: () => {
+        closePalette();
+        openTask(t);
+      } });
+    }
+    pal.items = items;
+    pal.sel = Math.min(pal.sel, Math.max(0, items.length - 1));
+    pal.nodes = [];
+    const out = [];
+    let group = null;
+    items.forEach((it, idx) => {
+      if (it.group !== group) {
+        group = it.group;
+        out.push(h("div", { class: "pal-group" }, group));
+      }
+      const node = h("div", {
+        class: `pal-item${idx === pal.sel ? " on" : ""}`,
+        onmouseenter: () => {
+          pal.sel = idx;
+          paintSelection();
+        },
+        onclick: () => it.run(),
+      }, it.agent ? avatar(it.agent, "sm") : h("span", { class: "pal-ic" }, icon(it.ic)),
+      h("div", { class: "pal-body" }, h("div", { class: "pal-label" }, it.label), it.sub ? h("div", { class: "pal-sub" }, it.sub) : null),
+      h("kbd", { class: "pal-enter" }, "↵"));
+      pal.nodes.push(node);
+      out.push(node);
+    });
+    if (!items.length) out.push(h("div", { class: "pal-empty" }, q ? "No matches" : "Type to search agents and tasks, or to ask a question."));
+    pal.list.replaceChildren(...out);
+    paintConvo();
+  }
+
+  function paintConvo() {
+    const o = S.orchestrator;
+    const name = orchName();
+    let kids;
+    if (!o?.sessionId) {
+      kids = [h("div", { class: "muted small" }, `No orchestrator is set, so there's no one to ask yet. Choose its session in `,
+        h("a", { href: "#/settings", onclick: () => closePalette() }, "Settings"), ".")];
+    } else if (!o.ask) {
+      kids = [h("div", { class: "muted small" }, `Enter sends your text to ${name} (${cut(o.title || "orchestrator", 50)}) as a message from you. The reply shows up here.`)];
+    } else {
+      const a = o.ask;
+      const status = a.status === "failed" ? `Couldn't deliver: ${a.error || "the session rejected it"}`
+        : a.status === "pending" ? (o.live ? "Delivering…" : `Queued. ${name}'s session isn't running, so it's delivered when it next runs.`)
+        : a.status === "cancelled" || a.status === "expired" ? `Not delivered (${a.status}).`
+        : a.reply ? null : a.working ? `${name} is working on it…` : "Delivered. Waiting for a reply…";
+      kids = [
+        h("div", { class: "bubble me" }, h("div", { class: "bubble-meta" }, `You · ${clockOnly(a.at)}`), a.text),
+        status ? h("div", { class: "convo-status" }, a.status === "failed" ? icon("alert") : h("i", { class: "spinner" }), status) : null,
+        a.reply ? h("div", { class: "bubble them" }, h("div", { class: "bubble-meta" }, `${name} · ${clockOnly(a.reply.at)}`, openInCopilot(o.sessionId, "link-btn", "Open in Copilot")), md(a.reply.text)) : null,
+      ];
+    }
+    pal.convo.replaceChildren(...kids.filter(Boolean));
+  }
+
+  async function askOrchestrator(text) {
+    if (!text) return;
+    if (!S.settings.orchestrator_session_id) {
+      closePalette();
+      go("#/settings");
+      toast(`Choose ${orchName()}'s session first.`, "error");
+      return;
+    }
+    if (await act(null, () => api("POST", "/api/orchestrator/ask", { text }), `Asked ${orchName()}`)) {
+      pal.q = "";
+      drafts.delete("palette");
+      pal.input.value = "";
+      paintPalette();
+    }
+  }
+
+  // ---------- bell ----------
+
+  const bell = { close: null, pop: null };
+  function toggleBell() {
+    if (bell.close) return closeBell();
+    const layer = h("div", {
+      class: "layer",
+      onmousedown: (e) => {
+        if (e.target === layer) closeBell();
+      },
+    });
+    bell.pop = h("div", { class: "pop", role: "dialog", "aria-label": "Needs you" });
+    layer.append(bell.pop);
+    bell.close = () => {
+      layer.remove();
+      popOverlay(bell.close);
+      bell.close = null;
+    };
+    pushOverlay(bell.close);
+    document.body.append(layer);
+    paintBell();
+  }
+  function closeBell() {
+    bell.close?.();
+  }
+  function paintBell() {
+    if (!bell.close || !S) return;
+    const items = S.model.review.items.filter(isBlocking);
+    bell.pop.replaceChildren(
+      h("div", { class: "pop-head" }, h("b", {}, "Needs you"), h("span", { class: "muted small" }, items.length ? plural(items.length, "item") : "")),
+      items.length ? h("div", { class: "pop-list" }, items.slice(0, 8).map((i) => h("a", { class: "pop-item", href: reviewHref(i.id), onclick: () => closeBell() },
+        avatar(D.agents.get(i.agentKey), "sm"),
+        h("div", { class: "rq-body" }, h("div", { class: "rq-title" }, i.title), h("div", { class: "pop-text" }, `${TYPE_LABEL[i.type]}: ${cut(i.text, 140)}`)),
+        h("span", { class: "rq-age" }, ago(i.since)))))
+        : h("div", { class: "pop-empty" }, icon("checks"), h("span", {}, "Nothing needs you right now.")),
+      h("a", { class: "pop-foot", href: "#/review", onclick: () => closeBell() }, "Open the review queue", icon("forward")));
+  }
+
+  // ---------- start ----------
+
+  document.addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "k") {
+      e.preventDefault();
+      if (pal.open) closePalette();
+      else openPalette();
+    } else if (e.key === "Escape" && overlays.length) {
+      e.preventDefault();
+      overlays[overlays.length - 1]();
     }
   });
-  for (const id of ["sec-done", "sec-hidden"]) {
-    const el = document.getElementById(id);
-    el.open = sessionStorage.getItem(`agentHub.${id}`) === "1";
-    el.addEventListener("toggle", () => sessionStorage.setItem(`agentHub.${id}`, el.open ? "1" : "0"));
-  }
-  render();
-  try {
-    const res = await fetch("/api/state", { credentials: "same-origin" });
-    if (res.status === 401) return showLocked();
-  } catch {
-    setConn(false);
-  }
-  connect();
-  setInterval(tick, 1000);
-  setInterval(scheduleRender, 30_000);
-}
-
-boot();
+  window.matchMedia?.("(prefers-color-scheme: dark)").addEventListener?.("change", () => rerender());
+  setInterval(scheduleRender, 30_000); // keeps "5 min ago" labels fresh
+  setInterval(() => {
+    if (conn.online === false || !stream || stream.readyState === EventSource.CLOSED) probe();
+  }, 5000);
+  document.documentElement.dataset.theme = effectiveTheme();
+  render(true);
+  probe().then(() => {
+    if (conn.auth && (!stream || stream.readyState === EventSource.CLOSED)) connect();
+  });
+})();

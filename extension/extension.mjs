@@ -1,34 +1,44 @@
 // Agent Hub sidecar for GitHub Copilot sessions (user-scope extension).
 //
 // Loads into every session. It reports what the session is doing to the local
-// Agent Hub (http://127.0.0.1, see ~/.agent-hub/hub.json) and delivers messages
-// that the user explicitly typed into the dashboard for this exact session.
+// Agent Hub (http://127.0.0.1, see ~/.agent-hub/hub.json), delivers messages the
+// user explicitly sent from the dashboard to this exact session, and starts the
+// hub when it is down.
 //
 // Safety rules:
-// - No tools, hooks, permission handlers or user-input handlers are registered,
-//   so it can never answer approvals or ask_user prompts on the user's behalf.
-// - session.send() is only called for an outbox message addressed to this
-//   sessionId, at most once per message id. Nothing is sent in reaction to events.
+// - No tools, hooks, permission handlers or user-input handlers are registered.
+// - session.send() runs only for an outbox message addressed to this sessionId,
+//   at most once per message id. Nothing is sent in reaction to events.
+// - Dashboard answers resolve only the exact pending question, form or plan the
+//   user answered, once, through the runtime's own UI methods. Permission
+//   requests are never answered from here. No decisionContext is claimed.
 // - Every network call has a short timeout; failures are swallowed and retried
 //   with backoff. Nothing is ever written to stdout (it carries JSON-RPC).
-// - Kill switch: if ~/.agent-hub/disabled exists the sidecar stays inert.
-//   Uninstall: delete ~/.copilot/extensions/agent-hub.
+// - Kill switch: if ~/.agent-hub/disabled exists the sidecar stays inert and
+//   never starts the hub. Uninstall: delete ~/.copilot/extensions/agent-hub.
 import { joinSession } from "@github/copilot-sdk/extension";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-const VERSION = "0.1.0";
+const VERSION = "0.3.0";
 const HOME = process.env.AGENT_HUB_HOME || path.join(os.homedir(), ".agent-hub");
 const FILES = {
   token: path.join(HOME, "token"),
   hub: path.join(HOME, "hub.json"),
+  launch: path.join(HOME, "launch.json"),
+  lock: path.join(HOME, "autostart.lock"),
+  hubLog: path.join(HOME, "hub.log"),
+  // Used when hub.log is locked, e.g. by a shell that redirected a manually started hub into it.
+  hubLogFallback: path.join(HOME, "hub.autostart.log"),
   disabled: path.join(HOME, "disabled"),
   log: path.join(HOME, "extension.log"),
 };
 const FORWARD = new Set([
   "session.start", "session.resume", "session.title_changed", "session.mode_changed", "session.model_change",
-  "user.message", "assistant.turn_start", "assistant.intent", "assistant.message", "assistant.turn_end", "assistant.usage",
+  "user.message", "assistant.turn_start", "assistant.intent", "assistant.message", "assistant.turn_end",
+  "assistant.usage", "session.usage_record",
   "tool.execution_start", "tool.execution_complete",
   "subagent.started", "subagent.completed", "subagent.failed",
   "permission.requested", "permission.completed",
@@ -44,7 +54,10 @@ const POLL_WAIT_MS = 25_000;
 const URGENT = new Set([
   "session.idle", "session.shutdown", "session.task_complete", "session.error", "abort", "session.title_changed",
   "permission.requested", "user_input.requested", "elicitation.requested", "exit_plan_mode.requested",
+  "permission.completed", "user_input.completed", "elicitation.completed", "exit_plan_mode.completed",
 ]);
+// Tool calls whose results link work together: new sessions (handoffs) and pull requests.
+const TRACKED_TOOLS = new Set(["create_session", "create_pull_request"]);
 const startedAt = new Date().toISOString();
 let sessionId = "unknown";
 
@@ -63,6 +76,8 @@ process.on("unhandledRejection", (err) => log(`unhandledRejection: ${err?.stack 
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const jitter = (ms) => Math.round(ms * (0.8 + Math.random() * 0.4));
+const withTimeout = (promise, ms) =>
+  Promise.race([promise, new Promise((_, reject) => setTimeout(() => reject(new Error("timeout")), ms))]);
 
 function cut(value, max) {
   if (value == null) return undefined;
@@ -86,6 +101,15 @@ function isDisabled() {
   return disabledCache.value;
 }
 
+function readLaunch() {
+  try {
+    const launch = JSON.parse(fs.readFileSync(FILES.launch, "utf8"));
+    return launch && typeof launch === "object" ? launch : null;
+  } catch {
+    return null;
+  }
+}
+
 let hubCache = { at: 0, value: null };
 function hubInfo() {
   const now = Date.now();
@@ -93,7 +117,12 @@ function hubInfo() {
   let value = null;
   try {
     const token = fs.readFileSync(FILES.token, "utf8").trim();
-    const port = Number(JSON.parse(fs.readFileSync(FILES.hub, "utf8")).port);
+    let port = null;
+    try {
+      port = Number(JSON.parse(fs.readFileSync(FILES.hub, "utf8")).port);
+    } catch {
+      port = Number(readLaunch()?.port);
+    }
     if (token && Number.isInteger(port) && port > 0 && port < 65536) value = { base: `http://127.0.0.1:${port}`, token };
   } catch {}
   hubCache = { at: now, value };
@@ -104,6 +133,150 @@ function headers(hub) {
   return { Authorization: `Bearer ${hub.token}`, "Content-Type": "application/json" };
 }
 
+// ---------- hub autostart ----------
+
+let lastAutostartAt = 0;
+let autostarting = false;
+const bootAt = Date.now();
+const AUTOSTART_GAP_MS = 20_000; // per sidecar, after it started the hub
+const AUTOSTART_RETRY_MS = 5_000; // after an attempt that started nothing
+// The runtime runs each extension in its own Windows job and kills the whole job (hub included) when it stops
+// the extension. Short-lived helper sessions would make poor hosts, so only sidecars that have been up a while
+// start the hub, and others take over at once when the host's process is gone.
+const AUTOSTART_MIN_UPTIME_MS = 20_000;
+const LOCK_STALE_MS = 10_000;
+
+const isConnectionError = (err) => {
+  const code = err?.cause?.code || err?.code;
+  return code === "ECONNREFUSED" || code === "ECONNRESET" || /fetch failed/i.test(String(err?.message || ""));
+};
+
+function openHubLog() {
+  for (const file of [FILES.hubLog, FILES.hubLogFallback]) {
+    try {
+      return fs.openSync(file, "a");
+    } catch {}
+  }
+  return null;
+}
+
+/** True while another sidecar holds a fresh autostart lock and is still running. */
+function lockHeld() {
+  try {
+    if (Date.now() - fs.statSync(FILES.lock).mtimeMs >= LOCK_STALE_MS) return false;
+    const pid = Number(fs.readFileSync(FILES.lock, "utf8").trim());
+    // A fresh lock without a pid is being written right now: treat it as held.
+    if (!Number.isInteger(pid) || pid <= 0) return true;
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+}
+
+/** Takes the autostart lock, or returns null if another sidecar has it. Only one sidecar wins a stale lock. */
+function acquireLock() {
+  try {
+    return fs.openSync(FILES.lock, "wx");
+  } catch (err) {
+    if (err?.code !== "EEXIST") return null;
+  }
+  if (lockHeld()) return null;
+  // Rename is atomic: of several sidecars replacing the same stale lock, only one moves it aside.
+  const aside = `${FILES.lock}.${process.pid}`;
+  try {
+    fs.renameSync(FILES.lock, aside);
+  } catch {
+    return null;
+  }
+  fs.rmSync(aside, { force: true });
+  try {
+    return fs.openSync(FILES.lock, "wx");
+  } catch {
+    return null;
+  }
+}
+
+/** Keeps the lock while the new hub starts, then removes it so the next outage starts without one. */
+async function releaseLockWhenUp() {
+  for (let i = 0; i < 16; i++) {
+    await sleep(500);
+    const hub = hubInfo();
+    if (!hub) continue;
+    try {
+      const res = await fetch(`${hub.base}/healthz`, { signal: AbortSignal.timeout(500) });
+      await res.body?.cancel?.();
+      if (res.ok) break;
+    } catch {}
+  }
+  try {
+    if (fs.readFileSync(FILES.lock, "utf8").trim() === String(process.pid)) fs.rmSync(FILES.lock, { force: true });
+  } catch {}
+}
+
+/**
+ * Starts the hub (detached) when it is unreachable. launch.json is written by the
+ * install script. A lock file keeps concurrent sessions from racing, and the hub
+ * itself refuses to start twice because only one process can bind its port.
+ */
+async function ensureHub(reason) {
+  if (autostarting || isDisabled() || Date.now() - lastAutostartAt < AUTOSTART_GAP_MS) return;
+  if (Date.now() - bootAt < AUTOSTART_MIN_UPTIME_MS) return;
+  const launch = readLaunch();
+  if (!launch || launch.autostart === false) return;
+  const node = String(launch.node || "");
+  const script = String(launch.script || "");
+  if (!path.isAbsolute(node) || !path.isAbsolute(script) || path.basename(script) !== "server.mjs") return;
+  if (!fs.existsSync(node) || !fs.existsSync(script)) return;
+  autostarting = true;
+  lastAutostartAt = Date.now();
+  let lockFd = null;
+  let started = false;
+  try {
+    const hub = hubInfo();
+    if (hub) {
+      try {
+        const res = await fetch(`${hub.base}/healthz`, { signal: AbortSignal.timeout(1500) });
+        await res.body?.cancel?.();
+        if (res.ok) return;
+      } catch {}
+    }
+    lockFd = acquireLock();
+    if (lockFd === null) return;
+    fs.writeSync(lockFd, String(process.pid));
+    const out = openHubLog();
+    try {
+      const child = spawn(node, [script], {
+        cwd: path.dirname(path.dirname(script)),
+        detached: true,
+        windowsHide: true,
+        stdio: ["ignore", out ?? "ignore", out ?? "ignore"],
+        env: { ...process.env, AGENT_HUB_AUTOSTARTED: "1" },
+      });
+      child.on("error", (err) => log(`autostart spawn failed: ${err?.message || err}`));
+      child.unref();
+      started = true;
+      log(`started the hub (pid ${child.pid}) because ${reason}`);
+    } finally {
+      if (out !== null) fs.closeSync(out);
+    }
+  } catch (err) {
+    log(`autostart failed: ${err?.message || err}`);
+  } finally {
+    if (lockFd !== null) {
+      try {
+        fs.closeSync(lockFd);
+      } catch {}
+      // After a start, keep the lock until the hub answers so other sidecars don't start a second copy.
+      // If nothing was started, release it now so this or another session can retry soon.
+      if (started) releaseLockWhenUp().catch(() => {});
+      else fs.rmSync(FILES.lock, { force: true });
+    }
+    if (!started) lastAutostartAt = Date.now() - AUTOSTART_GAP_MS + AUTOSTART_RETRY_MS;
+    autostarting = false;
+  }
+}
+
 const session = await joinSession();
 sessionId = session.sessionId;
 const sidecar = { pid: process.pid, version: VERSION, startedAt };
@@ -112,6 +285,7 @@ const sidecar = { pid: process.pid, version: VERSION, startedAt };
 
 const PERMISSION_FIELDS = ["kind", "fullCommandText", "intention", "fileName", "path", "url", "serverName", "toolName", "toolTitle", "extensionName", "workflowName", "subject", "fact"];
 const ARG_FIELDS = ["description", "intent", "question", "summary", "command", "path", "pattern", "query", "url", "prompt", "name", "operation", "title", "message"];
+const trackedCalls = new Map();
 
 function pick(obj, fields, max) {
   if (!obj || typeof obj !== "object") return undefined;
@@ -120,15 +294,31 @@ function pick(obj, fields, max) {
   return out;
 }
 
+function smallJson(value, max) {
+  if (!value || typeof value !== "object") return undefined;
+  try {
+    return JSON.stringify(value).length <= max ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function resultText(d) {
+  const r = d?.result;
+  if (typeof r === "string") return r.slice(0, 4000);
+  if (r && typeof r.content === "string") return r.content.slice(0, 4000);
+  return "";
+}
+
 function slim(ev) {
   const d = ev.data && typeof ev.data === "object" ? ev.data : {};
   let data;
   switch (ev.type) {
     case "user.message":
-      data = { content: cut(d.content, 400), messageId: d.messageId, source: cut(d.source, 60), isAutopilotContinuation: d.isAutopilotContinuation };
+      data = { content: cut(d.content, 600), messageId: d.messageId, source: cut(d.source, 60), isAutopilotContinuation: d.isAutopilotContinuation };
       break;
     case "assistant.message":
-      data = { content: cut(d.content, 600), messageId: d.messageId };
+      data = { content: cut(d.content, 4000), messageId: d.messageId, originatingMessageId: d.originatingMessageId };
       break;
     case "assistant.intent":
       data = { intent: cut(d.intent, 300) };
@@ -137,30 +327,67 @@ function slim(ev) {
       data = { turnId: d.turnId, model: d.model };
       break;
     case "assistant.usage":
-      data = { model: d.model, inputTokens: d.inputTokens, outputTokens: d.outputTokens };
+      data = { model: d.model, inputTokens: d.inputTokens, outputTokens: d.outputTokens, apiCallId: d.apiCallId };
       break;
+    case "session.usage_record": {
+      const u = d.usage && typeof d.usage === "object" ? d.usage : {};
+      data = { usage: { model: u.model, inputTokens: u.inputTokens, outputTokens: u.outputTokens, apiCallId: u.apiCallId } };
+      break;
+    }
     case "tool.execution_start":
+      if (TRACKED_TOOLS.has(d.toolName) && d.toolCallId) {
+        trackedCalls.set(d.toolCallId, d.toolName);
+        if (trackedCalls.size > 50) trackedCalls.delete(trackedCalls.keys().next().value);
+      }
       data = {
         toolCallId: d.toolCallId,
         toolName: d.toolName,
         toolTitle: d.toolTitle,
+        mcpServerName: cut(d.mcpServerName, 60),
+        mcpToolName: cut(d.mcpToolName, 80),
         arguments: typeof d.arguments === "string" ? cut(d.arguments, 200) : pick(d.arguments, ARG_FIELDS, 200),
       };
       break;
-    case "tool.execution_complete":
+    case "tool.execution_complete": {
       data = { toolCallId: d.toolCallId, success: d.success, error: d.error ? { message: cut(d.error.message ?? d.error, 300) } : undefined };
+      const tracked = trackedCalls.get(d.toolCallId);
+      if (tracked) {
+        trackedCalls.delete(d.toolCallId);
+        const text = resultText(d);
+        if (tracked === "create_session") data.createdSessionId = text.match(/\(id: ([0-9a-f-]{36})\)/i)?.[1];
+        if (tracked === "create_pull_request") data.prUrl = text.match(/https?:\/\/[^\s)"'<>\]]+?\/(?:pull|pullrequest)\/\d+/)?.[0];
+      }
       break;
+    }
     case "permission.requested":
       data = { requestId: d.requestId, resolvedByHook: d.resolvedByHook, permissionRequest: pick(d.permissionRequest, PERMISSION_FIELDS, 300) };
       break;
     case "user_input.requested":
-      data = { requestId: d.requestId, question: cut(d.question, 800), choices: Array.isArray(d.choices) ? d.choices.slice(0, 8).map((c) => cut(c, 160)) : undefined };
+      data = {
+        requestId: d.requestId,
+        question: cut(d.question, 2000),
+        choices: Array.isArray(d.choices) ? d.choices.slice(0, 12).map((c) => cut(c, 300)) : undefined,
+        allowFreeform: d.allowFreeform,
+      };
       break;
     case "elicitation.requested":
-      data = { requestId: d.requestId, message: cut(d.message, 800), mode: d.mode, elicitationSource: cut(d.elicitationSource, 80) };
+      data = {
+        requestId: d.requestId,
+        message: cut(d.message, 2000),
+        mode: d.mode,
+        elicitationSource: cut(d.elicitationSource, 80),
+        requestedSchema: smallJson(d.requestedSchema, 12_000),
+        url: cut(d.url, 500),
+      };
       break;
     case "exit_plan_mode.requested":
-      data = { requestId: d.requestId, summary: cut(d.summary, 800) };
+      data = {
+        requestId: d.requestId,
+        summary: cut(d.summary, 2000),
+        planContent: cut(d.planContent, 20_000),
+        actions: Array.isArray(d.actions) ? d.actions.slice(0, 6) : undefined,
+        recommendedAction: d.recommendedAction,
+      };
       break;
     case "permission.completed":
     case "user_input.completed":
@@ -190,7 +417,7 @@ function slim(ev) {
       data = { aborted: d.aborted, mode: d.mode };
       break;
     case "session.task_complete":
-      data = { summary: cut(d.summary, 800), success: d.success, outcome: cut(d.outcome, 40) };
+      data = { summary: cut(d.summary, 4000), success: d.success, outcome: cut(d.outcome, 40) };
       break;
     case "session.autopilot_stopped":
       data = { reason: cut(d.reason, 80) };
@@ -235,7 +462,8 @@ function scheduleFlush(delay) {
   }, Math.max(0, delay));
 }
 
-function hubState(up, detail) {
+function hubState(up, detail, err) {
+  if (!up && isConnectionError(err)) ensureHub(`it was unreachable (${detail})`).catch(() => {});
   if (hubWasUp === up) return;
   const wasDown = hubWasUp === false;
   hubWasUp = up;
@@ -255,6 +483,7 @@ async function flush() {
   if (!hub) {
     ingestBackoff = Math.min(Math.max(ingestBackoff * 2, 5000), 60_000);
     nextIngestAt = Date.now() + jitter(ingestBackoff);
+    ensureHub("no hub.json was found").catch(() => {});
     return scheduleFlush(ingestBackoff);
   }
   flushing = true;
@@ -285,15 +514,12 @@ async function flush() {
     queue = batch.concat(queue).slice(-MAX_QUEUE);
     ingestBackoff = Math.min(Math.max(ingestBackoff * 2, 2000), 60_000);
     nextIngestAt = Date.now() + jitter(ingestBackoff);
-    hubState(false, err?.message || String(err));
+    hubState(false, err?.message || String(err), err);
   } finally {
     flushing = false;
     if (queue.length) scheduleFlush(Math.max(50, nextIngestAt - Date.now()));
   }
 }
-
-const withTimeout = (promise, ms) =>
-  Promise.race([promise, new Promise((_, reject) => setTimeout(() => reject(new Error("timeout")), ms))]);
 
 let todosTimer = null;
 function scheduleTodos() {
@@ -315,6 +541,54 @@ async function pushTodos() {
   } catch (err) {
     log(`todos: ${err?.message || err}`);
   }
+}
+
+let lastPendingJson = null;
+let pendingTimer = null;
+function schedulePending(delay = 300) {
+  if (pendingTimer) return;
+  pendingTimer = setTimeout(() => {
+    pendingTimer = null;
+    pushPending();
+  }, delay);
+}
+
+/** Sends the runtime's list of open questions, forms and plans (with their request ids) when it changes. */
+async function pushPending() {
+  if (isDisabled()) return;
+  let snap;
+  try {
+    snap = await withTimeout(session.rpc.ui.snapshot(), 4000);
+  } catch {
+    return;
+  }
+  const data = {
+    userInput: (snap?.pendingUserInputRequests || []).slice(0, 20).map((p) => ({
+      requestId: p.requestId,
+      question: cut(p.request?.question, 2000),
+      choices: Array.isArray(p.request?.choices) ? p.request.choices.slice(0, 12).map((c) => cut(c, 300)) : undefined,
+      allowFreeform: p.request?.allowFreeform,
+    })),
+    elicitation: (snap?.pendingElicitationRequests || []).slice(0, 20).map((p) => ({
+      requestId: p.requestId,
+      message: cut(p.request?.message, 2000),
+      mode: p.request?.mode,
+      requestedSchema: smallJson(p.request?.requestedSchema, 12_000),
+      url: cut(p.request?.url, 500),
+      elicitationSource: cut(p.elicitationSource, 80),
+    })),
+    plans: (snap?.pendingExitPlanModeRequests || []).slice(0, 5).map((p) => ({
+      requestId: p.requestId,
+      summary: cut(p.request?.summary, 2000),
+      planContent: cut(p.request?.planContent, 20_000),
+      actions: Array.isArray(p.request?.actions) ? p.request.actions.slice(0, 6) : undefined,
+      recommendedAction: p.request?.recommendedAction,
+    })),
+  };
+  const json = JSON.stringify(data);
+  if (json === lastPendingJson) return;
+  lastPendingJson = json;
+  enqueue({ type: "agenthub.pending", timestamp: new Date().toISOString(), data }, 0);
 }
 
 function readWorkspaceYaml() {
@@ -343,9 +617,16 @@ async function pushMeta() {
 }
 
 function refreshSnapshot() {
+  lastPendingJson = null;
   pushMeta().catch(() => {});
   pushTodos().catch(() => {});
+  pushPending().catch(() => {});
 }
+
+const PENDING_EVENTS = new Set([
+  "user_input.requested", "user_input.completed", "elicitation.requested", "elicitation.completed",
+  "exit_plan_mode.requested", "exit_plan_mode.completed", "session.idle",
+]);
 
 session.on((ev) => {
   try {
@@ -353,6 +634,7 @@ session.on((ev) => {
     if (ev.type === "session.todos_changed") return scheduleTodos();
     if (!FORWARD.has(ev.type) || isDisabled()) return;
     enqueue(slim(ev), URGENT.has(ev.type) ? 0 : 400);
+    if (PENDING_EVENTS.has(ev.type)) schedulePending();
   } catch (err) {
     log(`event ${ev?.type}: ${err?.message || err}`);
   }
@@ -379,6 +661,32 @@ async function ack(hub, messageId, body) {
   log(`ack ${messageId} (${body.phase}) gave up`);
 }
 
+/** Resolves one pending question, form or plan with the user's dashboard answer. Never permissions. */
+async function answer(payload) {
+  const { requestId, kind, response } = payload || {};
+  if (typeof requestId !== "string" || !requestId || !response || typeof response !== "object") throw new Error("malformed answer");
+  let result;
+  if (kind === "question") {
+    if (typeof response.answer !== "string") throw new Error("malformed answer");
+    result = await session.rpc.ui.handlePendingUserInput({ requestId, response: { answer: response.answer, wasFreeform: response.wasFreeform === true } });
+  } else if (kind === "elicitation") {
+    if (!["accept", "decline", "cancel"].includes(response.action)) throw new Error("malformed answer");
+    const r = { action: response.action };
+    if (response.action === "accept") r.content = response.content && typeof response.content === "object" ? response.content : {};
+    result = await session.rpc.ui.handlePendingElicitation({ requestId, result: r });
+  } else if (kind === "plan") {
+    if (typeof response.approved !== "boolean") throw new Error("malformed answer");
+    const r = { approved: response.approved };
+    if (typeof response.selectedAction === "string") r.selectedAction = response.selectedAction;
+    if (typeof response.feedback === "string" && response.feedback) r.feedback = response.feedback;
+    result = await session.rpc.ui.handlePendingExitPlanMode({ requestId, response: r });
+  } else {
+    throw new Error(`answers of kind "${kind}" are not delivered from the dashboard`);
+  }
+  if (!result?.success) throw new Error("This request was already answered or is no longer pending.");
+  schedulePending(0);
+}
+
 async function deliver(hub, m) {
   if (!m || typeof m.id !== "string" || handled.has(m.id)) return;
   handled.add(m.id);
@@ -393,6 +701,16 @@ async function deliver(hub, m) {
     } else if (m.kind === "abort") {
       await session.abort();
       log(`aborted turn for ${m.id}`);
+      await ack(hub, m.id, { phase: "delivered" });
+    } else if (m.kind === "answer") {
+      let payload;
+      try {
+        payload = JSON.parse(m.text);
+      } catch {
+        throw new Error("malformed answer");
+      }
+      await withTimeout(answer(payload), 10_000);
+      log(`answered ${payload.kind} ${payload.requestId} for ${m.id}`);
       await ack(hub, m.id, { phase: "delivered" });
     } else {
       throw new Error(`unknown message kind ${m.kind}`);
@@ -414,6 +732,7 @@ async function pollLoop() {
       const hub = hubInfo();
       if (!hub) {
         backoff = Math.min(Math.max(backoff * 2, 5000), 60_000);
+        ensureHub("no hub.json was found").catch(() => {});
         await sleep(jitter(backoff));
         continue;
       }
@@ -432,7 +751,7 @@ async function pollLoop() {
       if (!messages.length && Date.now() - started < 1000) await sleep(1000);
     } catch (err) {
       backoff = Math.min(Math.max(backoff * 2, 2000), 30_000);
-      hubState(false, err?.message || String(err));
+      hubState(false, err?.message || String(err), err);
       await sleep(jitter(backoff));
     }
   }
@@ -441,4 +760,5 @@ async function pollLoop() {
 log(`sidecar ${VERSION} joined (workspace ${session.workspacePath ?? "n/a"})`);
 refreshSnapshot();
 setInterval(refreshSnapshot, 5 * 60_000).unref?.();
+setInterval(() => schedulePending(0), 60_000).unref?.();
 pollLoop();

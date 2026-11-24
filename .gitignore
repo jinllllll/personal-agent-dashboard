@@ -1,3 +1,17 @@
 node_modules/
 *.log
 data/
+
+# Hub state and secrets live in ~/.agent-hub; keep them out even if AGENT_HUB_HOME points here.
+*.db
+*.db-shm
+*.db-wal
+*.bak
+/hub.json
+/token
+/launch.json
+/autostart.lock
+/disabled
+
+# Local tool caches
+.impeccable/

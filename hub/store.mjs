@@ -7,6 +7,8 @@ const SEEN_LIMIT = 4000;
 const ACTIVITY_KEEP = 300;
 const PROMPT_TTL_MS = 24 * 3600_000;
 const ABORT_TTL_MS = 60_000;
+// An answer is only meaningful while its question is still open.
+const ANSWER_TTL_MS = 10 * 60_000;
 const CLAIM_TIMEOUT_MS = 60_000;
 const OPEN = new Set(["claimed", "accepted", "unconfirmed"]);
 
@@ -31,9 +33,10 @@ const parse = (json, fallback) => {
 export class Store {
   constructor(dbPath) {
     this.db = new DatabaseSync(dbPath);
+    // busy_timeout first: a second hub starting at the same moment must wait for the lock, not crash on it.
     this.db.exec(`
+      PRAGMA busy_timeout = 5000;
       PRAGMA journal_mode = WAL;
-      PRAGMA busy_timeout = 3000;
       CREATE TABLE IF NOT EXISTS sessions (
         id TEXT PRIMARY KEY,
         state_json TEXT NOT NULL,
@@ -73,21 +76,46 @@ export class Store {
         json TEXT NOT NULL,
         updated_at INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS reviews (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        agent_key TEXT,
+        title TEXT,
+        kind TEXT,
+        resolution TEXT NOT NULL
+      );
     `);
+    // Columns added after v0.2; ALTER is a no-op error when they already exist.
+    for (const sql of ["ALTER TABLE activity ADD COLUMN kind TEXT", "ALTER TABLE outbox ADD COLUMN ref TEXT"]) {
+      try {
+        this.db.exec(sql);
+      } catch {}
+    }
+    this.db.exec("CREATE INDEX IF NOT EXISTS outbox_by_ref ON outbox(session_id, ref)");
     this.q = {
       allSessions: this.db.prepare("SELECT * FROM sessions"),
       upsertSession: this.db.prepare(`
         INSERT INTO sessions (id, state_json, sidecar_json, source, flags_json, updated_at) VALUES (?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET state_json = excluded.state_json, sidecar_json = excluded.sidecar_json,
           source = excluded.source, flags_json = excluded.flags_json, updated_at = excluded.updated_at`),
-      insertActivity: this.db.prepare("INSERT INTO activity (session_id, ts, type, text) VALUES (?, ?, ?, ?)"),
-      activity: this.db.prepare("SELECT ts, type, text FROM activity WHERE session_id = ? ORDER BY seq DESC LIMIT ?"),
+      insertActivity: this.db.prepare("INSERT INTO activity (session_id, ts, type, text, kind) VALUES (?, ?, ?, ?, ?)"),
+      activity: this.db.prepare("SELECT session_id, ts, type, text, kind FROM activity WHERE session_id = ? ORDER BY seq DESC LIMIT ?"),
       pruneActivity: this.db.prepare(`
         DELETE FROM activity WHERE seq IN (
           SELECT seq FROM (SELECT seq, ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY seq DESC) AS rn FROM activity)
           WHERE rn > ?)`),
       insertMsg: this.db.prepare(
-        "INSERT INTO outbox (id, session_id, kind, text, mode, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)"),
+        "INSERT INTO outbox (id, session_id, kind, text, mode, status, created_at, updated_at, ref) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?)"),
+      openAnswer: this.db.prepare(
+        "SELECT * FROM outbox WHERE session_id = ? AND kind = 'answer' AND ref = ? AND status IN ('pending', 'claimed', 'accepted', 'delivered', 'unconfirmed') LIMIT 1"),
+      pendingPrompts: this.db.prepare(
+        "SELECT id, session_id, text, created_at FROM outbox WHERE kind = 'prompt' AND status = 'pending' ORDER BY created_at LIMIT 100"),
+      expireAnswers: this.db.prepare(
+        "UPDATE outbox SET status = 'expired', updated_at = ? WHERE status = 'pending' AND kind = 'answer' AND created_at < ? RETURNING session_id"),
+      insertReview: this.db.prepare("INSERT INTO reviews (ts, task_id, agent_key, title, kind, resolution) VALUES (?, ?, ?, ?, ?, ?)"),
+      reviewsSince: this.db.prepare("SELECT ts, task_id, agent_key, title, kind, resolution FROM reviews WHERE ts >= ? ORDER BY seq DESC LIMIT 200"),
+      pruneReviews: this.db.prepare("DELETE FROM reviews WHERE ts < ?"),
       getMsg: this.db.prepare("SELECT * FROM outbox WHERE id = ?"),
       claim: this.db.prepare(
         "UPDATE outbox SET status = 'claimed', claimed_by = ?, updated_at = ? WHERE session_id = ? AND status = 'pending' RETURNING *"),
@@ -192,7 +220,7 @@ export class Store {
       if (applyEvent(rec.state, ev)) changed = true;
       const line = activityLine(ev);
       if (line) {
-        this.q.insertActivity.run(id, typeof ev.timestamp === "string" ? ev.timestamp : new Date().toISOString(), ev.type, line);
+        this.q.insertActivity.run(id, typeof ev.timestamp === "string" ? ev.timestamp : new Date().toISOString(), ev.type, line.text, line.kind);
         changed = true;
       }
       const messageId = ev.type === "user.message" && !ev.agentId ? ev.data?.messageId : null;
@@ -217,14 +245,40 @@ export class Store {
     return this.q.activity.all(id, Math.max(1, Math.min(limit, 300)));
   }
 
-  createMessage(sessionId, kind, text, mode) {
+  /** Recent activity across several sessions (an agent's feed), newest first. */
+  activityFor(ids, limit = 60) {
+    const list = [...new Set(ids)].slice(0, 200);
+    if (!list.length) return [];
+    const sql = `SELECT session_id, ts, type, text, kind FROM activity WHERE session_id IN (${list.map(() => "?").join(",")}) ORDER BY ts DESC, seq DESC LIMIT ?`;
+    return this.db.prepare(sql).all(...list, Math.max(1, Math.min(limit, 300)));
+  }
+
+  createMessage(sessionId, kind, text, mode, ref = null) {
     const id = crypto.randomUUID();
     const now = Date.now();
-    this.q.insertMsg.run(id, sessionId, kind, text ?? null, mode ?? null, now, now);
+    this.q.insertMsg.run(id, sessionId, kind, text ?? null, mode ?? null, now, now, ref);
     this.ensure(sessionId);
     this._emit(sessionId);
     this._wake(sessionId);
     return this.messageView(this.q.getMsg.get(id));
+  }
+
+  /** The dashboard answer already sent (or in flight) for a pending request, if any. */
+  answerFor(sessionId, requestId) {
+    return this.messageView(this.q.openAnswer.get(sessionId, requestId));
+  }
+
+  pendingPrompts() {
+    return this.q.pendingPrompts.all().map((r) => ({ id: r.id, sessionId: r.session_id, text: r.text, createdAt: r.created_at }));
+  }
+
+  logReview({ taskId, agentKey = null, title = null, kind = null, resolution }) {
+    this.q.insertReview.run(new Date().toISOString(), String(taskId).slice(0, 200), agentKey, title ? String(title).slice(0, 200) : null, kind, String(resolution).slice(0, 80));
+    this.reviewsChanged = true;
+  }
+
+  reviewsSince(iso) {
+    return this.q.reviewsSince.all(iso).map((r) => ({ ts: r.ts, taskId: r.task_id, agentKey: r.agent_key, title: r.title, kind: r.kind, resolution: r.resolution }));
   }
 
   claim(sessionId, claimant) {
@@ -288,21 +342,18 @@ export class Store {
     }
   }
 
-  /** Merges a patch into the user's override for an item key; `{ reset: true }` clears it. */
+  /**
+   * Merges validated fields into the user's override for a key ("agent:<key>" or "task:<id>").
+   * A null value deletes the field; `{ reset: true }` clears the whole override.
+   */
   setOverride(key, patch = {}) {
     const next = patch.reset === true ? {} : { ...(this.overrides[key] || {}) };
     if (patch.reset !== true) {
-      for (const flag of ["pinned", "hidden", "done"]) {
-        if (typeof patch[flag] !== "boolean") continue;
-        if (patch[flag]) next[flag] = true;
-        else delete next[flag];
-        if (flag === "done") {
-          if (patch.done) next.doneAt = new Date().toISOString();
-          else delete next.doneAt;
-        }
+      for (const [field, value] of Object.entries(patch)) {
+        if (field === "reset" || value === undefined) continue;
+        if (value === null || value === false || value === "") delete next[field];
+        else next[field] = value;
       }
-      if (patch.title === null || (typeof patch.title === "string" && !patch.title.trim())) delete next.title;
-      else if (typeof patch.title === "string") next.title = patch.title.trim().slice(0, 200);
     }
     if (Object.keys(next).length) {
       this.overrides[key] = next;
@@ -311,6 +362,7 @@ export class Store {
       delete this.overrides[key];
       this.q.deleteOverride.run(key);
     }
+    this.overridesChanged = true;
     return next;
   }
 
@@ -325,7 +377,13 @@ export class Store {
       createdAt: r.created_at,
       updatedAt: r.updated_at,
       error: r.error ?? null,
+      ref: r.ref ?? null,
+      sentMessageId: r.sent_message_id ?? null,
     };
+  }
+
+  getMessage(id) {
+    return this.messageView(this.q.getMsg.get(id));
   }
 
   addWaiter(sessionId, fn) {
@@ -360,6 +418,7 @@ export class Store {
     const touched = new Set();
     for (const r of this.q.expirePrompts.all(now, now - PROMPT_TTL_MS)) touched.add(r.session_id);
     for (const r of this.q.expireAborts.all(now, now - ABORT_TTL_MS)) touched.add(r.session_id);
+    for (const r of this.q.expireAnswers.all(now, now - ANSWER_TTL_MS)) touched.add(r.session_id);
     for (const r of this.q.staleClaims.all(now, now - CLAIM_TIMEOUT_MS)) touched.add(r.session_id);
     for (const id of touched) this._emit(id);
   }
@@ -392,6 +451,7 @@ export class Store {
 
   pruneActivity() {
     this.q.pruneActivity.run(ACTIVITY_KEEP);
+    this.q.pruneReviews.run(new Date(Date.now() - 14 * 24 * 3600_000).toISOString());
   }
 
   close() {

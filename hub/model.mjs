@@ -1,0 +1,596 @@
+// Agents, the task pipeline and the review queue. Pure (no I/O) so it is easy to test.
+//
+// An agent is a long-lived unit of work:
+//   project:<coordinatorSessionId>  a Project (or any session that coordinates child sessions); tasks = child sessions
+//   automation:<automationId>       a recurring session automation; tasks = runs of its session
+//   workflow:<workflowId>           an app workflow; tasks = the sessions its runs start
+//   other                           every other session, unless the curator assigns it
+//   <custom key>                    a curated agent from the curator overlay
+// Precedence for names, icons and notes: user overrides > curator overlay > baseline.
+import { cut, dayKey, findPrLinks } from "./reducer.mjs";
+
+export const COLUMNS = ["queued", "working", "review", "needs", "done"];
+export const AGENT_ICONS = [
+  "briefcase", "chart", "megaphone", "building", "people", "scale", "code", "bug", "sparkle", "robot",
+  "book", "shield", "calendar", "mail", "search", "rocket", "flask", "database", "clock", "repeat", "chat", "globe",
+];
+export const AGENT_COLORS = ["green", "purple", "orange", "slate", "blue", "yellow", "pink", "teal", "red", "indigo"];
+const KIND_ICON = { project: "briefcase", automation: "clock", workflow: "repeat", other: "chat", curated: "sparkle" };
+const STATUS_RANK = { needs: 0, working: 1, review: 2, idle: 3 };
+const DAY_MS = 24 * 3600_000;
+const QUEUE_AHEAD_MS = 24 * 3600_000;
+const STALL_MS = 15 * 60_000;
+const NO_HANDOFF = /^The session finished without sending a handoff/i;
+const REQUEST_WRAPPER = /^(New task from the Agent Hub dashboard|Changes requested from review on the Agent Hub dashboard|Repository:)/i;
+const DAY_NAMES = ["Sundays", "Mondays", "Tuesdays", "Wednesdays", "Thursdays", "Fridays", "Saturdays"];
+
+export const ms = (iso) => Date.parse(iso || "") || 0;
+const latestIso = (...xs) => xs.filter(Boolean).reduce((a, b) => (ms(b) > ms(a) ? b : a), null);
+
+export function plain(text) {
+  return String(text ?? "")
+    .replace(/\[([^\]]+)\]\((?:[^)]+)\)/g, "$1")
+    .replace(/\*\*|__|`/g, "")
+    .replace(/^#+\s*/gm, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function hash(s) {
+  let h = 0x811c9dc5; // FNV-1a: spreads short keys across the palette better than a *31 hash
+  for (const c of String(s)) {
+    h ^= c.charCodeAt(0);
+    h = Math.imul(h, 0x01000193);
+  }
+  return h >>> 0;
+}
+
+/** Local day keys for the last `n` days, oldest first. */
+export function lastDays(now, n) {
+  const out = [];
+  for (let i = n - 1; i >= 0; i--) out.push(dayKey(new Date(now - i * DAY_MS).toISOString()));
+  return out;
+}
+
+function clock(hour, minute) {
+  if (hour == null) return "";
+  const h = Number(hour);
+  const m = String(Number(minute) || 0).padStart(2, "0");
+  return `${((h + 11) % 12) + 1}:${m} ${h < 12 ? "AM" : "PM"}`;
+}
+
+/** Human description of an automation or workflow schedule (times are the app's local time). */
+export function scheduleText(s) {
+  switch (s?.interval) {
+    case "minutes":
+      return s.everyMinutes === 60 ? "Every hour" : `Every ${s.everyMinutes ?? "?"} min`;
+    case "hourly":
+      return "Every hour";
+    case "daily":
+      return `Daily at ${clock(s.hour, s.minute)}`;
+    case "weekly":
+      return `${DAY_NAMES[s.day] ?? "Weekly"} at ${clock(s.hour, s.minute)}`;
+    case "cron":
+      return s.cron ? `Cron ${s.cron}` : "Cron schedule";
+    case "once":
+      return "Once";
+    case "manual":
+      return "Manual runs only";
+    default:
+      return s?.interval ? String(s.interval) : "No schedule";
+  }
+}
+
+const ANSWER_MIN_SIDECAR = [0, 3, 0];
+function sidecarAtLeast(version, min = ANSWER_MIN_SIDECAR) {
+  const parts = String(version ?? "").split(".").map((x) => Number.parseInt(x, 10));
+  if (parts.length < 3 || parts.some((n) => !Number.isFinite(n))) return false;
+  for (let i = 0; i < 3; i++) if (parts[i] !== min[i]) return parts[i] > min[i];
+  return true;
+}
+
+/**
+ * Why a pending request can't be answered from the dashboard, or null if it can:
+ * "app-only" (permissions, URL or MCP forms), "offline" (no live sidecar) or "old-sidecar" (can't deliver answers).
+ */
+export function answerBlock(w, v) {
+  if (!w?.requestId || !["question", "plan", "elicitation"].includes(w.kind)) return "app-only";
+  if (w.kind === "elicitation" && (w.mode === "url" || w.source || !w.schema)) return "app-only";
+  if (!v?.live) return "offline";
+  if (v.sidecar && !sidecarAtLeast(v.sidecar.version)) return "old-sidecar";
+  return null;
+}
+
+/** Whether a pending request can be answered from the dashboard (never permissions). */
+export function answerable(w, v) {
+  return answerBlock(w, v) === null;
+}
+
+/** The latest result a session produced: a handoff, task_complete, final message or error. */
+export function resultOf(v, app, run = null) {
+  const found = [];
+  const handoff = (app?.results || []).find((r) => r.childSessionId === v.id && r.content && !NO_HANDOFF.test(r.content));
+  if (handoff) found.push({ kind: "handoff", text: handoff.content, at: handoff.createdAt });
+  if (v.task?.summary) found.push({ kind: v.task.success === false ? "error" : "task_complete", text: v.task.summary, at: v.task.at, failed: v.task.success === false });
+  const said = v.lastAssistant;
+  if (said?.text && ms(said.at) > ms(v.lastUser?.at)) found.push({ kind: "message", text: said.text, at: said.at });
+  if (v.state === "error" && v.error) found.push({ kind: "error", text: v.error.message, at: v.error.at, failed: true });
+  if (run?.status === "failed") found.push({ kind: "error", text: run.error || "The workflow run failed.", at: run.completedAt || run.startedAt, failed: true });
+  if (!found.length) return null;
+  const best = found.reduce((a, b) => (ms(b.at) > ms(a.at) ? b : a));
+  const prs = [];
+  const add = (url, state = null) => {
+    if (url && !prs.some((p) => p.url === url)) prs.push({ url, state });
+  };
+  const appPr = app?.prs?.get?.(v.id);
+  if (appPr) add(appPr.url, appPr.state);
+  for (const p of v.prs || []) add(p.url, p.state ?? null);
+  for (const r of found) for (const url of findPrLinks(r.text)) add(url);
+  return { ...best, failed: !!best.failed, prs: prs.slice(0, 8) };
+}
+
+function taskStart(v) {
+  const times = Object.values(v.todoTimes || {}).map((t) => t.startedAt).filter(Boolean);
+  const first = times.length ? times.reduce((a, b) => (ms(a) < ms(b) ? a : b)) : null;
+  return first || v.lastUser?.at || v.startedAt || null;
+}
+
+function defaultDescription(agent, counts) {
+  switch (agent.kind) {
+    case "project":
+      return agent.persistent ? `Project with ${agent.sessionIds.length - 1 || "no"} task session${agent.sessionIds.length === 2 ? "" : "s"}` : "Coordinates its own task sessions";
+    case "automation":
+      return `Recurring session · ${agent.schedules[0]?.text ?? "scheduled"}`;
+    case "workflow":
+      return `Workflow · ${agent.schedules[0]?.text ?? "manual"}`;
+    case "other":
+      return "Sessions outside any Project, automation or workflow";
+    default:
+      return counts ? `Curated · ${agent.sessionIds.length} sessions` : "Curated agent";
+  }
+}
+
+/**
+ * @param {object} p
+ * @param {object[]} p.views       session views (hub/server.mjs buildView)
+ * @param {object} p.app           read-only app data (hub/appdb.mjs)
+ * @param {object|null} p.overlay  curator overlay { generated_at, agents[], tasks[] } (validated)
+ * @param {object} p.overrides     user overrides: "agent:<key>" and "task:<id>"
+ * @param {object[]} p.outbox      dashboard prompts not yet picked up [{ id, sessionId, text, createdAt }]
+ * @param {object[]} p.reviews     review log [{ ts, taskId, agentKey, title, kind, resolution }]
+ * @param {object} p.settings      { curatorSessionId, orchestratorSessionId }
+ */
+export function buildModel({ views, app, overlay = null, overrides = {}, outbox = [], reviews = [], settings = {}, now = Date.now(), cutoffMs = 3 * DAY_MS }) {
+  const byId = new Map(views.map((v) => [v.id, v]));
+  const nowIso = new Date(now).toISOString();
+  const today = dayKey(nowIso);
+  const week = new Set(lastDays(now, 7));
+  const curatorId = settings.curatorSessionId || null;
+  const ov = (key) => overrides[key] || {};
+  const recent = (iso, span = cutoffMs) => !!iso && now - ms(iso) < span;
+  const sessionTitle = (id) => byId.get(id)?.title || app.sessions?.get?.(id)?.title || null;
+  const curatedAgents = new Map((overlay?.agents || []).map((a) => [a.key, a]));
+  const curatedTasks = new Map((overlay?.tasks || []).map((t) => [t.id, t]));
+
+  // ---------- agents ----------
+  const agents = new Map();
+  const addAgent = (key, base) => {
+    if (!agents.has(key)) agents.set(key, { key, sessionIds: [], schedules: [], targetSessionId: null, persistent: false, ...base });
+    return agents.get(key);
+  };
+
+  const coordinators = new Set(app.coordinators || []);
+  for (const v of views) {
+    if (v.isCoordinator) coordinators.add(v.id);
+    if (["project", "coordinator"].includes(v.group?.kind) && v.group.id !== v.id) coordinators.add(v.group.id);
+  }
+  coordinators.delete(curatorId);
+  const projectKeyOf = (sid) => {
+    if (coordinators.has(sid)) return `project:${sid}`;
+    const v = byId.get(sid);
+    const c = app.coordinatorOf?.get?.(sid) || (["project", "coordinator"].includes(v?.group?.kind) ? v.group.id : null);
+    return c && coordinators.has(c) ? `project:${c}` : null;
+  };
+  for (const id of coordinators) {
+    addAgent(`project:${id}`, { kind: "project", baseName: sessionTitle(id) || "Project", targetSessionId: id, persistent: !!app.coordinators?.has?.(id) });
+  }
+
+  const schedule = [];
+  const automationAgentOf = new Map();
+  for (const a of app.automations || []) {
+    const entry = {
+      id: `automation:${a.id}`,
+      kind: "automation",
+      name: a.name || sessionTitle(a.sessionId) || "Automation",
+      text: scheduleText(a),
+      sessionId: a.sessionId,
+      nextRunAt: a.paused ? null : a.nextRunAt,
+      lastRunAt: a.lastRunAt,
+      paused: a.paused,
+      stalled: !a.paused && !!a.nextRunAt && ms(a.nextRunAt) < now - STALL_MS,
+      isCurator: a.sessionId === curatorId,
+      agentKey: null,
+    };
+    schedule.push(entry);
+    if (a.paused || entry.isCurator) continue;
+    const projectKey = projectKeyOf(a.sessionId);
+    const agent = projectKey ? agents.get(projectKey) : addAgent(entry.id, { kind: "automation", baseName: entry.name, targetSessionId: a.sessionId });
+    agent.schedules.push(entry);
+    entry.agentKey = agent.key;
+    automationAgentOf.set(a.sessionId, agent.key);
+  }
+
+  const runOfSession = new Map();
+  for (const r of app.workflowRuns || []) if (r.sessionId && !runOfSession.has(r.sessionId)) runOfSession.set(r.sessionId, r);
+  for (const w of app.workflows || []) {
+    const runs = (app.workflowRuns || []).filter((r) => r.workflowId === w.id);
+    const entry = {
+      id: `workflow:${w.id}`,
+      kind: "workflow",
+      name: w.name,
+      text: scheduleText(w),
+      sessionId: null,
+      nextRunAt: w.enabled ? w.nextRunAt : null,
+      lastRunAt: w.lastRunAt,
+      paused: !w.enabled,
+      stalled: w.enabled && !!w.nextRunAt && ms(w.nextRunAt) < now - STALL_MS,
+      isCurator: false,
+      agentKey: null,
+    };
+    if (!w.enabled && !runs.length) continue;
+    schedule.push(entry);
+    const agent = addAgent(entry.id, { kind: "workflow", baseName: w.name });
+    agent.schedules.push(entry);
+    entry.agentKey = agent.key;
+  }
+
+  const assigned = new Map();
+  for (const c of curatedAgents.values()) {
+    if (!agents.has(c.key) && c.key !== "other") {
+      addAgent(c.key, { kind: "curated", baseName: c.name || c.key, targetSessionId: c.target_session_id || null });
+    }
+    for (const sid of c.session_ids || []) if (sid !== curatorId) assigned.set(sid, c.key);
+  }
+
+  const sessionAgent = new Map();
+  for (const v of views) {
+    if (v.id === curatorId) continue;
+    if (v.type === "general_chat" && !coordinators.has(v.id)) continue;
+    let key = assigned.get(v.id) ?? null;
+    if (key && key !== "other" && !agents.has(key)) key = null;
+    if (!key) {
+      const run = runOfSession.get(v.id);
+      key = projectKeyOf(v.id) || automationAgentOf.get(v.id) || (run && agents.has(`workflow:${run.workflowId}`) ? `workflow:${run.workflowId}` : null) || "other";
+    }
+    if (key === "other") addAgent("other", { kind: "other", baseName: "Other sessions" });
+    sessionAgent.set(v.id, key);
+    agents.get(key).sessionIds.push(v.id);
+  }
+
+  // ---------- tasks ----------
+  const tasks = [];
+  const latestRunStart = new Map();
+  for (const r of app.workflowRuns || []) {
+    if (ms(r.startedAt) > ms(latestRunStart.get(r.workflowId))) latestRunStart.set(r.workflowId, r.startedAt);
+  }
+
+  for (const v of views) {
+    const key = sessionAgent.get(v.id);
+    if (!key) continue;
+    const agent = agents.get(key);
+    const role = agent.targetSessionId === v.id ? (agent.kind === "project" ? "coordinator" : agent.kind === "automation" ? "automation" : "member") : "member";
+    const tov = ov(`task:${v.id}`);
+    const curated = curatedTasks.get(v.id);
+    const run = runOfSession.get(v.id) || null;
+    const needs = (v.waiting || []).map((w) => ({
+      requestId: w.requestId,
+      kind: w.kind,
+      text: w.text,
+      since: w.since,
+      subagent: !!w.subagent,
+      answerable: answerable(w, v),
+      answerNote: answerBlock(w, v),
+      ...(w.kind === "plan" ? { actions: w.actions ?? null, recommendedAction: w.recommendedAction ?? null } : {}),
+    }));
+    const result = resultOf(v, app, run);
+    const superseded = !!run && ms(latestRunStart.get(run.workflowId)) > ms(run.startedAt);
+    const replied = !!result && ms(v.lastUser?.at) > ms(result.at);
+    const reviewedAt = tov.reviewedAt && result && ms(tov.reviewedAt) >= ms(result.at) ? tov.reviewedAt : null;
+
+    let column;
+    if (needs.length && v.state !== "offline") column = "needs";
+    else if (v.state === "working") column = "working";
+    else if (result && !reviewedAt && !replied && !superseded && recent(result.at)) column = "review";
+    else column = "done";
+    if (role === "coordinator" && (column === "review" || column === "done")) continue;
+    const lastAt = latestIso(v.lastEventAt, result?.at);
+    if (column === "done" && !recent(lastAt, 7 * DAY_MS)) continue;
+
+    const describe = column === "needs" ? needs[0].text
+      : column === "working" ? v.intent || v.lastAssistant?.text || v.lastUser?.text
+      : result?.text || v.intent || v.lastAssistant?.text;
+    tasks.push({
+      id: v.id,
+      kind: "session",
+      agentKey: key,
+      sessionId: v.id,
+      role,
+      title: tov.title || curated?.title || (role === "automation" ? agent.schedules[0]?.name || v.title : v.title),
+      oneLiner: cut(plain(curated?.one_liner || describe || ""), 240) || null,
+      column,
+      state: v.state,
+      live: !!v.live,
+      progressPct: v.todos?.total ? Math.round((v.todos.done / v.todos.total) * 100) : null,
+      todo: v.todos?.total ? { done: v.todos.done, total: v.todos.total, current: v.todos.inProgress?.[0] ?? null } : null,
+      startedAt: taskStart(v),
+      lastEventAt: lastAt,
+      readyAt: column === "review" ? result.at : null,
+      doneAt: column === "done" ? reviewedAt || (replied ? v.lastUser.at : null) || result?.at || v.lastEventAt : null,
+      needs,
+      result: result ? { kind: result.kind, preview: cut(plain(result.text), 280), at: result.at, prs: result.prs, failed: result.failed } : null,
+      reviewed: reviewedAt ? { at: reviewedAt, resolution: tov.resolution || "Reviewed" } : replied ? { at: v.lastUser.at, resolution: "Replied in Copilot" } : superseded ? { at: null, resolution: "Superseded by a newer run" } : null,
+      hidden: !!(tov.hidden || curated?.hidden),
+    });
+  }
+
+  for (const agent of agents.values()) {
+    for (const s of agent.schedules) {
+      if (!s.nextRunAt || s.paused || s.stalled) continue;
+      const t = ms(s.nextRunAt);
+      if (t > now + QUEUE_AHEAD_MS) continue;
+      tasks.push({
+        id: `sched:${s.id}:${s.nextRunAt}`,
+        kind: "scheduled",
+        agentKey: agent.key,
+        sessionId: s.sessionId,
+        role: "scheduled",
+        title: s.name,
+        oneLiner: s.text,
+        column: "queued",
+        startsAt: s.nextRunAt,
+        lastEventAt: null,
+        needs: [],
+        result: null,
+        reviewed: null,
+        hidden: false,
+      });
+    }
+  }
+
+  for (const m of outbox) {
+    const key = sessionAgent.get(m.sessionId);
+    if (!key) continue;
+    const text = String(m.text || "");
+    // Skip the dashboard's own wrapper lines ("New task from the Agent Hub dashboard…") so the card shows the request itself.
+    const lines = text.split("\n").map((l) => l.trim()).filter(Boolean);
+    const first = lines.find((l) => !REQUEST_WRAPPER.test(l)) || lines[0] || text;
+    tasks.push({
+      id: `msg:${m.id}`,
+      kind: "request",
+      agentKey: key,
+      sessionId: m.sessionId,
+      role: "request",
+      title: cut(plain(first), 90),
+      oneLiner: byId.get(m.sessionId)?.live ? "Delivering now" : "Starts when the session next runs",
+      column: "queued",
+      createdAt: new Date(m.createdAt).toISOString(),
+      lastEventAt: null,
+      needs: [],
+      result: null,
+      reviewed: null,
+      hidden: false,
+    });
+  }
+
+  // ---------- agent summaries ----------
+  const agentList = [];
+  for (const agent of agents.values()) {
+    const aov = ov(`agent:${agent.key}`);
+    const curated = curatedAgents.get(agent.key);
+    const mine = tasks.filter((t) => t.agentKey === agent.key && !t.hidden);
+    const counts = Object.fromEntries(COLUMNS.map((c) => [c, mine.filter((t) => t.column === c).length]));
+    const members = agent.sessionIds.map((id) => byId.get(id)).filter(Boolean);
+    const sessionTasks = mine.filter((t) => t.kind === "session" && t.role !== "coordinator");
+    const runs = (keys) => members.reduce((n, v) => n + [...keys].reduce((m, k) => m + (v.runsByDay?.[k]?.runs || 0), 0), 0);
+    const tasksToday = agent.kind === "automation"
+      ? runs([today])
+      : sessionTasks.filter((t) => dayKey(t.lastEventAt) === today).length;
+    const tasksWeek = agent.kind === "automation"
+      ? runs(week)
+      : sessionTasks.filter((t) => week.has(dayKey(t.lastEventAt))).length;
+    const weekTasks = sessionTasks.filter((t) => week.has(dayKey(t.lastEventAt)));
+    const finished = weekTasks.filter((t) => t.column === "done" || t.column === "review").length;
+    const finishedToday = sessionTasks.filter((t) => dayKey(t.lastEventAt) === today && (t.column === "done" || t.column === "review")).length;
+    const workingTask = mine.find((t) => t.column === "working" && t.progressPct != null) || mine.find((t) => t.column === "working");
+    const lastEventAt = members.reduce((a, v) => latestIso(a, v.lastEventAt), null);
+    const status = counts.needs ? "needs" : counts.working ? "working" : counts.review ? "review" : "idle";
+    const next = mine.filter((t) => t.column === "queued" && t.startsAt).sort((a, b) => ms(a.startsAt) - ms(b.startsAt))[0];
+    const lastDone = mine.filter((t) => t.column === "done" && t.kind === "session").sort((a, b) => ms(b.doneAt) - ms(a.doneAt))[0];
+    const needTask = mine.find((t) => t.column === "needs");
+    const nowLine = status === "needs" ? `Waiting on you: ${cut(plain(needTask?.needs[0]?.text || ""), 90)}`
+      : status === "working" ? cut(workingTask?.oneLiner || workingTask?.title || "Working", 110)
+      : status === "review" ? `${counts.review} result${counts.review === 1 ? "" : "s"} to review`
+      : next ? `Next: ${next.title}` : lastDone ? `Last: ${lastDone.title}` : "Nothing running";
+    const target = agent.targetSessionId ? byId.get(agent.targetSessionId) : null;
+    const targetApp = agent.targetSessionId ? app.sessions?.get?.(agent.targetSessionId) : null;
+    const mcp = {};
+    const repos = {};
+    for (const v of members) {
+      for (const [name, n] of Object.entries(v.mcp || {})) mcp[name] = (mcp[name] || 0) + n;
+      const repo = v.repo || v.repository || null;
+      if (repo) repos[repo] = (repos[repo] || 0) + 1;
+    }
+    const tools = [
+      ...Object.entries(mcp).sort((a, b) => b[1] - a[1]).slice(0, 6).map(([name, count]) => ({ name, kind: "mcp", count })),
+      ...Object.entries(repos).sort((a, b) => b[1] - a[1]).slice(0, 3).map(([name, count]) => ({ name, kind: "repo", count })),
+    ];
+    const noteDismissed = !!curated?.note && aov.noteDismissedText === curated.note.text;
+    const pinned = !!aov.pinned;
+    const hidden = !!aov.hidden || (!!curated?.hidden && !counts.needs);
+    const visible = !hidden && (pinned || counts.needs || counts.working || counts.review || counts.queued || recent(lastEventAt));
+    agentList.push({
+      key: agent.key,
+      kind: agent.kind,
+      source: curated ? "curator" : "baseline",
+      name: aov.name || curated?.name || agent.baseName,
+      autoName: curated?.name || agent.baseName,
+      description: aov.description || curated?.description || defaultDescription(agent, counts),
+      icon: aov.icon || curated?.icon || KIND_ICON[agent.kind] || "sparkle",
+      color: aov.color || curated?.color || (agent.kind === "other" ? "slate" : AGENT_COLORS[hash(agent.key) % AGENT_COLORS.length]),
+      status,
+      nowLine,
+      counts,
+      tasksToday,
+      tasksWeek,
+      donePct: weekTasks.length ? Math.round((finished / weekTasks.length) * 100) : null,
+      progressPct: workingTask?.progressPct ?? (tasksToday ? Math.min(100, Math.round((finishedToday / tasksToday) * 100)) : 0),
+      sessionIds: agent.sessionIds,
+      targetSessionId: agent.targetSessionId,
+      targetLive: !!target?.live,
+      mode: target?.mode || targetApp?.mode || null,
+      autoApprove: targetApp?.autoApprove ?? null,
+      schedules: agent.schedules.map((s) => ({ id: s.id, name: s.name, text: s.text, nextRunAt: s.nextRunAt, lastRunAt: s.lastRunAt, stalled: s.stalled, paused: s.paused })),
+      tools,
+      note: curated?.note && !noteDismissed ? curated.note : null,
+      priority: curated?.priority ?? null,
+      pinned,
+      hidden,
+      visible,
+      lastEventAt,
+      overrides: { name: aov.name ?? null, description: aov.description ?? null, icon: aov.icon ?? null, color: aov.color ?? null },
+    });
+  }
+  agentList.sort(
+    (a, b) =>
+      b.pinned - a.pinned ||
+      (a.priority ?? Infinity) - (b.priority ?? Infinity) ||
+      STATUS_RANK[a.status] - STATUS_RANK[b.status] ||
+      (a.kind === "other") - (b.kind === "other") ||
+      ms(b.lastEventAt) - ms(a.lastEventAt),
+  );
+  const visibleAgents = new Set(agentList.filter((a) => a.visible).map((a) => a.key));
+  const shownTasks = tasks.filter((t) => !t.hidden && visibleAgents.has(t.agentKey));
+
+  // ---------- review queue ----------
+  const items = [];
+  for (const t of shownTasks) {
+    if (t.column === "needs") {
+      for (const n of t.needs) {
+        const type = n.kind === "elicitation" && n.answerable ? "question" : n.kind;
+        items.push({ id: `${t.id}#${n.requestId}`, taskId: t.id, agentKey: t.agentKey, sessionId: t.sessionId, type, requestId: n.requestId, title: t.title, text: n.text, since: n.since, answerable: n.answerable, answerNote: n.answerNote });
+      }
+    } else if (t.column === "review" && t.result) {
+      const type = t.result.failed ? "error" : t.result.prs.length ? "pr" : "result";
+      items.push({ id: `${t.id}#result`, taskId: t.id, agentKey: t.agentKey, sessionId: t.sessionId, type, requestId: null, title: t.title, text: t.result.preview, since: t.readyAt, answerable: false });
+    }
+  }
+  const blocking = (i) => ["question", "plan", "permission", "elicitation"].includes(i.type);
+  items.sort((a, b) => blocking(b) - blocking(a) || (blocking(a) ? ms(a.since) - ms(b.since) : ms(b.since) - ms(a.since)));
+  const reviewedToday = reviews
+    .filter((r) => dayKey(r.ts) === today)
+    .sort((a, b) => ms(b.ts) - ms(a.ts))
+    .slice(0, 30)
+    .map((r) => ({ at: r.ts, taskId: r.taskId, agentKey: r.agentKey, title: r.title, kind: r.kind, resolution: r.resolution }));
+  let paceClearAt = null;
+  if (reviewedToday.length >= 2 && items.length) {
+    const first = Math.min(...reviewedToday.map((r) => ms(r.at)));
+    const rate = reviewedToday.length / Math.max(now - first, 60_000);
+    const clearAt = now + items.length / rate;
+    if (clearAt - now < 12 * 3600_000) paceClearAt = new Date(clearAt).toISOString();
+  }
+  const oldest = items.reduce((a, i) => (!a || ms(i.since) < ms(a) ? i.since : a), null);
+
+  // ---------- usage (tokens per agent per day) ----------
+  const days = lastDays(now, 7);
+  const usage = {
+    days,
+    agents: agentList
+      .filter((a) => a.visible || a.sessionIds.length)
+      .map((a) => {
+        const byDay = days.map((d) => a.sessionIds.reduce((n, id) => {
+          const u = byId.get(id)?.usageByDay?.[d];
+          return n + (u ? (u.input || 0) + (u.output || 0) : 0);
+        }, 0));
+        return { key: a.key, name: a.name, color: a.color, icon: a.icon, byDay, total: byDay.reduce((x, y) => x + y, 0) };
+      })
+      .filter((a) => a.total > 0)
+      .sort((a, b) => b.total - a.total),
+  };
+
+  schedule.sort((a, b) => b.stalled - a.stalled || a.paused - b.paused || (ms(a.nextRunAt) || Infinity) - (ms(b.nextRunAt) || Infinity));
+
+  const counts = {
+    needs: items.filter(blocking).length,
+    review: items.filter((i) => !blocking(i)).length,
+    working: shownTasks.filter((t) => t.column === "working").length,
+    queued: shownTasks.filter((t) => t.column === "queued").length,
+    tasksToday: agentList.filter((a) => a.visible).reduce((n, a) => n + a.tasksToday, 0),
+    agents: visibleAgents.size,
+  };
+
+  return {
+    generatedAt: nowIso,
+    today,
+    agents: agentList,
+    tasks: tasks.sort((a, b) => ms(b.lastEventAt || b.startsAt || b.createdAt) - ms(a.lastEventAt || a.startsAt || a.createdAt)),
+    review: { items, oldestAt: oldest, reviewedToday, paceClearAt },
+    schedule,
+    usage,
+    counts,
+  };
+}
+
+/** The current-task panel for a session task: steps, timing, results so far and the latest message. */
+export function taskDetail(task, v, app) {
+  if (!v) return null;
+  let steps = null;
+  if (v.todos?.items?.length) {
+    steps = v.todos.items.map((t) => ({
+      title: t.title,
+      status: t.status === "done" ? "done" : t.status === "in_progress" ? "working" : t.status === "blocked" ? "blocked" : "pending",
+      startedAt: v.todoTimes?.[t.id]?.startedAt ?? null,
+      doneAt: v.todoTimes?.[t.id]?.doneAt ?? null,
+    }));
+  } else if (v.intents?.length) {
+    steps = v.intents.map((x, i, all) => ({
+      title: x.text,
+      status: i === all.length - 1 && v.state === "working" ? "working" : "done",
+      startedAt: x.at,
+      doneAt: i < all.length - 1 ? all[i + 1].at : null,
+    }));
+  }
+  const startedAt = task?.startedAt ?? null;
+  let etaAt = null;
+  if (v.todos?.total && v.todos.done > 0 && v.todos.done < v.todos.total && startedAt) {
+    const per = (Date.now() - ms(startedAt)) / v.todos.done;
+    etaAt = new Date(Date.now() + per * (v.todos.total - v.todos.done)).toISOString();
+  }
+  const result = resultOf(v, app);
+  const handoff = (app?.results || []).find((r) => r.childSessionId === v.id && r.content && !NO_HANDOFF.test(r.content));
+  return {
+    sessionId: v.id,
+    title: task?.title ?? v.title,
+    state: v.state,
+    live: !!v.live,
+    steps,
+    startedAt,
+    etaAt,
+    todo: v.todos?.total ? { done: v.todos.done, total: v.todos.total } : null,
+    results: {
+      files: v.files?.length ?? 0,
+      prs: result?.prs?.length ?? 0,
+      toolCalls: v.toolCalls ?? 0,
+      tokens: (v.tokens?.input || 0) + (v.tokens?.output || 0),
+    },
+    recentFiles: (v.files || []).slice(-8).reverse(),
+    prs: result?.prs ?? [],
+    latest: v.lastAssistant?.text ? { text: v.lastAssistant.text, at: v.lastAssistant.at } : null,
+    result: result ? { kind: result.kind, text: result.text, at: result.at, failed: result.failed } : null,
+    handoff: handoff ? { text: handoff.content, at: handoff.createdAt } : null,
+    pending: v.waiting || [],
+    mode: v.mode,
+    model: v.model,
+    branch: v.branch,
+    cwd: v.cwd,
+  };
+}

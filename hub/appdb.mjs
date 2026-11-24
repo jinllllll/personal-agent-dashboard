@@ -16,8 +16,16 @@ export function emptyAppInfo() {
     coordinators: new Set(),
     coordinatorOf: new Map(),
     workspaceOf: new Map(),
+    automations: [],
+    workflows: [],
+    workflowRuns: [],
+    results: [],
+    prs: new Map(),
+    account: null,
   };
 }
+
+const iso = (v) => (typeof v === "number" ? new Date(v).toISOString() : typeof v === "string" ? v : null);
 
 export function readAppDb(dbPath, extraIds = [], recentMs = DEFAULT_RECENT_MS) {
   const out = emptyAppInfo();
@@ -85,11 +93,116 @@ export function readAppDb(dbPath, extraIds = [], recentMs = DEFAULT_RECENT_MS) {
       }
     }
 
+    const since = new Date(Date.now() - recentMs).toISOString();
+    const pick = (table, wanted) => {
+      const have = columns(table);
+      return wanted.filter((c) => have.has(c));
+    };
+
+    // Recurring session automations: each wakes one existing session on a schedule.
+    const autoCols = pick("session_automations", [
+      "id", "name", "session_id", "owner_session_id", "interval", "every_minutes", "schedule_hour", "schedule_minute",
+      "schedule_day", "cron_expression", "paused_at", "execution", "last_run_at", "next_run_at",
+    ]);
+    if (autoCols.includes("id") && autoCols.includes("session_id")) {
+      out.automations = all(`SELECT ${autoCols.join(", ")} FROM session_automations`).map((r) => ({
+        id: r.id,
+        name: r.name ?? null,
+        sessionId: r.session_id,
+        ownerSessionId: r.owner_session_id ?? null,
+        interval: r.interval ?? null,
+        everyMinutes: r.every_minutes ?? null,
+        hour: r.schedule_hour ?? null,
+        minute: r.schedule_minute ?? 0,
+        day: r.schedule_day ?? null,
+        cron: r.cron_expression ?? null,
+        paused: !!r.paused_at,
+        lastRunAt: iso(r.last_run_at),
+        nextRunAt: iso(r.next_run_at),
+      }));
+    }
+
+    // App-wide workflows: each run starts a new session.
+    const wfCols = pick("workflows", [
+      "id", "name", "enabled", "interval", "schedule_hour", "schedule_minute", "schedule_day", "cron_expression",
+      "mode", "project_id", "last_run_at", "next_run_at",
+    ]);
+    if (wfCols.includes("id") && wfCols.includes("name")) {
+      out.workflows = all(`SELECT ${wfCols.join(", ")} FROM workflows`).map((r) => ({
+        id: r.id,
+        name: r.name,
+        enabled: r.enabled == null ? true : !!r.enabled,
+        interval: r.interval ?? null,
+        hour: r.schedule_hour ?? null,
+        minute: r.schedule_minute ?? 0,
+        day: r.schedule_day ?? null,
+        cron: r.cron_expression ?? null,
+        mode: r.mode ?? null,
+        projectId: r.project_id ?? null,
+        lastRunAt: iso(r.last_run_at),
+        nextRunAt: iso(r.next_run_at),
+      }));
+    }
+    const runCols = pick("workflow_runs", ["id", "task_id", "status", "trigger", "session_id", "started_at", "completed_at", "error_message", "archived_at"]);
+    if (runCols.includes("task_id") && runCols.includes("session_id") && runCols.includes("started_at")) {
+      out.workflowRuns = all(
+        `SELECT ${runCols.join(", ")} FROM workflow_runs WHERE started_at >= ? ORDER BY started_at DESC LIMIT 500`,
+        since,
+      ).map((r) => ({
+        id: r.id ?? null,
+        workflowId: r.task_id,
+        status: r.status ?? null,
+        trigger: r.trigger ?? null,
+        sessionId: r.session_id ?? null,
+        startedAt: iso(r.started_at),
+        completedAt: iso(r.completed_at),
+        error: r.error_message ? String(r.error_message).slice(0, 1000) : null,
+        archived: !!r.archived_at,
+      }));
+    }
+
+    // Handoffs that Project child sessions sent to their coordinator.
+    const resCols = pick("persistent_project_results", ["id", "coordinator_session_id", "child_session_id", "purpose", "content", "created_at"]);
+    if (resCols.includes("child_session_id") && resCols.includes("content") && resCols.includes("created_at")) {
+      out.results = all(`SELECT ${resCols.join(", ")} FROM persistent_project_results ORDER BY rowid DESC LIMIT 300`)
+        .map((r) => ({
+          id: r.id ?? null,
+          coordinatorSessionId: r.coordinator_session_id ?? null,
+          childSessionId: r.child_session_id,
+          purpose: r.purpose ?? null,
+          content: typeof r.content === "string" ? r.content.slice(0, 8000) : null,
+          createdAt: iso(r.created_at),
+        }))
+        .filter((r) => r.createdAt && r.createdAt >= since);
+    }
+
+    // Pull requests the app opened from a session's workspace.
+    const prCols = pick("workspaces", ["session_id", "created_pr_html_url", "created_pr_state", "created_pr_number", "created_pr_repo_full_name", "updated_at"]);
+    if (prCols.includes("session_id") && prCols.includes("created_pr_html_url")) {
+      for (const r of all(`SELECT ${prCols.join(", ")} FROM workspaces WHERE created_pr_html_url IS NOT NULL AND session_id IS NOT NULL`)) {
+        out.prs.set(r.session_id, {
+          url: r.created_pr_html_url,
+          state: r.created_pr_state ?? null,
+          number: r.created_pr_number ?? null,
+          repo: r.created_pr_repo_full_name ?? null,
+        });
+      }
+    }
+
+    // Display name only; credential columns are never selected.
+    const accCols = pick("accounts", ["name", "login", "is_default"]);
+    if (accCols.includes("name") || accCols.includes("login")) {
+      const order = accCols.includes("is_default") ? " ORDER BY is_default DESC" : "";
+      const row = all(`SELECT ${accCols.filter((c) => c !== "is_default").join(", ")} FROM accounts${order} LIMIT 1`)[0];
+      if (row) out.account = { name: row.name ?? null, login: row.login ?? null };
+    }
+
     const sc = columns("sessions");
     if (sc.has("id")) {
       const want = [
         "id", "title", "session_type", "mode", "model", "is_running", "archived_at", "updated_at", "created_at",
         "total_input_tokens", "total_output_tokens", "context_current_tokens", "context_input_token_limit",
+        "auto_approve", "permission_mode",
       ].filter((c) => sc.has(c));
       const select = `SELECT ${want.join(", ")} FROM sessions`;
       const conditions = [];
@@ -102,6 +215,9 @@ export function readAppDb(dbPath, extraIds = [], recentMs = DEFAULT_RECENT_MS) {
       const rows = conditions.length ? all(`${select} WHERE ${conditions.join(" OR ")}`, ...params) : [];
       for (const r of rows) out.sessions.set(r.id, normalize(r));
       const more = new Set([...extraIds, ...out.coordinators]);
+      for (const a of out.automations) more.add(a.sessionId);
+      for (const r of out.workflowRuns) if (r.sessionId) more.add(r.sessionId);
+      for (const r of out.results) more.add(r.childSessionId);
       for (const id of out.sessions.keys()) {
         const c = out.coordinatorOf.get(id);
         if (c) more.add(c);
@@ -136,6 +252,8 @@ function normalize(r) {
     createdAt: r.created_at ?? null,
     tokens: { input: r.total_input_tokens ?? null, output: r.total_output_tokens ?? null },
     context: { current: r.context_current_tokens ?? null, limit: r.context_input_token_limit ?? null },
+    autoApprove: r.auto_approve == null ? null : !!r.auto_approve,
+    permissionMode: r.permission_mode ?? null,
   };
 }
 

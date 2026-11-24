@@ -9,20 +9,24 @@ import { Store } from "./store.mjs";
 import { emptyAppInfo, readAppDb, groupFor } from "./appdb.mjs";
 import { Tailer } from "./tail.mjs";
 import { STATE_PRIORITY, cut } from "./reducer.mjs";
-import { buildItems, CURATOR_STATUSES, plain } from "./items.mjs";
+import { buildModel, taskDetail, answerBlock, AGENT_ICONS, AGENT_COLORS, plain, ms } from "./model.mjs";
 
 const PUBLIC_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), "public");
 const COOKIE = "agent_hub";
 const DAY_MS = 24 * 3600_000;
 const DEFAULT_ITEM_CUTOFF_DAYS = 3;
+const VIEW_HORIZON_DAYS = 7;
 const QUIET_IDLE_MS = 45_000;
 const SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
-const ITEM_KEY_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$/;
+const AGENT_KEY_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+const TASK_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,220}$/;
 const MESSAGE_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const LINK_RE = /^(https:\/\/|ghapp:\/\/)[^\s<>"']+$/;
 const MAX_MESSAGE_CHARS = 8000;
 const LOST_GRACE_MS = 10_000;
 const WAITING_TOOLS = { ask_user: "question", exit_plan_mode: "plan" };
-export const CURATOR_REFRESH_TEXT = "Refresh the Agent Hub item list (requested from the dashboard).";
+const NOTE_ACTIONS = ["message", "open_task", "open_url", "dismiss"];
+export const CURATOR_REFRESH_TEXT = "Refresh the Agent Hub agents and tasks (requested from the dashboard).";
 
 const SECURITY_HEADERS = {
   "X-Content-Type-Options": "nosniff",
@@ -42,9 +46,10 @@ const STATIC = {
 };
 
 class HttpError extends Error {
-  constructor(status, message) {
+  constructor(status, message, extra = null) {
     super(message);
     this.status = status;
+    this.extra = extra;
   }
 }
 
@@ -96,61 +101,163 @@ function idParam(raw, re = SESSION_ID_RE) {
   return id;
 }
 
-/** Validates and normalizes a curator overlay (PUT /api/items). Throws HttpError(400) with a precise message. */
+const fail = (msg) => {
+  throw new HttpError(400, msg);
+};
+
+function optString(value, max, where) {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== "string") fail(`${where} must be a string`);
+  const s = value.trim();
+  if (s.length > max) fail(`${where} is longer than ${max} characters`);
+  return s || null;
+}
+
+function sessionIdList(value, max, where) {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value) || value.length > max) fail(`${where} must be an array of at most ${max} session ids`);
+  value.forEach((id, j) => {
+    if (typeof id !== "string" || !SESSION_ID_RE.test(id)) fail(`${where}[${j}] is not a valid session id`);
+  });
+  return [...new Set(value)];
+}
+
+function validateNote(raw, where) {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== "object" || Array.isArray(raw)) fail(`${where} must be an object or null`);
+  const text = optString(raw.text, 600, `${where}.text`);
+  if (!text) fail(`${where}.text is required`);
+  const actionsIn = raw.actions ?? [];
+  if (!Array.isArray(actionsIn) || actionsIn.length > 3) fail(`${where}.actions must be an array of at most 3 actions`);
+  const actions = actionsIn.map((a, k) => {
+    const at = `${where}.actions[${k}]`;
+    if (!a || typeof a !== "object") fail(`${at} must be an object`);
+    const label = optString(a.label, 40, `${at}.label`);
+    if (!label) fail(`${at}.label is required`);
+    if (!NOTE_ACTIONS.includes(a.type)) fail(`${at}.type must be one of ${NOTE_ACTIONS.join(", ")}`);
+    const out = { label, type: a.type };
+    if (a.type === "message") {
+      out.text = optString(a.text, 2000, `${at}.text`);
+      if (!out.text) fail(`${at}.text is required for a message action`);
+      if (a.session_id != null) {
+        if (typeof a.session_id !== "string" || !SESSION_ID_RE.test(a.session_id)) fail(`${at}.session_id is not a valid session id`);
+        out.session_id = a.session_id;
+      }
+    } else if (a.type === "open_task") {
+      if (typeof a.task_id !== "string" || !TASK_ID_RE.test(a.task_id)) fail(`${at}.task_id is required for an open_task action`);
+      out.task_id = a.task_id;
+    } else if (a.type === "open_url") {
+      if (typeof a.url !== "string" || a.url.length > 500 || !LINK_RE.test(a.url)) fail(`${at}.url must be an https:// or ghapp:// link`);
+      out.url = a.url;
+    }
+    return out;
+  });
+  return { text, actions };
+}
+
+/** Validates and normalizes a curator overlay (PUT /api/curator/overlay). Throws HttpError(400) naming the bad field. */
 export function validateOverlay(body) {
-  const fail = (msg) => {
-    throw new HttpError(400, msg);
-  };
-  const optString = (value, max, where) => {
-    if (value === undefined || value === null) return null;
-    if (typeof value !== "string") fail(`${where} must be a string`);
-    const s = value.trim();
-    if (s.length > max) fail(`${where} is longer than ${max} characters`);
-    return s || null;
-  };
-  if (!body || typeof body !== "object" || !Array.isArray(body.items)) fail("body must be an object with an items array");
-  if (body.items.length > 200) fail("at most 200 items are allowed");
-  let generatedAt = optString(body.generated_at, 40, "generated_at");
+  if (!body || typeof body !== "object" || Array.isArray(body)) fail("body must be a JSON object");
+  const agentsIn = body.agents ?? [];
+  const tasksIn = body.tasks ?? [];
+  if (!Array.isArray(agentsIn) || agentsIn.length > 50) fail("agents must be an array of at most 50 entries");
+  if (!Array.isArray(tasksIn) || tasksIn.length > 300) fail("tasks must be an array of at most 300 entries");
+  const generatedAt = optString(body.generated_at, 40, "generated_at");
   if (generatedAt && Number.isNaN(Date.parse(generatedAt))) fail("generated_at must be an ISO 8601 timestamp");
   const keys = new Set();
-  const items = body.items.map((raw, i) => {
-    const at = `items[${i}]`;
+  const agents = agentsIn.map((raw, i) => {
+    const at = `agents[${i}]`;
     if (!raw || typeof raw !== "object") fail(`${at} must be an object`);
-    if (typeof raw.key !== "string" || !ITEM_KEY_RE.test(raw.key)) fail(`${at}.key must match ${ITEM_KEY_RE}`);
+    if (typeof raw.key !== "string" || !AGENT_KEY_RE.test(raw.key)) fail(`${at}.key must match ${AGENT_KEY_RE}`);
     if (keys.has(raw.key)) fail(`${at}.key "${raw.key}" is used twice`);
     keys.add(raw.key);
-    const title = optString(raw.title, 200, `${at}.title`);
-    if (!title) fail(`${at}.title is required`);
-    const status = raw.status ?? null;
-    if (status !== null && !CURATOR_STATUSES.includes(status)) fail(`${at}.status must be one of ${CURATOR_STATUSES.join(", ")}`);
-    if (raw.priority !== undefined && raw.priority !== null && !Number.isFinite(raw.priority)) fail(`${at}.priority must be a number`);
-    const sessionIds = raw.session_ids ?? [];
-    if (!Array.isArray(sessionIds) || sessionIds.length > 50) fail(`${at}.session_ids must be an array of at most 50 session ids`);
-    sessionIds.forEach((id, j) => {
-      if (typeof id !== "string" || !SESSION_ID_RE.test(id)) fail(`${at}.session_ids[${j}] is not a valid session id`);
-    });
-    const breakdown = raw.breakdown ?? [];
-    if (!Array.isArray(breakdown) || breakdown.length > 50) fail(`${at}.breakdown must be an array of at most 50 lines`);
+    if (raw.icon != null && !AGENT_ICONS.includes(raw.icon)) fail(`${at}.icon must be one of ${AGENT_ICONS.join(", ")}`);
+    if (raw.color != null && !AGENT_COLORS.includes(raw.color)) fail(`${at}.color must be one of ${AGENT_COLORS.join(", ")}`);
+    if (raw.hidden != null && typeof raw.hidden !== "boolean") fail(`${at}.hidden must be a boolean`);
+    if (raw.priority != null && !Number.isFinite(raw.priority)) fail(`${at}.priority must be a number`);
+    if (raw.target_session_id != null && (typeof raw.target_session_id !== "string" || !SESSION_ID_RE.test(raw.target_session_id))) {
+      fail(`${at}.target_session_id is not a valid session id`);
+    }
     return {
       key: raw.key,
-      title,
-      summary: optString(raw.summary, 1000, `${at}.summary`),
-      next_step: optString(raw.next_step, 500, `${at}.next_step`),
-      status,
+      name: optString(raw.name, 80, `${at}.name`),
+      description: optString(raw.description, 300, `${at}.description`),
+      icon: raw.icon ?? null,
+      color: raw.color ?? null,
+      note: validateNote(raw.note, `${at}.note`),
+      session_ids: sessionIdList(raw.session_ids, 100, `${at}.session_ids`),
+      target_session_id: raw.target_session_id ?? null,
+      hidden: raw.hidden === true,
       priority: raw.priority ?? null,
-      session_ids: [...new Set(sessionIds)],
-      breakdown: breakdown.map((b, j) => {
-        const where = `${at}.breakdown[${j}]`;
-        if (!b || typeof b !== "object") fail(`${where} must be an object`);
-        const text = optString(b.text, 300, `${where}.text`);
-        if (!text) fail(`${where}.text is required`);
-        const sessionId = b.session_id ?? null;
-        if (sessionId !== null && (typeof sessionId !== "string" || !SESSION_ID_RE.test(sessionId))) fail(`${where}.session_id is not a valid session id`);
-        return { text, status: optString(b.status, 30, `${where}.status`), session_id: sessionId };
-      }),
     };
   });
-  return { generated_at: generatedAt ?? new Date().toISOString(), items };
+  const ids = new Set();
+  const tasks = tasksIn.map((raw, i) => {
+    const at = `tasks[${i}]`;
+    if (!raw || typeof raw !== "object") fail(`${at} must be an object`);
+    if (typeof raw.id !== "string" || !TASK_ID_RE.test(raw.id)) fail(`${at}.id must be a task id (usually a session id)`);
+    if (ids.has(raw.id)) fail(`${at}.id "${raw.id}" is used twice`);
+    ids.add(raw.id);
+    if (raw.hidden != null && typeof raw.hidden !== "boolean") fail(`${at}.hidden must be a boolean`);
+    return {
+      id: raw.id,
+      title: optString(raw.title, 120, `${at}.title`),
+      one_liner: optString(raw.one_liner, 300, `${at}.one_liner`),
+      hidden: raw.hidden === true,
+    };
+  });
+  return { generated_at: generatedAt ?? new Date().toISOString(), agents, tasks };
+}
+
+/** Validates a dashboard answer against the pending request it resolves. */
+function validateAnswer(kind, w, response) {
+  if (!response || typeof response !== "object" || Array.isArray(response)) fail("response must be an object");
+  if (kind === "question") {
+    const answer = optString(response.answer, 4000, "response.answer");
+    if (!answer) fail("response.answer is required");
+    const fromChoices = Array.isArray(w.choices) && w.choices.includes(answer);
+    if (!fromChoices && w.allowFreeform === false) fail("this question only accepts one of its choices");
+    return { answer, wasFreeform: !fromChoices };
+  }
+  if (kind === "plan") {
+    if (typeof response.approved !== "boolean") fail("response.approved must be true or false");
+    const out = { approved: response.approved };
+    if (response.selectedAction != null) {
+      if (typeof response.selectedAction !== "string" || (Array.isArray(w.actions) && !w.actions.includes(response.selectedAction))) {
+        fail("response.selectedAction is not one of the plan's actions");
+      }
+      out.selectedAction = response.selectedAction;
+    }
+    const feedback = optString(response.feedback, 4000, "response.feedback");
+    if (feedback) out.feedback = feedback;
+    if (!out.approved && !feedback) fail("say what to change when you send a plan back");
+    return out;
+  }
+  if (!["accept", "decline", "cancel"].includes(response.action)) fail("response.action must be accept, decline or cancel");
+  if (response.action !== "accept") return { action: response.action };
+  const content = response.content ?? {};
+  if (!content || typeof content !== "object" || Array.isArray(content)) fail("response.content must be an object");
+  const props = w.schema?.properties && typeof w.schema.properties === "object" ? w.schema.properties : {};
+  const out = {};
+  for (const [field, value] of Object.entries(content)) {
+    if (!(field in props)) fail(`response.content.${field} is not a field of this form`);
+    const ok = typeof value === "string" ? value.length <= 4000
+      : typeof value === "number" ? Number.isFinite(value)
+      : typeof value === "boolean" ? true
+      : Array.isArray(value) && value.length <= 50 && value.every((x) => typeof x === "string" && x.length <= 500);
+    if (!ok) fail(`response.content.${field} has an unsupported value`);
+    out[field] = value;
+  }
+  for (const field of Array.isArray(w.schema?.required) ? w.schema.required : []) {
+    if (!(field in out)) fail(`response.content.${field} is required`);
+  }
+  return { action: "accept", content: out };
+}
+
+function answerResolution(kind, response) {
+  if (kind === "question") return `Answered: ${cut(response.answer, 60)}`;
+  if (kind === "plan") return response.approved ? `Plan approved${response.selectedAction ? ` (${response.selectedAction})` : ""}` : "Plan sent back";
+  return response.action === "accept" ? "Answered the form" : "Declined the form";
 }
 
 export async function startHub(options = {}) {
@@ -158,10 +265,36 @@ export async function startHub(options = {}) {
   const cpHome = options.copilotHome ?? copilotHome();
   const appDbPath = options.appDbPath === undefined ? path.join(cpHome, "data.db") : options.appDbPath;
   const requestedPort = options.port ?? Number(process.env.AGENT_HUB_PORT || DEFAULT_PORT);
-  const token = loadOrCreateToken(home);
-  const store = new Store(path.join(home, "hub.db"));
-  const startedAt = new Date().toISOString();
   const log = options.log ?? ((...args) => console.error(...args));
+
+  // Bind the port before touching any state, so a second hub started at the same moment (two sidecars
+  // racing to auto-start it) fails here with EADDRINUSE without ever opening hub.db.
+  let onRequest = (req, res) => {
+    const healthz = String(req.url || "").startsWith("/healthz");
+    res.writeHead(healthz ? 200 : 503, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "Retry-After": "1", ...SECURITY_HEADERS });
+    res.end(JSON.stringify(healthz ? { ok: true, starting: true, version: VERSION, pid: process.pid } : { error: "the hub is starting" }));
+  };
+  const server = http.createServer((req, res) => onRequest(req, res));
+  server.headersTimeout = 20_000;
+  server.requestTimeout = 60_000;
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(requestedPort, "127.0.0.1", () => {
+      server.off("error", reject);
+      resolve();
+    });
+  });
+
+  let token;
+  let store;
+  try {
+    token = loadOrCreateToken(home);
+    store = new Store(path.join(home, "hub.db"));
+  } catch (err) {
+    server.close();
+    throw err;
+  }
+  const startedAt = new Date().toISOString();
   let app = emptyAppInfo();
   const tailer = options.tail === false ? null : new Tailer(cpHome, (id, events) => store.ingest(id, events, "tail"));
 
@@ -169,12 +302,15 @@ export async function startHub(options = {}) {
   const allowedOrigins = new Set();
   const sseClients = new Set();
   const viewCache = new Map();
-  const pendingBroadcast = new Set();
-  let itemsCache = { json: "[]", items: [] };
-  let itemsDirty = true;
-  store.onChange((id) => pendingBroadcast.add(id));
-  const markItemsDirty = () => {
-    itemsDirty = true;
+  const pendingViews = new Set();
+  let modelDirty = true;
+  let modelCache = { json: null, model: null, payload: null };
+  store.onChange((id) => {
+    pendingViews.add(id);
+    modelDirty = true;
+  });
+  const touchModel = () => {
+    modelDirty = true;
   };
 
   // ---------- settings ----------
@@ -185,29 +321,36 @@ export async function startHub(options = {}) {
     if (Number.isFinite(saved)) return saved;
     return Number.isFinite(envCutoff) && envCutoff > 0 ? envCutoff : DEFAULT_ITEM_CUTOFF_DAYS;
   }
-  const horizonMs = () => Math.max(DAY_MS, cutoffDays() * DAY_MS);
+  const horizonMs = () => Math.max(VIEW_HORIZON_DAYS, cutoffDays()) * DAY_MS;
   const curatorSessionId = () => store.getSetting("curator_session_id");
-  const settingsView = () => ({ curator_session_id: curatorSessionId(), item_cutoff_days: cutoffDays() });
-  function curatorView() {
-    const overlay = store.getSetting("curator_overlay");
-    const id = curatorSessionId();
-    return {
-      sessionId: id,
-      title: id ? titleOf(id) : null,
-      live: id ? store.isLive(store.sessions.get(id)) : false,
-      overlayGeneratedAt: overlay?.generated_at ?? null,
-      overlayReceivedAt: overlay?.received_at ?? null,
-      curatedItems: overlay?.items?.length ?? 0,
-    };
+  const orchestratorSessionId = () => store.getSetting("orchestrator_session_id");
+  const orchestratorName = () => store.getSetting("orchestrator_name") || "Atlas";
+  const settingsView = () => ({
+    curator_session_id: curatorSessionId(),
+    orchestrator_session_id: orchestratorSessionId(),
+    orchestrator_name: orchestratorName(),
+    item_cutoff_days: cutoffDays(),
+  });
+  const overlay = () => store.getSetting("curator_overlay_v3");
+
+  function launchInfo() {
+    try {
+      const launch = JSON.parse(fs.readFileSync(path.join(home, "launch.json"), "utf8"));
+      return { autostart: launch?.autostart !== false, script: launch?.script ?? null };
+    } catch {
+      return { autostart: false, script: null };
+    }
   }
 
-  // ---------- views ----------
+  // ---------- session views ----------
 
   // The app runs short-lived helper sessions inside ~/.copilot (e.g. canvas-catalog-probe); hide them.
   const internalPrefix = path.resolve(cpHome).toLowerCase() + path.sep;
   function isInternal(id, rec) {
     const cwd = rec.state.meta?.cwd;
-    return !app.sessions.has(id) && typeof cwd === "string" && path.resolve(cwd).toLowerCase().startsWith(internalPrefix);
+    if (app.sessions.has(id) || typeof cwd !== "string") return false;
+    // Runtimes report paths like \\?\C:\Users\me\.copilot\canvas-catalog-probe; drop the extended-length prefix.
+    return path.resolve(cwd.replace(/^\\\\\?\\/, "")).toLowerCase().startsWith(internalPrefix);
   }
 
   function visibleIds(now = Date.now()) {
@@ -252,6 +395,8 @@ export async function startHub(options = {}) {
 
     let state = s.status;
     let note = null;
+    // A session the app reports as stopped can't still be waiting on you: its pending prompts died with its runtime.
+    if (!live && a?.isRunning === false) waiting.length = 0;
     if (state !== "offline" && waiting.length) state = "needs_input";
     if (!live) {
       const quietFor = now - (Date.parse(s.lastEventAt || "") || 0);
@@ -263,7 +408,7 @@ export async function startHub(options = {}) {
         // user_input.requested is never written to events.jsonl; an unfinished ask_user call means the same thing.
         state = "needs_input";
         note = "inferred from log";
-        waiting.push({ requestId: s.lastTool.callId, kind: blockingTool, text: s.lastTool.detail || "Waiting for your answer", since: s.lastTool.at });
+        waiting.push({ requestId: s.lastTool.callId, kind: blockingTool, text: s.lastTool.detail || "Waiting for your answer", since: s.lastTool.at, inferred: true });
       } else if (state === "working" && s.lastType === "assistant.turn_end" && quietFor > QUIET_IDLE_MS) {
         // session.idle is never written to events.jsonl, so infer it from silence.
         state = "idle";
@@ -271,34 +416,29 @@ export async function startHub(options = {}) {
       }
     }
     const feed = live ? "live" : rec.source === "tail" || rec.sidecar || s.lastEventAt ? "log" : "none";
-    const flags = rec.flags || {};
-    const snoozed = !!flags.snoozeUntil && Date.parse(flags.snoozeUntil) > now;
-    const acked = !!flags.ackAt && !!s.statusAt && flags.ackAt >= s.statusAt;
-    const attention = !snoozed && (state === "needs_input" || ((state === "error" || state === "done") && !acked));
     const g = groupFor(id, app);
-    const group = { id: g.id, kind: g.kind, label: g.coordinatorId ? titleOf(g.coordinatorId) : g.label };
-
     return {
       id,
       title: titleOf(id),
       state,
       note,
       statusAt: s.statusAt,
-      attention,
       priority: STATE_PRIORITY[state] ?? 9,
       waiting,
       intent: s.intent,
       intentAt: s.intentAt,
+      intents: s.intents || [],
       lastTool: s.lastTool,
       lastAssistant: s.lastAssistant,
       lastUser: s.lastUser,
       todos: s.todos,
+      todoTimes: s.todoTimes || {},
       subagents: Object.values(s.subagents || {}),
       task: s.task,
       error: s.error,
       turns: s.turns,
-      lastEventAt: s.lastEventAt,
-      startedAt: s.startedAt,
+      lastEventAt: s.lastEventAt || a?.updatedAt || null,
+      startedAt: s.startedAt || a?.createdAt || null,
       model: a?.model || s.model,
       mode: a?.mode || s.mode,
       tokens: { input: a?.tokens?.input ?? s.tokens.input, output: a?.tokens?.output ?? s.tokens.output },
@@ -309,139 +449,211 @@ export async function startHub(options = {}) {
       isCoordinator: app.coordinators.has(id),
       type: a?.type ?? null,
       isRunning: a?.isRunning ?? null,
+      autoApprove: a?.autoApprove ?? null,
+      permissionMode: a?.permissionMode ?? null,
       cwd: s.meta?.cwd ?? null,
       branch: ws?.branch || s.meta?.branch || null,
       workspace: ws?.name ?? null,
       repo: ws?.projectName ?? null,
-      group,
-      flags: { pinned: !!flags.pinned, snoozeUntil: snoozed ? flags.snoozeUntil : null, ackAt: flags.ackAt ?? null },
-      messages: store.recentMessages(id, 5),
+      repository: s.meta?.repository ?? null,
+      group: { id: g.id, kind: g.kind, label: g.coordinatorId ? titleOf(g.coordinatorId) : g.label },
+      toolCalls: s.toolCalls || 0,
+      mcp: s.mcp || {},
+      files: s.files || [],
+      prs: s.prs || [],
+      spawned: s.spawned || [],
+      runsByDay: s.runsByDay || {},
+      usageByDay: s.usageByDay || {},
     };
   }
 
-  /**
-   * Rebuilds views for changed sessions (or all of them), keeps the cache that items and the
-   * curator context read from, and streams what changed to dashboards.
-   */
   function refreshViews(full) {
     const now = Date.now();
-    if (!full && !pendingBroadcast.size && !itemsDirty) return;
+    if (!full && !pendingViews.size) return;
     const vis = visibleIds(now);
-    const ids = full ? new Set([...vis, ...viewCache.keys()]) : new Set(pendingBroadcast);
-    pendingBroadcast.clear();
-    let changed = itemsDirty || full;
+    const ids = full ? new Set([...vis, ...viewCache.keys()]) : new Set(pendingViews);
+    pendingViews.clear();
     for (const id of ids) {
       if (!vis.has(id)) {
-        if (viewCache.delete(id)) {
-          emit("remove", JSON.stringify({ id }));
-          changed = true;
-        }
+        if (viewCache.delete(id)) modelDirty = true;
         continue;
       }
       const view = buildView(id, now);
       const json = JSON.stringify(view);
       if (viewCache.get(id)?.json === json) continue;
       viewCache.set(id, { json, view });
-      emit("session", json);
-      changed = true;
+      modelDirty = true;
     }
-    if (changed) recomputeItems(now);
   }
 
-  function recomputeItems(now = Date.now()) {
-    itemsDirty = false;
-    const items = buildItems({
-      views: [...viewCache.values()].map((c) => c.view),
-      overlay: store.getSetting("curator_overlay"),
-      overrides: store.overrides,
-      cutoffMs: cutoffDays() * DAY_MS,
-      now,
-      curatorSessionId: curatorSessionId(),
-    });
-    const payload = { items, curator: curatorView(), settings: settingsView() };
-    const json = JSON.stringify(payload);
-    if (json === itemsCache.json) return;
-    itemsCache = { json, items };
-    emit("items", json);
-  }
+  const views = () => [...viewCache.values()].map((c) => c.view);
 
-  function snapshot() {
-    refreshViews(true);
-    return {
-      hub: { version: VERSION, startedAt, appDb: { ok: app.ok, error: app.error, at: app.at } },
-      serverTime: Date.now(),
-      settings: settingsView(),
-      curator: curatorView(),
-      sessions: [...viewCache.values()].map((c) => c.view),
-      items: itemsCache.items,
+  function orchestratorView() {
+    const id = orchestratorSessionId();
+    const base = { sessionId: id, name: orchestratorName(), title: id ? titleOf(id) : null, live: id ? store.isLive(store.sessions.get(id)) : false, ask: null };
+    const ask = store.getSetting("orchestrator_last_ask");
+    if (!id || !ask?.messageId) return base;
+    const msg = store.getMessage(ask.messageId);
+    const state = store.sessions.get(id)?.state;
+    let reply = msg?.sentMessageId ? state?.replies?.[msg.sentMessageId] : null;
+    if (!reply && msg && ["accepted", "delivered"].includes(msg.status) && state?.lastAssistant && ms(state.lastAssistant.at) > msg.updatedAt) {
+      reply = state.lastAssistant;
+    }
+    base.ask = {
+      messageId: ask.messageId,
+      text: ask.text,
+      at: ask.at,
+      status: msg?.status ?? "unknown",
+      error: msg?.error ?? null,
+      reply: reply ? { text: reply.text, at: reply.at } : null,
+      working: viewCache.get(id)?.view.state === "working",
     };
+    return base;
+  }
+
+  function computeModel(now = Date.now()) {
+    return buildModel({
+      views: views(),
+      app,
+      overlay: overlay(),
+      overrides: store.overrides,
+      outbox: store.pendingPrompts(),
+      reviews: store.reviewsSince(new Date(now - 2 * DAY_MS).toISOString()),
+      settings: { curatorSessionId: curatorSessionId(), orchestratorSessionId: orchestratorSessionId() },
+      now,
+      cutoffMs: cutoffDays() * DAY_MS,
+    });
+  }
+
+  function statePayload(model) {
+    const { generatedAt, ...rest } = model;
+    const all = views();
+    return {
+      hub: {
+        version: VERSION,
+        startedAt,
+        pid: process.pid,
+        appDb: { ok: app.ok, error: app.error, at: app.at },
+        user: app.account,
+        liveSidecars: all.filter((v) => v.live).length,
+        killSwitch: fs.existsSync(path.join(home, "disabled")),
+        ...launchInfo(),
+      },
+      settings: settingsView(),
+      orchestrator: orchestratorView(),
+      curator: {
+        sessionId: curatorSessionId(),
+        title: curatorSessionId() ? titleOf(curatorSessionId()) : null,
+        overlayGeneratedAt: overlay()?.generated_at ?? null,
+        overlayReceivedAt: overlay()?.received_at ?? null,
+      },
+      sessions: all
+        .map((v) => ({ id: v.id, title: v.title, state: v.state, live: v.live, lastEventAt: v.lastEventAt }))
+        .sort((a, b) => ms(b.lastEventAt) - ms(a.lastEventAt)),
+      model: rest,
+    };
+  }
+
+  function recompute(force = false) {
+    if (!modelDirty && !force && modelCache.payload) return modelCache;
+    modelDirty = false;
+    const model = computeModel();
+    const payload = statePayload(model);
+    const json = JSON.stringify(payload);
+    if (json !== modelCache.json) {
+      modelCache = { json, model, payload };
+      emit("state", json);
+    }
+    return modelCache;
+  }
+
+  function current() {
+    refreshViews(!modelCache.payload);
+    return recompute(false);
   }
 
   function emit(event, json) {
     for (const res of sseClients) res.write(`event: ${event}\ndata: ${json}\n\n`);
   }
 
-  /** Compact, LLM-friendly snapshot for the curator agent (GET /api/curator/context). */
+  // ---------- curator context ----------
+
   function curatorContext() {
     refreshViews(true);
-    const views = [...viewCache.values()].map((c) => c.view).sort((a, b) => String(b.lastEventAt).localeCompare(String(a.lastEventAt)));
-    const projectOf = (v) => (["project", "coordinator"].includes(v.group?.kind) && v.group.id !== v.id ? v.group.id : v.isCoordinator ? v.id : null);
-    const projects = new Map();
-    for (const v of views) {
-      const pid = projectOf(v);
-      if (!pid) continue;
-      let p = projects.get(pid);
-      if (!p) projects.set(pid, (p = { id: pid, title: titleOf(pid), session_ids: [], last_event_at: null }));
-      p.session_ids.push(v.id);
-      if (String(v.lastEventAt || "") > String(p.last_event_at || "")) p.last_event_at = v.lastEventAt;
-    }
-    const overlay = store.getSetting("curator_overlay");
+    const { model } = recompute(true);
+    const agentOf = new Map();
+    for (const a of model.agents) for (const id of a.sessionIds) agentOf.set(id, a.key);
+    const ov = overlay();
     return {
       generated_at: new Date().toISOString(),
       hub: { version: VERSION, item_cutoff_days: cutoffDays() },
       curator: {
         curator_session_id: curatorSessionId(),
-        overlay_generated_at: overlay?.generated_at ?? null,
-        overlay_received_at: overlay?.received_at ?? null,
+        overlay_generated_at: ov?.generated_at ?? null,
+        overlay_received_at: ov?.received_at ?? null,
       },
-      projects: [...projects.values()],
-      sessions: views.slice(0, 150).map((v) => {
-        const pid = projectOf(v);
-        return {
+      orchestrator_session_id: orchestratorSessionId(),
+      allowed: { icons: AGENT_ICONS, colors: AGENT_COLORS, note_action_types: NOTE_ACTIONS },
+      agents: model.agents.map((a) => ({
+        key: a.key,
+        kind: a.kind,
+        source: a.source,
+        name: a.name,
+        auto_name: a.autoName,
+        description: a.description,
+        icon: a.icon,
+        color: a.color,
+        status: a.status,
+        now_line: a.nowLine,
+        visible: a.visible,
+        hidden: a.hidden,
+        pinned: a.pinned,
+        session_ids: a.sessionIds,
+        target_session_id: a.targetSessionId,
+        tasks_today: a.tasksToday,
+        tasks_week: a.tasksWeek,
+        done_pct: a.donePct,
+        counts: a.counts,
+        schedules: a.schedules.map((s) => ({ name: s.name, text: s.text, next_run_at: s.nextRunAt, last_run_at: s.lastRunAt, stalled: s.stalled })),
+        tools: a.tools,
+        note: a.note,
+        user_overrides: a.overrides,
+      })),
+      tasks: model.tasks
+        .filter((t) => t.kind === "session")
+        .slice(0, 200)
+        .map((t) => ({
+          id: t.id,
+          agent_key: t.agentKey,
+          title: t.title,
+          one_liner: t.oneLiner,
+          column: t.column,
+          state: t.state,
+          needs: t.needs.map((n) => ({ kind: n.kind, text: cut(n.text, 400) })),
+          result: t.result ? { kind: t.result.kind, preview: t.result.preview, prs: t.result.prs.map((p) => p.url) } : null,
+          last_event_at: t.lastEventAt,
+          hidden: t.hidden,
+        })),
+      sessions: views()
+        .sort((a, b) => ms(b.lastEventAt) - ms(a.lastEventAt))
+        .slice(0, 150)
+        .map((v) => ({
           id: v.id,
           title: v.title,
-          project_id: pid,
-          project_title: pid ? titleOf(pid) : null,
-          is_coordinator: !!v.isCoordinator,
+          agent_key: agentOf.get(v.id) ?? null,
+          type: v.type,
           state: v.state,
           waiting_for: v.waiting[0]?.kind ?? null,
-          question: v.waiting[0]?.text ?? null,
+          question: v.waiting[0]?.text ? cut(v.waiting[0].text, 400) : null,
           intent: v.intent ? plain(v.intent) : null,
           latest_summary: cut(plain(v.task?.summary || v.lastAssistant?.text || ""), 400) || null,
-          todos: v.todos?.total
-            ? { done: v.todos.done, total: v.todos.total, in_progress: v.todos.inProgress, blocked: v.todos.blocked }
-            : null,
+          todos: v.todos?.total ? { done: v.todos.done, total: v.todos.total, in_progress: v.todos.inProgress, blocked: v.todos.blocked } : null,
           last_event_at: v.lastEventAt,
           repo: v.repo,
           branch: v.branch,
           cwd: v.cwd,
           live: v.live,
-        };
-      }),
-      items: itemsCache.items.map((i) => ({
-        key: i.key,
-        source: i.source,
-        title: i.title,
-        auto_title: i.autoTitle,
-        summary: i.summary,
-        next_step: i.nextStep,
-        status: i.status,
-        section: i.section,
-        priority: i.priority,
-        session_ids: i.sessionIds,
-        breakdown: i.breakdown.map((b) => ({ text: b.text, status: b.status, session_id: b.sessionId })),
-        overrides: i.overrides,
-      })),
+        })),
     };
   }
 
@@ -452,7 +664,7 @@ export async function startHub(options = {}) {
     const next = readAppDb(appDbPath, [...store.sessions.keys()], horizonMs());
     if (next.ok || !app.ok) app = next;
     else app.error = next.error;
-    markItemsDirty();
+    modelDirty = true;
   }
 
   function tailTick() {
@@ -473,7 +685,7 @@ export async function startHub(options = {}) {
     }
   };
 
-  // ---------- http ----------
+  // ---------- http helpers ----------
 
   function authenticate(req) {
     const header = req.headers.authorization;
@@ -524,8 +736,54 @@ export async function startHub(options = {}) {
     if (!store.sessions.has(id) && !app.sessions.has(id)) throw new HttpError(404, "unknown session");
   }
 
+  function queuePrompt(sessionId, text, mode = "enqueue") {
+    const body = String(text || "").trim();
+    if (!body) throw new HttpError(400, "message text is required");
+    if (body.length > MAX_MESSAGE_CHARS) throw new HttpError(400, `message is longer than ${MAX_MESSAGE_CHARS} characters`);
+    const message = store.createMessage(sessionId, "prompt", body, mode === "immediate" ? "immediate" : "enqueue");
+    touchModel();
+    return message;
+  }
+
+  function findAgent(key) {
+    const agent = current().model.agents.find((a) => a.key === key);
+    if (!agent) throw new HttpError(404, "unknown agent");
+    return agent;
+  }
+
+  function findTask(id) {
+    const task = current().model.tasks.find((t) => t.id === id);
+    if (!task) throw new HttpError(404, "unknown task");
+    return task;
+  }
+
+  const COLUMN_ORDER = { needs: 0, working: 1, review: 2, queued: 3, done: 4 };
+  function agentDetail(agent) {
+    const { model } = current();
+    const tasks = model.tasks
+      .filter((t) => t.agentKey === agent.key && !t.hidden)
+      .sort((a, b) => COLUMN_ORDER[a.column] - COLUMN_ORDER[b.column] || ms(b.lastEventAt || b.startsAt) - ms(a.lastEventAt || a.startsAt));
+    const details = {};
+    for (const t of tasks.filter((x) => x.kind === "session").slice(0, 15)) details[t.id] = taskDetail(t, viewCache.get(t.sessionId)?.view, app);
+    return { agent, tasks, details };
+  }
+
+  function activityView(rows) {
+    const orch = orchestratorSessionId();
+    return rows.map((r) => ({
+      sessionId: r.session_id,
+      sessionTitle: titleOf(r.session_id),
+      orchestrator: r.session_id === orch,
+      ts: r.ts,
+      kind: r.kind || "tool",
+      text: plain(r.text),
+    }));
+  }
+
+  // ---------- sidecar endpoints ----------
+
   async function ingest(req, res) {
-    const body = await readJson(req, 2_000_000);
+    const body = await readJson(req, 4_000_000);
     const id = idParam(String(body.sessionId ?? ""));
     const events = Array.isArray(body.events) ? body.events.slice(0, 1000) : [];
     store.touchSidecar(id, body.sidecar);
@@ -573,8 +831,17 @@ export async function startHub(options = {}) {
   async function ack(req, res, messageId) {
     const body = await readJson(req, 10_000);
     if (!["accepted", "delivered", "failed"].includes(body.phase)) throw new HttpError(400, "invalid phase");
+    const before = store.getMessage(messageId);
     const message = store.ack(messageId, body);
     if (!message) throw new HttpError(404, "unknown message");
+    if (message.kind === "answer" && message.status === "delivered" && before?.status !== "delivered") {
+      try {
+        const payload = JSON.parse(message.text);
+        const task = current().model.tasks.find((t) => t.id === message.sessionId);
+        store.logReview({ taskId: message.sessionId, agentKey: task?.agentKey ?? null, title: task?.title ?? titleOf(message.sessionId), kind: payload.kind, resolution: answerResolution(payload.kind, payload.response) });
+      } catch {}
+    }
+    touchModel();
     sendJson(res, 200, { ok: true, message });
   }
 
@@ -586,16 +853,18 @@ export async function startHub(options = {}) {
       ...SECURITY_HEADERS,
     });
     res.write("retry: 3000\n\n");
-    res.write(`event: snapshot\ndata: ${JSON.stringify(snapshot())}\n\n`);
+    res.write(`event: state\ndata: ${current().json}\n\n`);
     sseClients.add(res);
     res.on("close", () => sseClients.delete(res));
   }
+
+  // ---------- routes ----------
 
   async function handle(req, res) {
     const url = new URL(req.url || "/", "http://localhost");
     const p = url.pathname;
     if (!allowedHosts.has(String(req.headers.host || "").toLowerCase())) throw new HttpError(421, "unexpected Host header");
-    if (req.method === "GET" && p === "/healthz") return sendJson(res, 200, { ok: true, version: VERSION });
+    if (req.method === "GET" && p === "/healthz") return sendJson(res, 200, { ok: true, version: VERSION, pid: process.pid });
     if (req.method === "GET" && STATIC[p]) return sendStatic(res, ...STATIC[p]);
     if (req.method === "GET" && p === "/login") return login(res, url);
     if (!p.startsWith("/api/")) throw new HttpError(404, "not found");
@@ -605,128 +874,276 @@ export async function startHub(options = {}) {
     if (req.method !== "GET") checkWrite(req, auth);
     let m;
 
-    // Sidecar endpoints
+    // Sidecar
     if (req.method === "POST" && p === "/api/ingest") return ingest(req, res);
     if (req.method === "GET" && (m = p.match(/^\/api\/outbox\/([^/]+)$/))) return poll(req, res, url, idParam(m[1]));
     if (req.method === "POST" && (m = p.match(/^\/api\/outbox\/([^/]+)\/ack$/))) return ack(req, res, idParam(m[1], MESSAGE_ID_RE));
 
-    // Dashboard endpoints
-    if (req.method === "GET" && p === "/api/state") return sendJson(res, 200, snapshot());
+    // Dashboard state
+    if (req.method === "GET" && p === "/api/state") return sendJson(res, 200, current().payload);
     if (req.method === "GET" && p === "/api/stream") return stream(req, res);
+
+    // Sessions
     if (req.method === "GET" && (m = p.match(/^\/api\/sessions\/([^/]+)\/activity$/))) {
       const id = idParam(m[1]);
-      return sendJson(res, 200, { activity: store.activity(id, Number(url.searchParams.get("limit")) || 50) });
+      return sendJson(res, 200, { activity: activityView(store.activity(id, Number(url.searchParams.get("limit")) || 50)) });
     }
     if (req.method === "POST" && (m = p.match(/^\/api\/sessions\/([^/]+)\/messages$/))) {
       const id = idParam(m[1]);
       knownSession(id);
       const body = await readJson(req, 64_000);
-      const text = typeof body.text === "string" ? body.text.trim() : "";
-      if (!text) throw new HttpError(400, "message text is required");
-      if (text.length > MAX_MESSAGE_CHARS) throw new HttpError(400, `message is longer than ${MAX_MESSAGE_CHARS} characters`);
-      const mode = body.mode === "immediate" ? "immediate" : "enqueue";
-      return sendJson(res, 201, { ok: true, message: store.createMessage(id, "prompt", text, mode) });
+      return sendJson(res, 201, { ok: true, message: queuePrompt(id, body.text, body.mode) });
     }
     if (req.method === "POST" && (m = p.match(/^\/api\/sessions\/([^/]+)\/abort$/))) {
       const id = idParam(m[1]);
       knownSession(id);
       await readJson(req, 1000);
-      if (!store.isLive(store.sessions.get(id))) throw new HttpError(409, "session sidecar is not connected; nothing to stop");
+      if (!store.isLive(store.sessions.get(id))) throw new HttpError(409, "This session's sidecar isn't connected, so there is nothing to stop from here.");
       return sendJson(res, 201, { ok: true, message: store.createMessage(id, "abort", null, null) });
-    }
-    if (req.method === "POST" && (m = p.match(/^\/api\/sessions\/([^/]+)\/flags$/))) {
-      const id = idParam(m[1]);
-      knownSession(id);
-      return sendJson(res, 200, { ok: true, flags: store.setFlags(id, await readJson(req, 1000)) });
     }
     if (req.method === "POST" && (m = p.match(/^\/api\/messages\/([^/]+)\/cancel$/))) {
       const result = store.cancel(idParam(m[1], MESSAGE_ID_RE));
       await readJson(req, 1000);
       if (!result) throw new HttpError(404, "unknown message");
       if (result.conflict) return sendJson(res, 409, { error: `message is already ${result.message.status}`, message: result.message });
+      touchModel();
       return sendJson(res, 200, { ok: true, message: result.message });
     }
 
-    // Items, settings and the curator
-    if (req.method === "GET" && p === "/api/items") {
-      refreshViews(true);
-      return sendJson(res, 200, { items: itemsCache.items, curator: curatorView(), settings: settingsView() });
+    // Agents
+    if (req.method === "GET" && (m = p.match(/^\/api\/agents\/([^/]+)$/))) {
+      return sendJson(res, 200, agentDetail(findAgent(idParam(m[1], AGENT_KEY_RE))));
     }
-    if (req.method === "PUT" && p === "/api/items") {
-      const overlay = validateOverlay(await readJson(req, 512_000));
-      overlay.received_at = new Date().toISOString();
-      store.setSetting("curator_overlay", overlay);
-      markItemsDirty();
-      refreshViews(true);
-      const referenced = overlay.items.flatMap((i) => [...i.session_ids, ...i.breakdown.map((b) => b.session_id).filter(Boolean)]);
-      const unknown = [...new Set(referenced)].filter((id) => !viewCache.has(id));
-      return sendJson(res, 200, {
-        ok: true,
-        generated_at: overlay.generated_at,
-        received_at: overlay.received_at,
-        items: overlay.items.length,
-        unknown_session_ids: unknown,
-      });
+    if (req.method === "GET" && (m = p.match(/^\/api\/agents\/([^/]+)\/activity$/))) {
+      const agent = findAgent(idParam(m[1], AGENT_KEY_RE));
+      const limit = Number(url.searchParams.get("limit")) || 60;
+      return sendJson(res, 200, { activity: activityView(store.activityFor(agent.sessionIds, limit)) });
     }
-    if (req.method === "POST" && (m = p.match(/^\/api\/items\/([^/]+)\/override$/))) {
-      const key = idParam(m[1], ITEM_KEY_RE);
-      const body = await readJson(req, 2000);
-      if (body.title !== undefined && body.title !== null && (typeof body.title !== "string" || body.title.length > 200)) {
-        throw new HttpError(400, "title must be a string of at most 200 characters, or null to clear it");
+    if (req.method === "POST" && (m = p.match(/^\/api\/agents\/([^/]+)\/override$/))) {
+      const key = idParam(m[1], AGENT_KEY_RE);
+      const body = await readJson(req, 4000);
+      const patch = { reset: body.reset === true };
+      if ("name" in body) patch.name = optString(body.name, 80, "name");
+      if ("description" in body) patch.description = optString(body.description, 300, "description");
+      if ("icon" in body) {
+        if (body.icon !== null && !AGENT_ICONS.includes(body.icon)) fail(`icon must be one of ${AGENT_ICONS.join(", ")}`);
+        patch.icon = body.icon;
       }
-      const overrides = store.setOverride(key, body);
-      markItemsDirty();
+      if ("color" in body) {
+        if (body.color !== null && !AGENT_COLORS.includes(body.color)) fail(`color must be one of ${AGENT_COLORS.join(", ")}`);
+        patch.color = body.color;
+      }
+      for (const flag of ["pinned", "hidden"]) {
+        if (flag in body) {
+          if (typeof body[flag] !== "boolean") fail(`${flag} must be true or false`);
+          patch[flag] = body[flag];
+        }
+      }
+      const overrides = store.setOverride(`agent:${key}`, patch);
+      touchModel();
       return sendJson(res, 200, { ok: true, key, overrides });
     }
-    if (req.method === "GET" && p === "/api/curator/context") return sendJson(res, 200, curatorContext());
-    if (req.method === "POST" && p === "/api/curator/refresh") {
-      await readJson(req, 1000);
-      const id = curatorSessionId();
-      if (!id) throw new HttpError(409, "No curator session is configured. Set curator_session_id with PUT /api/settings.");
-      // Only ever sent because the user pressed Refresh; the hub never messages sessions on its own.
-      const existing = store.openPrompt(id, CURATOR_REFRESH_TEXT, 15 * 60_000);
-      if (existing) return sendJson(res, 200, { ok: true, deduplicated: true, message: existing });
-      return sendJson(res, 201, { ok: true, deduplicated: false, message: store.createMessage(id, "prompt", CURATOR_REFRESH_TEXT, "enqueue") });
+    if (req.method === "POST" && (m = p.match(/^\/api\/agents\/([^/]+)\/note$/))) {
+      const agent = findAgent(idParam(m[1], AGENT_KEY_RE));
+      const body = await readJson(req, 1000);
+      if (!agent.note) throw new HttpError(409, "This agent has no note right now.");
+      let message = null;
+      if (body.action !== "dismiss") {
+        const action = agent.note.actions?.[Number(body.action)];
+        if (!action) fail("action must be the index of one of the note's actions, or \"dismiss\"");
+        if (action.type !== "message") fail("only message actions run on the hub; open actions run in the browser");
+        const target = action.session_id || agent.targetSessionId || orchestratorSessionId();
+        if (!target) throw new HttpError(409, "There is no session to send this to. Set an orchestrator in Settings.");
+        message = queuePrompt(target, action.text);
+      }
+      store.setOverride(`agent:${agent.key}`, { noteDismissedAt: new Date().toISOString(), noteDismissedText: agent.note.text });
+      touchModel();
+      return sendJson(res, 200, { ok: true, message });
     }
+
+    // Tasks and review
+    if (req.method === "POST" && p === "/api/tasks") {
+      const body = await readJson(req, 64_000);
+      const text = optString(body.text, MAX_MESSAGE_CHARS, "text");
+      if (!text) fail("text is required");
+      const repo = optString(body.repo, 200, "repo");
+      const key = body.agent_key ?? null;
+      let target;
+      let prompt;
+      if (!key || key === "orchestrator") {
+        target = orchestratorSessionId();
+        if (!target) throw new HttpError(409, "No orchestrator session is set. Pick one in Settings.");
+        prompt = `New task from the Agent Hub dashboard. Decide which agent (Project, automation or session) should take it, or start one.${repo ? `\nRepository: ${repo}` : ""}\n\n${text}`;
+      } else {
+        if (typeof key !== "string" || !AGENT_KEY_RE.test(key)) fail("agent_key is not a valid agent key");
+        const agent = findAgent(key);
+        target = agent.targetSessionId;
+        if (!target) throw new HttpError(409, `${agent.name} has no session to give tasks to. Send it to the orchestrator instead.`);
+        prompt = `New task from the Agent Hub dashboard${repo ? ` (repository: ${repo})` : ""}:\n\n${text}`;
+      }
+      const message = queuePrompt(target, prompt);
+      return sendJson(res, 201, { ok: true, message, target: { sessionId: target, title: titleOf(target), live: store.isLive(store.sessions.get(target)) } });
+    }
+    if (req.method === "GET" && (m = p.match(/^\/api\/tasks\/([^/]+)$/))) {
+      const task = findTask(idParam(m[1], TASK_ID_RE));
+      const view = task.sessionId ? viewCache.get(task.sessionId)?.view : null;
+      return sendJson(res, 200, {
+        task,
+        detail: task.kind === "session" ? taskDetail(task, view, app) : null,
+        activity: task.sessionId ? activityView(store.activity(task.sessionId, 40)) : [],
+      });
+    }
+    if (req.method === "POST" && (m = p.match(/^\/api\/tasks\/([^/]+)\/review$/))) {
+      const task = findTask(idParam(m[1], TASK_ID_RE));
+      const body = await readJson(req, 4000);
+      const key = `task:${task.id}`;
+      if (body.action === "reviewed") {
+        if (task.kind !== "session" || !task.result) throw new HttpError(409, "This task has no result to review.");
+        store.setOverride(key, { reviewedAt: new Date().toISOString(), resolution: "Marked reviewed" });
+        store.logReview({ taskId: task.id, agentKey: task.agentKey, title: task.title, kind: task.result.kind, resolution: "Marked reviewed" });
+      } else if (body.action === "reopen") {
+        store.setOverride(key, { reviewedAt: null, resolution: null });
+      } else if (body.action === "hide" || body.action === "unhide") {
+        store.setOverride(key, { hidden: body.action === "hide" });
+      } else if (body.action === "rename") {
+        store.setOverride(key, { title: optString(body.title, 120, "title") });
+      } else {
+        fail("action must be reviewed, reopen, hide, unhide or rename");
+      }
+      touchModel();
+      return sendJson(res, 200, { ok: true, overrides: store.overrides[key] ?? {} });
+    }
+    if (req.method === "POST" && (m = p.match(/^\/api\/tasks\/([^/]+)\/send-back$/))) {
+      const task = findTask(idParam(m[1], TASK_ID_RE));
+      const body = await readJson(req, 64_000);
+      const feedback = optString(body.feedback, MAX_MESSAGE_CHARS, "feedback");
+      if (!feedback) fail("feedback is required");
+      if (task.kind !== "session") throw new HttpError(409, "Only session tasks can be sent back.");
+      const message = queuePrompt(task.sessionId, `Changes requested from review on the Agent Hub dashboard:\n\n${feedback}`);
+      store.setOverride(`task:${task.id}`, { reviewedAt: new Date().toISOString(), resolution: "Sent back with feedback" });
+      store.logReview({ taskId: task.id, agentKey: task.agentKey, title: task.title, kind: task.result?.kind ?? null, resolution: "Sent back with feedback" });
+      touchModel();
+      return sendJson(res, 201, { ok: true, message });
+    }
+    if (req.method === "POST" && p === "/api/review/mark-all") {
+      const body = await readJson(req, 2000);
+      const types = Array.isArray(body.types) && body.types.length ? body.types : ["result", "pr", "error"];
+      const { model } = current();
+      let count = 0;
+      for (const item of model.review.items) {
+        if (!types.includes(item.type) || item.requestId) continue;
+        store.setOverride(`task:${item.taskId}`, { reviewedAt: new Date().toISOString(), resolution: "Marked reviewed" });
+        store.logReview({ taskId: item.taskId, agentKey: item.agentKey, title: item.title, kind: item.type, resolution: "Marked reviewed" });
+        count += 1;
+      }
+      touchModel();
+      return sendJson(res, 200, { ok: true, count });
+    }
+    if (req.method === "POST" && p === "/api/answers") {
+      const body = await readJson(req, 64_000);
+      const sessionId = typeof body.session_id === "string" && SESSION_ID_RE.test(body.session_id) ? body.session_id : fail("session_id is required");
+      const requestId = typeof body.request_id === "string" && body.request_id.length <= 200 ? body.request_id : fail("request_id is required");
+      const kind = body.kind;
+      if (kind === "permission") throw new HttpError(403, "Permission requests are answered in the Copilot app, never from the dashboard.");
+      if (!["question", "plan", "elicitation"].includes(kind)) fail("kind must be question, plan or elicitation");
+      knownSession(sessionId);
+      // Build the view fresh: liveness and the pending request must be current when deciding to deliver an answer.
+      const view = buildView(sessionId);
+      if (!view.live) throw new HttpError(409, "This session's sidecar isn't connected. Answer it in the Copilot app.");
+      const w = view.waiting.find((x) => x.requestId === requestId);
+      if (!w) throw new HttpError(409, "This request is no longer pending.");
+      if (w.kind !== kind) fail(`request ${requestId} is a ${w.kind}, not a ${kind}`);
+      const block = answerBlock(w, view);
+      if (block === "old-sidecar") {
+        throw new HttpError(409, "This session runs an older Agent Hub sidecar that can't deliver answers. Answer it in the Copilot app; the sidecar updates when the session restarts.");
+      }
+      if (block) throw new HttpError(409, "This request can only be answered in the Copilot app.");
+      if (store.answerFor(sessionId, requestId)) throw new HttpError(409, "This request was already answered from the dashboard.");
+      const response = validateAnswer(kind, w, body.response);
+      const message = store.createMessage(sessionId, "answer", JSON.stringify({ requestId, kind, response }), null, requestId);
+      touchModel();
+      return sendJson(res, 201, { ok: true, message });
+    }
+
+    // Orchestrator ("Ask anything")
+    if (req.method === "POST" && p === "/api/orchestrator/ask") {
+      const body = await readJson(req, 64_000);
+      const id = orchestratorSessionId();
+      if (!id) throw new HttpError(409, "No orchestrator session is set. Pick one in Settings.");
+      const text = optString(body.text, MAX_MESSAGE_CHARS, "text");
+      if (!text) fail("text is required");
+      const message = queuePrompt(id, text);
+      store.setSetting("orchestrator_last_ask", { messageId: message.id, text, at: new Date().toISOString() });
+      touchModel();
+      return sendJson(res, 201, { ok: true, message });
+    }
+
+    // Settings
     if (req.method === "GET" && p === "/api/settings") return sendJson(res, 200, settingsView());
     if (req.method === "PUT" && p === "/api/settings") {
-      const body = await readJson(req, 2000);
-      if ("curator_session_id" in body) {
-        const v = body.curator_session_id;
-        if (v !== null && (typeof v !== "string" || !SESSION_ID_RE.test(v))) throw new HttpError(400, "curator_session_id must be a session id, or null to clear it");
-        store.setSetting("curator_session_id", v);
+      const body = await readJson(req, 4000);
+      for (const field of ["curator_session_id", "orchestrator_session_id"]) {
+        if (!(field in body)) continue;
+        const v = body[field];
+        if (v !== null && (typeof v !== "string" || !SESSION_ID_RE.test(v))) fail(`${field} must be a session id, or null to clear it`);
+        store.setSetting(field, v);
       }
+      if ("orchestrator_name" in body) store.setSetting("orchestrator_name", optString(body.orchestrator_name, 40, "orchestrator_name"));
       if ("item_cutoff_days" in body) {
         const v = body.item_cutoff_days;
-        if (v !== null && !(Number.isFinite(v) && v >= 0.25 && v <= 90)) {
-          throw new HttpError(400, "item_cutoff_days must be a number from 0.25 to 90, or null for the default");
-        }
+        if (v !== null && !(Number.isFinite(v) && v >= 0.25 && v <= 90)) fail("item_cutoff_days must be a number from 0.25 to 90, or null for the default");
         store.setSetting("item_cutoff_days", v);
       }
       refreshApp();
       return sendJson(res, 200, settingsView());
     }
+
+    // Curator
+    if (req.method === "GET" && p === "/api/curator/context") return sendJson(res, 200, curatorContext());
+    if (req.method === "PUT" && p === "/api/curator/overlay") {
+      const next = validateOverlay(await readJson(req, 1_000_000));
+      next.received_at = new Date().toISOString();
+      store.setSetting("curator_overlay_v3", next);
+      touchModel();
+      refreshViews(true);
+      const known = new Set(viewCache.keys());
+      const { model } = recompute(true);
+      const taskIds = new Set(model.tasks.map((t) => t.id));
+      const referenced = next.agents.flatMap((a) => [...a.session_ids, ...(a.target_session_id ? [a.target_session_id] : [])]);
+      return sendJson(res, 200, {
+        ok: true,
+        generated_at: next.generated_at,
+        received_at: next.received_at,
+        agents: next.agents.length,
+        tasks: next.tasks.length,
+        unknown_session_ids: [...new Set(referenced)].filter((id) => !known.has(id)),
+        unknown_task_ids: next.tasks.map((t) => t.id).filter((id) => !taskIds.has(id)),
+      });
+    }
+    if (req.method === "PUT" && p === "/api/items") {
+      throw new HttpError(410, "PUT /api/items was replaced by PUT /api/curator/overlay in Agent Hub 0.3. See the Curator API section of the README.");
+    }
+    if (req.method === "POST" && p === "/api/curator/refresh") {
+      await readJson(req, 1000);
+      const id = curatorSessionId();
+      if (!id) throw new HttpError(409, "No curator session is configured. Set curator_session_id in Settings.");
+      // Only ever sent because the user pressed Refresh; the hub never messages sessions on its own.
+      const existing = store.openPrompt(id, CURATOR_REFRESH_TEXT, 15 * 60_000);
+      if (existing) return sendJson(res, 200, { ok: true, deduplicated: true, message: existing });
+      return sendJson(res, 201, { ok: true, deduplicated: false, message: queuePrompt(id, CURATOR_REFRESH_TEXT) });
+    }
     throw new HttpError(404, "not found");
   }
 
-  const server = http.createServer((req, res) => {
+  onRequest = (req, res) => {
     handle(req, res).catch((err) => {
       const status = err instanceof HttpError ? err.status : 500;
       if (status === 500) log("[agent-hub] request failed:", err);
-      if (!res.headersSent) sendJson(res, status, { error: status === 500 ? "internal error" : err.message });
+      if (!res.headersSent) sendJson(res, status, { error: status === 500 ? "internal error" : err.message, ...(err.extra || {}) });
       else res.end();
     });
-  });
-  server.headersTimeout = 20_000;
-  server.requestTimeout = 60_000;
+  };
 
-  await new Promise((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(requestedPort, "127.0.0.1", () => {
-      server.off("error", reject);
-      resolve();
-    });
-  });
   const port = server.address().port;
   for (const host of ["127.0.0.1", "localhost"]) {
     allowedHosts.add(`${host}:${port}`);
@@ -739,9 +1156,17 @@ export async function startHub(options = {}) {
   }
 
   refreshApp();
+  tailTick();
+  refreshViews(true);
   const timers = [
-    setInterval(guard("broadcast", () => refreshViews(false)), 250),
-    setInterval(guard("refresh", () => refreshViews(true)), 5000),
+    setInterval(guard("views", () => {
+      refreshViews(false);
+      recompute(false);
+    }), 1000),
+    setInterval(guard("refresh", () => {
+      refreshViews(true);
+      recompute(true);
+    }), 5000),
     setInterval(guard("app-db", refreshApp), 10_000),
     setInterval(guard("tail", tailTick), 3000),
     setInterval(guard("sweep", () => store.sweep()), 10_000),
@@ -770,7 +1195,7 @@ export async function startHub(options = {}) {
     store.close();
   }
 
-  return { port, token, url: `http://127.0.0.1:${port}`, store, server, close, snapshot };
+  return { port, token, url: `http://127.0.0.1:${port}`, store, server, close, state: () => current().payload };
 }
 
 function extensionInstallDir() {
@@ -800,7 +1225,7 @@ async function main() {
   }
   const installed = fs.existsSync(path.join(extensionInstallDir(), "extension.mjs"));
   const disabled = fs.existsSync(path.join(home, "disabled"));
-  console.log(`Agent Hub ${VERSION} listening on ${hub.url}`);
+  console.log(`Agent Hub ${VERSION} listening on ${hub.url}${process.env.AGENT_HUB_AUTOSTARTED ? " (started by a sidecar)" : ""}`);
   console.log(`Open this link once to sign this browser in:\n  ${hub.url}/login?token=${hub.token}`);
   console.log(
     installed

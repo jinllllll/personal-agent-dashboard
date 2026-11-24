@@ -1,8 +1,8 @@
 {
   "name": "agent-hub",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
-  "description": "Local dashboard that tracks GitHub Copilot app sessions and lets you message them (POC)",
+  "description": "Local dashboard that tracks GitHub Copilot app sessions as an AI team and lets you review and steer them (POC)",
   "type": "module",
   "engines": {
     "node": ">=22.13"
@@ -14,7 +14,8 @@
     "uninstall-extension": "node scripts/install-extension.mjs --uninstall",
     "disable": "node scripts/kill-switch.mjs on",
     "enable": "node scripts/kill-switch.mjs off",
-    "curator": "node scripts/set-curator.mjs",
+    "curator": "node scripts/settings.mjs curator",
+    "orchestrator": "node scripts/settings.mjs orchestrator",
     "test": "node --test"
   }
 }

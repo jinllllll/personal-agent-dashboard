@@ -13,10 +13,12 @@ export function newSessionState(id) {
     pending: {},
     intent: null,
     intentAt: null,
+    intents: [],
     lastTool: null,
     lastAssistant: null,
     lastUser: null,
     todos: null,
+    todoTimes: {},
     subagents: {},
     tokens: { input: 0, output: 0 },
     model: null,
@@ -24,6 +26,16 @@ export function newSessionState(id) {
     task: null,
     error: null,
     turns: 0,
+    toolCalls: 0,
+    mcp: {},
+    files: [],
+    spawned: [],
+    prs: [],
+    replies: {},
+    runsByDay: {},
+    usageByDay: {},
+    usageSeen: [],
+    callNames: {},
     lastType: null,
     lastEventAt: null,
     startedAt: null,
@@ -53,6 +65,28 @@ function safeJson(v) {
 
 const num = (v) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
 
+/** Local calendar day (YYYY-MM-DD) of an ISO timestamp. */
+export function dayKey(iso) {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return null;
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
+function bumpDay(map, key, field, by = 1) {
+  if (!key) return;
+  const entry = (map[key] ??= {});
+  entry[field] = (entry[field] || 0) + by;
+  const keys = Object.keys(map).sort();
+  for (const k of keys.slice(0, Math.max(0, keys.length - 14))) delete map[k];
+}
+
+const PR_RE = /https?:\/\/[^\s)"'<>\]]+?\/(?:pull|pullrequest)\/\d+/g;
+/** Pull request links (GitHub /pull/N and Azure DevOps /pullrequest/N) found in free text. */
+export function findPrLinks(text) {
+  if (typeof text !== "string" || !text) return [];
+  return [...new Set(text.match(PR_RE) || [])].slice(0, 10);
+}
+
 const TOOL_ARG_KEYS = ["description", "intent", "question", "summary", "command", "path", "pattern", "query", "url", "prompt", "name", "operation", "title", "message"];
 
 export function describeTool(args, max = 160) {
@@ -73,6 +107,28 @@ export function describeTool(args, max = 160) {
 
 // Tools that block on the user; keep their question long enough to show it in full.
 const BLOCKING_TOOLS = new Set(["ask_user", "exit_plan_mode"]);
+const EDIT_TOOLS = new Set(["edit", "create", "apply_patch", "write", "str_replace_editor", "write_file"]);
+// Tool calls whose results we read to link work: new sessions (handoffs) and pull requests.
+const TRACKED_TOOLS = new Set(["create_session", "create_pull_request"]);
+
+function argsObject(args) {
+  if (args && typeof args === "object") return args;
+  if (typeof args === "string") {
+    try {
+      const parsed = JSON.parse(args);
+      return parsed && typeof parsed === "object" ? parsed : {};
+    } catch {}
+  }
+  return {};
+}
+
+function resultText(d) {
+  const r = d?.result;
+  if (typeof r === "string") return r.slice(0, 4000);
+  if (r && typeof r.content === "string") return r.content.slice(0, 4000);
+  if (r && typeof r.detailedContent === "string") return r.detailedContent.slice(0, 4000);
+  return "";
+}
 
 export function describePermission(pr) {
   if (!pr || typeof pr !== "object") return "permission";
@@ -101,12 +157,88 @@ export function summarizeTodos(rows, at) {
   };
 }
 
+function trackTodoTimes(s, todos, ts) {
+  if (!todos) return;
+  const next = {};
+  for (const t of todos.items) {
+    const prev = s.todoTimes?.[t.id] || {};
+    const entry = { startedAt: prev.startedAt ?? null, doneAt: prev.doneAt ?? null };
+    if (t.status === "in_progress" && !entry.startedAt) entry.startedAt = ts;
+    if (t.status === "done" && !entry.doneAt) entry.doneAt = ts;
+    if (t.status !== "done") entry.doneAt = null;
+    next[t.id] = entry;
+  }
+  s.todoTimes = next;
+}
+
 const WAITING_KIND = {
   "permission.requested": "permission",
   "user_input.requested": "question",
   "elicitation.requested": "elicitation",
   "exit_plan_mode.requested": "plan",
 };
+
+function schemaOf(value) {
+  if (!value || typeof value !== "object") return null;
+  const json = safeJson(value);
+  return json.length <= 12_000 ? value : null;
+}
+
+/** Full detail of a pending request, as needed to show it and (for questions and plans) answer it. */
+function pendingEntry(kind, d, ts, subagent) {
+  const base = { kind, since: ts, subagent };
+  if (kind === "permission") return { ...base, text: describePermission(d.permissionRequest) };
+  if (kind === "question") {
+    return {
+      ...base,
+      text: cut(d.question, 2000) || "Question",
+      choices: Array.isArray(d.choices) ? d.choices.slice(0, 12).map((c) => cut(String(c), 300)) : null,
+      allowFreeform: d.allowFreeform !== false,
+    };
+  }
+  if (kind === "elicitation") {
+    return {
+      ...base,
+      text: cut(d.message, 2000) || "Input requested",
+      mode: d.mode === "url" ? "url" : "form",
+      schema: schemaOf(d.requestedSchema),
+      source: typeof d.elicitationSource === "string" ? cut(d.elicitationSource, 80) : null,
+      url: typeof d.url === "string" ? cut(d.url, 500) : null,
+    };
+  }
+  return {
+    ...base,
+    text: cut(d.summary, 2000) || "Plan ready for approval",
+    planContent: typeof d.planContent === "string" ? cut(d.planContent, 20_000) : null,
+    actions: Array.isArray(d.actions) ? d.actions.filter((a) => typeof a === "string").slice(0, 6) : null,
+    recommendedAction: typeof d.recommendedAction === "string" ? d.recommendedAction : null,
+  };
+}
+
+function countUsage(s, d, ts) {
+  const id = typeof d.apiCallId === "string" ? d.apiCallId : null;
+  if (id) {
+    if (s.usageSeen.includes(id)) return;
+    s.usageSeen.push(id);
+    if (s.usageSeen.length > 60) s.usageSeen.shift();
+  }
+  const key = dayKey(ts);
+  bumpDay(s.usageByDay, key, "input", num(d.inputTokens));
+  bumpDay(s.usageByDay, key, "output", num(d.outputTokens));
+}
+
+function rememberCall(s, callId, name) {
+  if (!callId) return;
+  s.callNames[callId] = name;
+  const keys = Object.keys(s.callNames);
+  if (keys.length > 30) delete s.callNames[keys[0]];
+}
+
+function addPr(s, url, at) {
+  if (!url || s.prs.some((p) => p.url === url)) return;
+  s.prs.push({ url, at });
+  if (s.prs.length > 20) s.prs.shift();
+}
 
 /**
  * Applies one event to the session state in place. Returns true when anything
@@ -135,7 +267,25 @@ export function applyEvent(s, ev) {
     }
     case "agenthub.todos":
       s.todos = summarizeTodos(d.rows, ts);
+      trackTodoTimes(s, s.todos, ts);
       break;
+    case "agenthub.pending": {
+      // Authoritative list of open questions, forms and plans from the runtime's UI snapshot.
+      const next = {};
+      for (const [id, p] of Object.entries(s.pending)) if (p.kind === "permission") next[id] = p;
+      const add = (kind, list) => {
+        for (const item of Array.isArray(list) ? list : []) {
+          if (!item?.requestId) continue;
+          const entry = pendingEntry(kind, item, s.pending[item.requestId]?.since ?? ts, false);
+          next[item.requestId] = entry;
+        }
+      };
+      add("question", d.userInput);
+      add("elicitation", d.elicitation);
+      add("plan", d.plans);
+      s.pending = next;
+      break;
+    }
     case "session.start":
       s.startedAt = ts;
       s.shutdownAt = null;
@@ -164,11 +314,12 @@ export function applyEvent(s, ev) {
         break;
       }
       s.lastUser = {
-        text: cut(oneLine(d.content), 300),
+        text: cut(oneLine(d.content), 600),
         at: ts,
         messageId: d.messageId ?? null,
         autopilot: !!d.isAutopilotContinuation,
       };
+      if (!d.isAutopilotContinuation) bumpDay(s.runsByDay, dayKey(ts), "runs");
       s.error = null;
       s.shutdownAt = null;
       setStatus("working");
@@ -192,39 +343,81 @@ export function applyEvent(s, ev) {
       }
       s.intent = cut(oneLine(d.intent), 200);
       s.intentAt = ts;
+      if (s.intents.at(-1)?.text !== s.intent) {
+        s.intents.push({ text: s.intent, at: ts });
+        if (s.intents.length > 15) s.intents.shift();
+      }
       if (s.status === "idle" || s.status === "offline") setStatus("working");
       break;
-    case "tool.execution_start":
+    case "tool.execution_start": {
       if (!root) {
         changed = false;
         break;
       }
+      const name = String(d.toolName ?? "tool");
+      const args = argsObject(d.arguments);
       s.lastTool = {
-        name: cut(String(d.toolName ?? "tool"), 80),
+        name: cut(name, 80),
         title: d.toolTitle ? cut(String(d.toolTitle), 80) : null,
-        detail: describeTool(d.arguments, BLOCKING_TOOLS.has(d.toolName) ? 600 : 160),
+        detail: describeTool(d.arguments, BLOCKING_TOOLS.has(name) ? 600 : 160),
         callId: d.toolCallId ?? null,
         at: ts,
         running: true,
         ok: null,
       };
+      s.toolCalls += 1;
+      if (typeof d.mcpServerName === "string" && d.mcpServerName) {
+        const key = cut(d.mcpServerName, 60);
+        if (s.mcp[key] || Object.keys(s.mcp).length < 30) s.mcp[key] = (s.mcp[key] || 0) + 1;
+      }
+      if (EDIT_TOOLS.has(name) && typeof args.path === "string" && args.path) {
+        const p = cut(args.path, 300);
+        if (!s.files.includes(p)) {
+          s.files.push(p);
+          if (s.files.length > 200) s.files.shift();
+        }
+      }
+      if (TRACKED_TOOLS.has(name)) rememberCall(s, d.toolCallId, name);
+      if (name === "create_session") {
+        s.spawned.push({ name: cut(oneLine(args.name || describeTool(args) || "new session"), 120), at: ts, callId: d.toolCallId ?? null, sessionId: null });
+        if (s.spawned.length > 30) s.spawned.shift();
+      }
       if (s.status === "idle" || s.status === "offline") setStatus("working");
       break;
-    case "tool.execution_complete":
+    }
+    case "tool.execution_complete": {
+      const tracked = d.toolCallId ? s.callNames[d.toolCallId] : null;
+      if (tracked) {
+        delete s.callNames[d.toolCallId];
+        const text = resultText(d);
+        if (tracked === "create_session") {
+          const id = d.createdSessionId || text.match(/\(id: ([0-9a-f-]{36})\)/i)?.[1] || null;
+          const spawn = s.spawned.find((x) => x.callId === d.toolCallId);
+          if (spawn && id) spawn.sessionId = id;
+        } else if (tracked === "create_pull_request" && d.success !== false) {
+          addPr(s, d.prUrl || findPrLinks(text)[0], ts);
+        }
+      }
       if (!s.lastTool || !d.toolCallId || s.lastTool.callId !== d.toolCallId) {
-        changed = false;
+        changed = !!tracked;
         break;
       }
       s.lastTool.running = false;
       s.lastTool.ok = d.success !== false;
       break;
+    }
     case "assistant.message": {
-      const text = root ? oneLine(d.content) : "";
+      const text = root ? String(d.content ?? "").trim() : "";
       if (!text) {
         changed = false;
         break;
       }
-      s.lastAssistant = { text: cut(text, 400), at: ts };
+      s.lastAssistant = { text: cut(text, 4000), at: ts, originatingMessageId: d.originatingMessageId ?? null };
+      if (typeof d.originatingMessageId === "string") {
+        s.replies[d.originatingMessageId] = { text: cut(text, 4000), at: ts };
+        const keys = Object.keys(s.replies);
+        if (keys.length > 8) delete s.replies[keys[0]];
+      }
       break;
     }
     case "assistant.turn_end":
@@ -232,7 +425,12 @@ export function applyEvent(s, ev) {
     case "assistant.usage":
       s.tokens.input += num(d.inputTokens);
       s.tokens.output += num(d.outputTokens);
+      countUsage(s, d, ts);
       if (root && typeof d.model === "string") s.model = d.model;
+      break;
+    case "session.usage_record":
+      // Persisted twin of assistant.usage, seen only in events.jsonl backfill.
+      countUsage(s, d.usage && typeof d.usage === "object" ? d.usage : d, ts);
       break;
     case "session.idle":
       if (!root) {
@@ -254,7 +452,7 @@ export function applyEvent(s, ev) {
         break;
       }
       s.task = {
-        summary: cut(d.summary ?? "", 600),
+        summary: cut(d.summary ?? "", 4000),
         success: d.success !== false,
         outcome: d.outcome ?? null,
         at: ts,
@@ -273,26 +471,13 @@ export function applyEvent(s, ev) {
     case "permission.requested":
     case "user_input.requested":
     case "elicitation.requested":
-    case "exit_plan_mode.requested": {
+    case "exit_plan_mode.requested":
       if (!d.requestId || d.resolvedByHook) {
         changed = false;
         break;
       }
-      const kind = WAITING_KIND[ev.type];
-      const text =
-        kind === "permission" ? describePermission(d.permissionRequest)
-        : kind === "question" ? cut(d.question, 600)
-        : kind === "elicitation" ? cut(d.message, 600)
-        : cut(d.summary, 600);
-      s.pending[d.requestId] = {
-        kind,
-        text: text || kind,
-        choices: Array.isArray(d.choices) ? d.choices.slice(0, 8).map((c) => cut(String(c), 120)) : null,
-        since: ts,
-        subagent: !root,
-      };
+      s.pending[d.requestId] = pendingEntry(WAITING_KIND[ev.type], d, ts, !root);
       break;
-    }
     case "permission.completed":
     case "user_input.completed":
     case "elicitation.completed":
@@ -343,50 +528,69 @@ function applyContext(s, ctx) {
   if (typeof ctx.repository === "string") s.meta.repository = cut(ctx.repository, 200);
 }
 
-/** One human-readable line for the per-session activity log, or null to skip the event. */
+const SEARCH_TOOLS = new Set(["grep", "glob", "web_search", "web_fetch", "view", "semantic_code_search", "session_store_sql"]);
+const SHELL_TOOLS = new Set(["powershell", "bash", "shell", "read_powershell", "local_shell"]);
+
+/**
+ * One activity row for an event: `{ kind, text }` (kind picks the icon), or null to skip it.
+ * create_session rows read "gave this task to <name>"; the UI prefixes the acting agent.
+ */
 export function activityLine(ev) {
   const d = ev?.data && typeof ev.data === "object" ? ev.data : {};
   const sub = ev?.agentId ? "[sub-agent] " : "";
+  const line = (kind, text) => ({ kind, text });
   switch (ev?.type) {
     case "user.message":
-      return ev.agentId ? null : `User: ${cut(oneLine(d.content), 240)}`;
+      return ev.agentId ? null : line("user", `You: ${cut(oneLine(d.content), 240)}`);
     case "assistant.message": {
       const text = oneLine(d.content);
-      return text && !ev.agentId ? `Agent: ${cut(text, 240)}` : null;
+      return text && !ev.agentId ? line("agent", cut(text, 240)) : null;
     }
     case "assistant.intent":
-      return ev.agentId ? null : `Intent: ${cut(oneLine(d.intent), 200)}`;
+      return ev.agentId ? null : line("intent", cut(oneLine(d.intent), 200));
     case "tool.execution_start": {
       if (ev.agentId) return null;
+      const name = String(d.toolName ?? "?");
+      const args = argsObject(d.arguments);
       const detail = describeTool(d.arguments);
-      return `Tool ${d.toolName ?? "?"}${detail ? `: ${detail}` : ""}`;
+      if (name === "create_session") return line("handoff", `gave this task to ${cut(oneLine(args.name || detail || "a new session"), 120)}`);
+      if (name === "send_session_message") return line("message", `sent a message to another session${detail ? `: ${detail}` : ""}`);
+      if (name === "create_pull_request") return line("pr", `opening a pull request${args.title ? `: ${cut(oneLine(args.title), 160)}` : ""}`);
+      if (name === "task_complete" || name === "ask_user" || name === "exit_plan_mode") return null;
+      const kind = EDIT_TOOLS.has(name) ? "edit"
+        : SEARCH_TOOLS.has(name) ? "search"
+        : SHELL_TOOLS.has(name) ? "shell"
+        : d.mcpServerName ? "mcp"
+        : "tool";
+      const label = d.mcpServerName ? `${d.mcpServerName} · ${d.mcpToolName || name}` : name;
+      return line(kind, `${label}${detail ? `: ${detail}` : ""}`);
     }
     case "tool.execution_complete":
-      return d.success === false ? `${sub}Tool failed: ${cut(oneLine(d.error?.message ?? d.error ?? ""), 200)}` : null;
+      return d.success === false ? line("error", `${sub}Tool failed: ${cut(oneLine(d.error?.message ?? d.error ?? ""), 200)}`) : null;
     case "permission.requested":
-      return d.resolvedByHook ? null : `${sub}Needs permission — ${describePermission(d.permissionRequest)}`;
+      return d.resolvedByHook ? null : line("permission", `${sub}Needs permission: ${describePermission(d.permissionRequest)}`);
     case "user_input.requested":
-      return `${sub}Asks: ${cut(oneLine(d.question), 240)}`;
+      return line("question", `${sub}Asks: ${cut(oneLine(d.question), 240)}`);
     case "elicitation.requested":
-      return `${sub}Needs input: ${cut(oneLine(d.message), 240)}`;
+      return line("question", `${sub}Needs input: ${cut(oneLine(d.message), 240)}`);
     case "exit_plan_mode.requested":
-      return `Plan ready for approval: ${cut(oneLine(d.summary), 200)}`;
+      return line("plan", `Plan ready for approval: ${cut(oneLine(d.summary), 200)}`);
     case "subagent.started":
-      return `Sub-agent started: ${d.agentDisplayName || d.agentName || "agent"}`;
+      return line("subagent", `Sub-agent started: ${d.agentDisplayName || d.agentName || "agent"}`);
     case "subagent.failed":
-      return `Sub-agent failed: ${d.agentDisplayName || d.agentName || "agent"}`;
+      return line("error", `Sub-agent failed: ${d.agentDisplayName || d.agentName || "agent"}`);
     case "session.task_complete":
-      return ev.agentId ? null : `Task complete${d.success === false ? " (rejected)" : ""}: ${cut(oneLine(d.summary), 240)}`;
+      return ev.agentId ? null : line("done", `Finished${d.success === false ? " (rejected)" : ""}: ${cut(oneLine(d.summary), 240)}`);
     case "session.error":
-      return `Error: ${cut(oneLine(d.message), 240)}`;
+      return line("error", `Error: ${cut(oneLine(d.message), 240)}`);
     case "abort":
-      return `Turn aborted${d.reason ? ` (${d.reason})` : ""}`;
+      return line("stop", `Turn stopped${d.reason ? ` (${d.reason})` : ""}`);
     case "session.shutdown":
-      return "Session shut down";
+      return line("stop", "Session shut down");
     case "session.start":
-      return "Session started";
+      return line("start", "Session started");
     case "session.resume":
-      return "Session resumed";
+      return line("start", "Session resumed");
     default:
       return null;
   }
