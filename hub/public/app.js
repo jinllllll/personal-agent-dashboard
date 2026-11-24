@@ -755,7 +755,7 @@
     return h("a", { class: "card acard", href: agentHref(a.key), title: a.description || a.name },
       h("div", { class: "acard-top" }, avatar(a), statusPill(a.status)),
       h("div", { class: "acard-name" }, a.pinned ? icon("pin", "pin") : null, a.name),
-      h("div", { class: "acard-now" }, a.nowLine),
+      h("div", { class: "acard-now", title: a.nowDetail || null }, a.nowLine),
       h("div", { class: "acard-foot" }, h("span", {}, `${plural(a.tasksToday, "task")} today`), h("b", {}, `${a.progressPct ?? 0}%`)),
       bar(a.progressPct ?? 0, TONE[a.status]));
   }
@@ -1017,7 +1017,9 @@
       : t.doneAt ? `Done ${timeLabel(t.doneAt)}` : "";
     const top = t.todo ? pill(TONE[t.column] || "grey", `${t.todo.done} of ${t.todo.total} done`) : statusPill(t.column);
     const result = d?.result;
-    const latest = d?.latest && (!result || result.kind !== "message" || result.text !== d.latest.text) ? d.latest : null;
+    const showResult = !!result && (t.column === "review" || t.column === "done");
+    // Skip the latest message only when the result card above already shows that same message.
+    const latest = d?.latest && !(showResult && result.kind === "message" && result.text === d.latest.text) ? d.latest : null;
     return box(
       switcher,
       taskHead(t, sub, top),
@@ -1031,7 +1033,7 @@
         d ? resultTiles(d) : null,
         d?.prs?.length ? h("div", { class: "pr-row" }, d.prs.map(prLink)) : null,
         d?.recentFiles?.length ? h("div", { class: "files" }, d.recentFiles.map((f) => h("span", { class: "file-chip", title: f }, icon("file"), baseName(f)))) : null,
-        result && (t.column === "review" || t.column === "done") ? messageCard(result.kind === "error" ? "alert" : "checks", RESULT_KIND[result.kind] || "Result", result.at, result.text, `res:${t.id}`) : null,
+        showResult ? messageCard(result.kind === "error" ? "alert" : "checks", RESULT_KIND[result.kind] || "Result", result.at, result.text, `res:${t.id}`) : null,
         latest ? messageCard("chat", "Latest message", latest.at, latest.text, `msg:${t.id}`) : null),
       composer(t.sessionId, t.live, `Message ${cut(t.title, 40)}…`));
   }

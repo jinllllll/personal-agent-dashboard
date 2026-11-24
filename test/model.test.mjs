@@ -110,6 +110,29 @@ test("the curator can group sessions and rename tasks, but the user's overrides 
   assert.equal(m.agents[0].key, "backend", "curator priority sorts first");
 });
 
+test("a working agent's card line is its active task's title, curated when available, with the raw text kept for hover", () => {
+  const app = emptyAppInfo();
+  app.coordinators.add("coord");
+  app.coordinatorOf.set("child", "coord");
+  const coord = view("coord", {
+    isCoordinator: true, title: "My Project", state: "working",
+    lastUser: { text: "yes", at: at(-3) }, lastAssistant: { text: "You said yes to the commit. Before sending the report", at: at(-1) },
+  });
+  const child = { title: "Release notes POC", group: { id: "coord", kind: "project" } };
+  const overlay = { generated_at: at(-10), agents: [], tasks: [{ id: "child", title: "Ship the release", one_liner: null, hidden: false }] };
+  const card = (views) => buildModel({ views, app, overlay, now: NOW }).agents.find((a) => a.key === "project:coord");
+
+  let a = card([coord, view("child", { ...child, state: "working", intent: "Running the tests" })]);
+  assert.deepEqual([a.nowLine, a.nowDetail], ["Ship the release", "Running the tests"], "a member's task wins over the coordinator's");
+
+  a = card([coord, view("child", { ...child, ...done("Shipped", -30) })]);
+  assert.deepEqual([a.nowLine, a.nowDetail], ["Coordinating", "You said yes to the commit. Before sending the report"],
+    "the coordinator's own task is titled after the Project, so the line says what it does");
+
+  a = card([{ ...coord, todos: { done: 1, total: 2, inProgress: ["Relaying the handoff"], blocked: [], items: [] } }]);
+  assert.equal(a.nowLine, "Relaying the handoff");
+});
+
 test("dashboard requests are queued under their session's agent, titled by the request itself", () => {
   const m = buildModel({
     views: [view("s1")],

@@ -401,16 +401,33 @@ export function buildModel({ views, app, overlay = null, overrides = {}, outbox 
     const weekTasks = sessionTasks.filter((t) => week.has(dayKey(t.lastEventAt)));
     const finished = weekTasks.filter((t) => t.column === "done" || t.column === "review").length;
     const finishedToday = sessionTasks.filter((t) => dayKey(t.lastEventAt) === today && (t.column === "done" || t.column === "review")).length;
-    const workingTask = mine.find((t) => t.column === "working" && t.progressPct != null) || mine.find((t) => t.column === "working");
+    // The card shows the agent's active task: a member's task before the coordinator's own session, then one with
+    // todo progress, then the most recent.
+    const workingTask = mine
+      .filter((t) => t.column === "working")
+      .sort((a, b) => (a.role === "coordinator") - (b.role === "coordinator") || (b.progressPct != null) - (a.progressPct != null) || ms(b.lastEventAt) - ms(a.lastEventAt))[0];
     const lastEventAt = members.reduce((a, v) => latestIso(a, v.lastEventAt), null);
     const status = counts.needs ? "needs" : counts.working ? "working" : counts.review ? "review" : "idle";
     const next = mine.filter((t) => t.column === "queued" && t.startsAt).sort((a, b) => ms(a.startsAt) - ms(b.startsAt))[0];
     const lastDone = mine.filter((t) => t.column === "done" && t.kind === "session").sort((a, b) => ms(b.doneAt) - ms(a.doneAt))[0];
     const needTask = mine.find((t) => t.column === "needs");
+    const name = aov.name || curated?.name || agent.baseName;
+    const ownNames = new Set([name, agent.baseName].map((n) => plain(n).toLowerCase()));
+    // A task's title (the curator's when it set one) names the work. A coordinator's or automation's own session is
+    // usually titled after the agent itself, so say what it's doing instead.
+    const taskLine = (t) => {
+      const title = plain(t.title);
+      if (title && !ownNames.has(title.toLowerCase())) return title;
+      return plain(t.todo?.current || byId.get(t.sessionId)?.intent || "") || (t.role === "coordinator" ? "Coordinating" : "Working");
+    };
     const nowLine = status === "needs" ? `Waiting on you: ${cut(plain(needTask?.needs[0]?.text || ""), 90)}`
-      : status === "working" ? cut(workingTask?.oneLiner || workingTask?.title || "Working", 110)
+      : status === "working" ? cut(taskLine(workingTask), 110)
       : status === "review" ? `${counts.review} result${counts.review === 1 ? "" : "s"} to review`
       : next ? `Next: ${next.title}` : lastDone ? `Last: ${lastDone.title}` : "Nothing running";
+    // The raw text behind the line (latest intent or message, or the full question), shown when hovering it.
+    const nowDetail = status === "needs" ? cut(plain(needTask?.needs[0]?.text || ""), 400) || null
+      : status === "working" ? workingTask.oneLiner || null
+      : null;
     const target = agent.targetSessionId ? byId.get(agent.targetSessionId) : null;
     const targetApp = agent.targetSessionId ? app.sessions?.get?.(agent.targetSessionId) : null;
     const mcp = {};
@@ -432,13 +449,14 @@ export function buildModel({ views, app, overlay = null, overrides = {}, outbox 
       key: agent.key,
       kind: agent.kind,
       source: curated ? "curator" : "baseline",
-      name: aov.name || curated?.name || agent.baseName,
+      name,
       autoName: curated?.name || agent.baseName,
       description: aov.description || curated?.description || defaultDescription(agent, counts),
       icon: aov.icon || curated?.icon || KIND_ICON[agent.kind] || "sparkle",
       color: aov.color || curated?.color || (agent.kind === "other" ? "slate" : AGENT_COLORS[hash(agent.key) % AGENT_COLORS.length]),
       status,
       nowLine,
+      nowDetail,
       counts,
       tasksToday,
       tasksWeek,

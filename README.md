@@ -11,7 +11,9 @@ Everything runs on `127.0.0.1`. Nothing leaves your machine.
 
 - **Your AI team** (the start page) has two parts:
   - A row of agent cards. Each card shows the agent's icon, a status pill (Working, Needs you,
-    Review or Idle), one line on what it's doing now, its tasks today, and a progress bar.
+    Review or Idle), one line on what it's doing now, its tasks today, and a progress bar. For a
+    working agent, the line is its active task's title (the curator's title when there is one).
+    Hover the line to see the latest raw message.
   - The **task pipeline**, with columns **Queued, Working, Review, Needs you and Done**. You can
     filter it by agent, and switch between **Today** and **This week**. **+ New task** gives a
     task to an agent or to the orchestrator.
