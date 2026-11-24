@@ -40,7 +40,48 @@ export function newSessionState(id) {
     lastEventAt: null,
     startedAt: null,
     shutdownAt: null,
+    prompts: newPromptRecord(),
   };
+}
+
+/** What a session knows about the user's own prompts (see isUserPrompt). */
+export function newPromptRecord() {
+  return { seen: 0, first: null, firstAutopilot: false, last: null, scanned: false };
+}
+
+// The app's automatic resume message after an interrupted turn or restart; nobody typed it.
+const RESUME_MESSAGE = /^continue from where you left off\.?$/i;
+
+/**
+ * Whether a user.message is a prompt the user wrote: typed in Copilot, or sent from the dashboard. Messages with a
+ * `source` were sent on the user's behalf: "system" (session automations), "autopilot", "agent-<sessionId>" (another
+ * session, such as a coordinator's kickoff or forward), "agent-coordinator-results" (child results) and
+ * "agent-workspace-<id>". Autopilot continuations, empty messages and the app's resume message don't count either.
+ */
+export function isUserPrompt(d) {
+  if (!d || typeof d !== "object") return false;
+  if (d.source != null && d.source !== "") return false;
+  if (d.isAutopilotContinuation) return false;
+  const text = typeof d.content === "string" ? d.content.trim() : "";
+  return !!text && !RESUME_MESSAGE.test(text);
+}
+
+/**
+ * Folds one root user.message into a prompt record: the latest prompt, and whether the session's first message was a
+ * prompt (a workflow run or a headless CLI run starts with a prompt that nobody typed; the hub drops those later).
+ */
+export function notePrompt(p, ev) {
+  const d = ev?.data && typeof ev.data === "object" ? ev.data : {};
+  const ts = typeof ev?.timestamp === "string" ? ev.timestamp : new Date().toISOString();
+  const first = !p.seen;
+  p.seen = (p.seen || 0) + 1;
+  if (!isUserPrompt(d)) return false;
+  if (first) {
+    p.first = ts;
+    p.firstAutopilot = d.agentMode === "autopilot";
+  }
+  if (!p.last || ts > p.last) p.last = ts;
+  return true;
 }
 
 export function oneLine(value) {
@@ -313,6 +354,7 @@ export function applyEvent(s, ev) {
         changed = false;
         break;
       }
+      notePrompt((s.prompts ??= newPromptRecord()), ev);
       s.lastUser = {
         text: cut(oneLine(d.content), 600),
         at: ts,

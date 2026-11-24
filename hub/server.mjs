@@ -7,9 +7,9 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { VERSION, DEFAULT_PORT, hubHome, copilotHome, loadOrCreateToken } from "./config.mjs";
 import { Store, LIVE_MS } from "./store.mjs";
 import { emptyAppInfo, readAppDb, groupFor } from "./appdb.mjs";
-import { Tailer } from "./tail.mjs";
+import { Tailer, scanPrompts } from "./tail.mjs";
 import { STATE_PRIORITY, cut } from "./reducer.mjs";
-import { buildModel, taskDetail, answerBlock, AGENT_ICONS, AGENT_COLORS, plain, ms } from "./model.mjs";
+import { buildModel, taskDetail, answerBlock, promptedAt, AGENT_ICONS, AGENT_COLORS, plain, ms } from "./model.mjs";
 
 const PUBLIC_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), "public");
 const COOKIE = "agent_hub";
@@ -433,6 +433,11 @@ export async function startHub(options = {}) {
       const coordinator = groupFor(id, app).coordinatorId;
       if (coordinator && !app.sessions.get(coordinator)?.archived) ids.add(coordinator);
     }
+    // Flagged sessions, and the coordinators of flagged Projects, stay in view however long they've been quiet.
+    for (const [key, o] of Object.entries(store.overrides)) {
+      const m = o?.flagged ? /^(?:task:(?:project:)?|agent:project:)(.+)$/.exec(key) : null;
+      if (m && (store.sessions.has(m[1]) || app.sessions.has(m[1])) && !app.sessions.get(m[1])?.archived) ids.add(m[1]);
+    }
     return ids;
   }
 
@@ -540,6 +545,10 @@ export async function startHub(options = {}) {
       spawned: s.spawned || [],
       runsByDay: s.runsByDay || {},
       usageByDay: s.usageByDay || {},
+      // Who prompted it, for the overview's Today and This week (hub/model.mjs promptedAt).
+      prompts: s.prompts ? { first: s.prompts.first ?? null, firstAutopilot: !!s.prompts.firstAutopilot, last: s.prompts.last ?? null, scanned: !!s.prompts.scanned } : null,
+      client: s.meta?.client ?? null,
+      dashboardPromptAt: rec.flags?.dashboardPromptAt ?? null,
     };
   }
 
@@ -659,6 +668,7 @@ export async function startHub(options = {}) {
     const { model } = recompute(true);
     const agentOf = new Map();
     for (const a of model.agents) for (const id of a.sessionIds) agentOf.set(id, a.key);
+    const runSessions = new Set((app.workflowRuns || []).map((r) => r.sessionId).filter(Boolean));
     const ov = overlay();
     return {
       generated_at: new Date().toISOString(),
@@ -683,7 +693,8 @@ export async function startHub(options = {}) {
         now_line: a.nowLine,
         visible: a.visible,
         hidden: a.hidden,
-        pinned: a.pinned,
+        flagged: a.flagged,
+        prompted_at: a.promptedAt,
         session_ids: a.sessionIds,
         target_session_id: a.targetSessionId,
         tasks_today: a.tasksToday,
@@ -708,7 +719,9 @@ export async function startHub(options = {}) {
           needs: t.needs.map((n) => ({ kind: n.kind, text: cut(n.text, 400) })),
           result: t.result ? { kind: t.result.kind, preview: t.result.preview, prs: t.result.prs.map((p) => p.url) } : null,
           last_event_at: t.lastEventAt,
+          prompted_at: t.promptedAt,
           hidden: t.hidden,
+          flagged: t.flagged,
         })),
       sessions: views()
         .sort((a, b) => ms(b.lastEventAt) - ms(a.lastEventAt))
@@ -725,6 +738,7 @@ export async function startHub(options = {}) {
           latest_summary: cut(plain(v.task?.summary || v.lastAssistant?.text || ""), 400) || null,
           todos: v.todos?.total ? { done: v.todos.done, total: v.todos.total, in_progress: v.todos.inProgress, blocked: v.todos.blocked } : null,
           last_event_at: v.lastEventAt,
+          prompted_at: promptedAt(v, runSessions),
           repo: v.repo,
           branch: v.branch,
           cwd: v.cwd,
@@ -752,6 +766,40 @@ export async function startHub(options = {}) {
       if (!sessionLive(id, now)) ids.push(id);
     }
     tailer.poll(ids);
+  }
+
+  // The live feed and the tail only see recent events, so each session's whole events.jsonl is read once for the user's
+  // prompts. One session at a time, in the background; a 600 MB log takes a few seconds.
+  let scanRun = null;
+  let scanStopped = false;
+  function scanPromptsTick() {
+    if (scanRun || options.promptScan === false || scanStopped) return scanRun;
+    const todo = [...viewCache.keys()].filter((id) => !store.sessions.get(id)?.state.prompts?.scanned);
+    if (!todo.length) return null;
+    scanRun = (async () => {
+      for (const id of todo) {
+        let scan = null;
+        try {
+          scan = await scanPrompts(cpHome, id);
+        } catch (err) {
+          log(`[agent-hub] prompt scan of ${id} failed:`, err?.message || err);
+        }
+        if (scanStopped) return;
+        store.applyPromptScan(id, scan);
+      }
+    })().finally(() => {
+      scanRun = null;
+    });
+    return scanRun;
+  }
+
+  /** Runs prompt scans until every session in view has had one (used by tests). */
+  async function scanAllPrompts() {
+    refreshViews(true);
+    for (let run = scanPromptsTick(); run; run = scanPromptsTick()) {
+      await run;
+      refreshViews(true);
+    }
   }
 
   const guard = (name, fn) => () => {
@@ -1024,7 +1072,9 @@ export async function startHub(options = {}) {
         if (body.color !== null && !AGENT_COLORS.includes(body.color)) fail(`color must be one of ${AGENT_COLORS.join(", ")}`);
         patch.color = body.color;
       }
-      for (const flag of ["pinned", "hidden"]) {
+      // `pinned` is the pre-0.4 name of `flagged`.
+      if ("pinned" in body && !("flagged" in body)) body.flagged = body.pinned;
+      for (const flag of ["flagged", "hidden"]) {
         if (flag in body) {
           if (typeof body[flag] !== "boolean") fail(`${flag} must be true or false`);
           patch[flag] = body[flag];
@@ -1103,6 +1153,17 @@ export async function startHub(options = {}) {
       }
       touchModel();
       return sendJson(res, 200, { ok: true, overrides: store.overrides[key] ?? {} });
+    }
+    if (req.method === "POST" && (m = p.match(/^\/api\/tasks\/([^/]+)\/flag$/))) {
+      const task = findTask(idParam(m[1], TASK_ID_RE));
+      const body = await readJson(req, 1000);
+      if (typeof body.flagged !== "boolean") fail("flagged must be true or false");
+      if (task.kind === "scheduled" || task.kind === "request") {
+        throw new HttpError(409, "Queued runs and requests are replaced when they start, so they can't be flagged. Flag their agent instead.");
+      }
+      store.setOverride(`task:${task.id}`, { flagged: body.flagged });
+      touchModel();
+      return sendJson(res, 200, { ok: true, flagged: body.flagged });
     }
     if (req.method === "POST" && (m = p.match(/^\/api\/tasks\/([^/]+)\/send-back$/))) {
       const task = findTask(idParam(m[1], TASK_ID_RE));
@@ -1261,6 +1322,7 @@ export async function startHub(options = {}) {
     }), 5000),
     setInterval(guard("app-db", refreshApp), 10_000),
     setInterval(guard("tail", tailTick), 3000),
+    setInterval(guard("prompt-scan", scanPromptsTick), 2000),
     setInterval(guard("sweep", () => store.sweep()), 10_000),
     setInterval(guard("persist", () => store.persist()), 2000),
     setInterval(guard("prune", () => store.pruneActivity()), 60_000),
@@ -1274,6 +1336,7 @@ export async function startHub(options = {}) {
   async function close() {
     if (closed) return;
     closed = true;
+    scanStopped = true;
     for (const t of timers) clearInterval(t);
     for (const res of sseClients) res.end();
     sseClients.clear();
@@ -1284,10 +1347,11 @@ export async function startHub(options = {}) {
     try {
       if (options.writeHubInfo !== false && JSON.parse(fs.readFileSync(hubJson, "utf8")).pid === process.pid) fs.rmSync(hubJson, { force: true });
     } catch {}
+    await scanRun?.catch(() => {});
     store.close();
   }
 
-  return { port, token, url: `http://127.0.0.1:${port}`, store, server, close, state: () => current().payload };
+  return { port, token, url: `http://127.0.0.1:${port}`, store, server, close, state: () => current().payload, scanPrompts: scanAllPrompts };
 }
 
 function extensionInstallDir() {

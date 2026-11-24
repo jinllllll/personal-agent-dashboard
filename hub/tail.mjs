@@ -4,10 +4,53 @@
 // best-effort view; the sidecar is the source of truth for live state.
 import fs from "node:fs";
 import path from "node:path";
+import readline from "node:readline";
+import { newPromptRecord, notePrompt } from "./reducer.mjs";
 
 const INITIAL_BYTES = 256 * 1024;
 const MAX_READ = 2 * 1024 * 1024;
 const NEWLINE = 10;
+const SESSION_ID = /^[A-Za-z0-9-]{8,80}$/;
+
+/**
+ * One pass over a session's whole events.jsonl for the user's prompts (see isUserPrompt), plus the client that runs it
+ * (workspace.yaml client_name). The live feed and the tail only see recent events, so the hub runs this once per
+ * session to learn its first message and its prompts from before the hub knew about it. Read-only.
+ */
+export async function scanPrompts(copilotHome, id) {
+  const out = { ...newPromptRecord(), client: null, found: false };
+  if (!SESSION_ID.test(id)) return out;
+  const dir = path.join(copilotHome, "session-state", id);
+  try {
+    const m = /^client_name:[ \t]*(.+)$/m.exec(await fs.promises.readFile(path.join(dir, "workspace.yaml"), "utf8"));
+    if (m) out.client = m[1].trim().replace(/^['"]|['"]$/g, "").slice(0, 100);
+  } catch {}
+  const file = path.join(dir, "events.jsonl");
+  try {
+    await fs.promises.access(file);
+  } catch {
+    return out;
+  }
+  out.found = true;
+  const input = fs.createReadStream(file, { encoding: "utf8" });
+  const lines = readline.createInterface({ input, crlfDelay: Infinity });
+  try {
+    for await (const line of lines) {
+      if (!line.includes('"user.message"')) continue;
+      let ev;
+      try {
+        ev = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (ev?.type === "user.message" && !ev.agentId) notePrompt(out, ev);
+    }
+  } finally {
+    lines.close();
+    input.destroy();
+  }
+  return out;
+}
 
 export class Tailer {
   constructor(copilotHome, onEvents) {
@@ -26,7 +69,7 @@ export class Tailer {
   }
 
   _pollOne(id) {
-    if (!/^[A-Za-z0-9-]{8,80}$/.test(id)) return;
+    if (!SESSION_ID.test(id)) return;
     const file = path.join(this.root, id, "events.jsonl");
     let size;
     try {

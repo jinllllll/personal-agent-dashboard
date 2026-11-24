@@ -9,23 +9,32 @@ Everything runs on `127.0.0.1`. Nothing leaves your machine.
 
 ## Pages
 
-- **Your AI team** (the start page) has two parts:
+- **Your AI team** (the start page) has three parts:
+  - A **scope** control: **Today** (agents you prompted today, the default), **This week** (in the
+    last 7 days), **Flagged** and **All** (everything active within the cutoff, plus flags). It
+    applies to the agent row, the pipeline and the counts. Anything that needs you but falls
+    outside the scope shows as a link, such as **1 more needs you**, that opens the review queue.
   - A row of agent cards. Each card shows the agent's icon, a status pill (Working, Needs you,
     Review or Idle), one line on what it's doing now, its tasks today, and a progress bar. For a
     working agent, the line is its active task's title (the curator's title when there is one).
     Hover the line to see the latest raw message.
-  - The **task pipeline**, with columns **Queued, Working, Review, Needs you and Done**. You can
-    filter it by agent, and switch between **Today** and **This week**. **+ New task** gives a
-    task to an agent or to the orchestrator.
+  - The **task pipeline**, with columns **Queued, Working, Review, Needs you and Done**. A Project
+    is one card that sums up its coordinator and sub-sessions. You can filter the pipeline by agent.
+    **+ New task** gives a task to an agent or to the orchestrator.
+- **Flags:** the flag button on an agent card, a pipeline card, the agent page or a review item
+  flags it with one click. Flagged agents and cards show under **Flagged** and stay in view past
+  the cutoff. Flags replaced pins in 0.4, and existing pins became flags.
 - **Agent page** (click an agent) has three columns:
   - **Profile:** the agent's stats, the MCP servers and repositories it actually used, its limits
     (mode, schedule, auto-approve), the curator's note, and **Stop**, **Edit** and **Open in
     Copilot**.
   - **Current task:** a step timeline with times, "Results so far" tiles (files, PRs, tool calls,
-    tokens), the latest message, and a message box with **Steer now** and **Queue**.
+    tokens), the latest message, and a message box with **Steer now** and **Queue**. For a Project,
+    the task switcher lists its coordinator (**Project conversation**) and each sub-session.
   - **Activity:** a live feed. **Highlights** hides routine tool calls, and **All** shows them.
-- **Review queue** lists everything waiting for you, oldest first for blocking items. You can
-  filter it to Questions, Plans, Results or PRs. The detail pane depends on the item type:
+- **Review queue** lists everything waiting for you, oldest first for blocking items. It isn't
+  scoped. You can filter it to Questions, Plans, Results or PRs. The detail pane depends on the
+  item type:
   - **Questions:** pick a choice or type an answer.
   - **Plans:** read the plan, then approve it with one of its actions or send it back with feedback.
   - **Results and PRs:** read the rendered result, then **Mark reviewed**, or **Send back** with
@@ -35,7 +44,7 @@ Everything runs on `127.0.0.1`. Nothing leaves your machine.
   (overdue but not started), and paused ones.
 - **Usage** shows tokens per agent per day for the last 7 days.
 - **Settings** sets the orchestrator, the curator, the cutoff and the theme, lists hidden and
-  pinned items, and shows hub status.
+  flagged items, and shows hub status.
 - **Ask anything** (`Ctrl+K` or `⌘K`) searches agents and tasks. **Enter** sends your text to the
   orchestrator ("Atlas") as a message, and shows its reply inline.
 - **The bell** lists everything that needs you. A red **Hub offline** banner appears if the hub
@@ -64,13 +73,16 @@ flowchart LR
   - Starts the hub if the hub isn't running.
 
   From 0.3.1, it also tells the hub which runtime process it belongs to, and exits within about
-  10 seconds if that process is gone.
+  10 seconds if that process is gone. From 0.4, it forwards each message's `source` and
+  `agentMode`, so the hub can tell your prompts from everything else.
 - **The hub** (`hub/server.mjs`) is a dependency-free Node server. It keeps state in SQLite
   (`node:sqlite`), builds the agent and task model (`hub/model.mjs`), streams it to the browser
   over Server-Sent Events, and serves the dashboard.
 - **The app's data** fills in what sidecars don't see. The hub reads it read-only from
   `~/.copilot/data.db`: Projects and their child sessions, session automations, workflows and their
-  runs, child handoffs, PRs, modes and titles. It also replays each session's `events.jsonl`.
+  runs, child handoffs, PRs, modes and titles. It also replays each session's `events.jsonl`, and
+  reads each log in full once, in the background, to find who prompted the session before the hub
+  knew about it (see [Who prompted it](#who-prompted-it)).
 
 ## Agents and tasks
 
@@ -78,7 +90,7 @@ An **agent** is a long-lived unit of work:
 
 | Agent | Key | Its tasks |
 | --- | --- | --- |
-| A Project (or any session that coordinates child sessions) | `project:<coordinator session id>` | its child sessions; the coordinator itself only while it works or needs you |
+| A Project (or any session that coordinates child sessions) | `project:<coordinator session id>` | its coordinator and child sessions, shown as one card |
 | A recurring session automation (unpaused) | `automation:<automation id>` | the runs of its session |
 | An app workflow that is enabled or has runs | `workflow:<workflow id>` | the sessions its runs start |
 | Everything else | `other` ("Other sessions") | standalone sessions |
@@ -101,13 +113,67 @@ yet. Tasks sit in one column, checked in this order:
    workflows, plus dashboard requests waiting for their session. Stalled schedules aren't queued;
    they show under **Schedule**.
 
-An agent is visible if it's pinned, has anything in Needs you, Working, Review or Queued, or has
+An agent is visible if it's flagged, has anything in Needs you, Working, Review or Queued, or has
 had activity within the cutoff (`item_cutoff_days`, default 3). You can hide an agent, but it comes
 back if it needs you.
 
 **Precedence:** your overrides win over the curator overlay, which wins over the automatic
 baseline. Live signals always win over a curated snapshot. A pending question still puts the task
 in **Needs you**, whatever the curator wrote.
+
+### A Project is one card
+
+A Project's coordinator and its sub-sessions show as one pipeline card, `project:<coordinator id>`.
+Their own tasks stay in the model (each with `cardId` set to the Project's card) for the agent
+page, answers and the review queue.
+
+- **Column:** **Needs you** if the coordinator or any sub-session needs you ("Sub-session needs
+  you: …" when it's a sub-session). Otherwise **Working** if any of them is busy, then **Review**
+  if the coordinator has a result you haven't reviewed, else **Done**.
+- **Line:** what it's doing now: the active sub-session's title, or the coordinator's intent.
+- **Progress:** the active session's todos, or sub-sessions finished out of total.
+- **Review queue:** sub-session results (handoffs) aren't separate items, because they go to the
+  coordinator. Sub-session questions, plans and permissions still are, attributed to the Project.
+  The coordinator's own result is the Project's result.
+
+Automations, workflow runs and "Other sessions" keep one card per run or session.
+
+### Scope: Today, This week, Flagged, All
+
+The overview shows one scope at a time. Each one picks agents and pipeline cards:
+
+| Scope | Agents | Cards |
+| --- | --- | --- |
+| **Today** (default) | you prompted one of their sessions today, in local time | you prompted that card's session today |
+| **This week** | the same, over the last 7 days | the same, over the last 7 days |
+| **Flagged** | flagged, or with a flagged card | flagged, or belonging to a flagged agent |
+| **All** | every visible agent | everything active within the cutoff, plus flagged cards |
+
+For a Project, prompting its coordinator or any of its sessions counts. A dashboard request counts
+from the moment you send it. The review queue and the bell aren't scoped. Needs-you items that the
+scope leaves out are counted (`moreNeeds`), and the overview links them to the queue.
+
+### Who prompted it
+
+A **prompt** is a `user.message` that you wrote: typed in Copilot, or sent from the dashboard
+(Steer, Queue, New task, Send back, Ask anything, a note action or Refresh). These don't count:
+
+- **Messages with a `source`:**
+  - `system`: session automations.
+  - `autopilot`.
+  - `agent-<session id>`: another session, such as a coordinator's kickoff or forward.
+  - `agent-coordinator-results`: child results delivered to a coordinator.
+  - `agent-workspace-<id>`.
+- **Messages the app or autopilot generate:** autopilot continuations, empty messages, and the
+  app's automatic resume message, "Continue from where you left off."
+- **A launcher's first message:** the first message of a workflow run's session (session type
+  `workflow_workspace`), and of a headless CLI run (`client_name: github/cli` in `workspace.yaml`,
+  first message in autopilot mode). Later messages in those sessions count.
+
+The live feed and the tail only see recent events. So the hub reads each session's whole
+`events.jsonl` once, in the background, to learn its first message and earlier prompts. After that,
+new prompts arrive with the session's events. Prompt times are kept in `hub.db`, so the scope
+survives restarts.
 
 ### Live sessions
 
@@ -251,7 +317,7 @@ Returns a compact snapshot for an LLM. Fields are snake_case, and timestamps are
 ```jsonc
 {
   "generated_at": "2026-11-24T00:10:00.000Z",
-  "hub": { "version": "0.3.1", "item_cutoff_days": 3 },
+  "hub": { "version": "0.4.0", "item_cutoff_days": 3 },
   "curator": { "curator_session_id": "…", "overlay_generated_at": "…" | null, "overlay_received_at": "…" | null },
   "orchestrator_session_id": "…" | null,
   "allowed": {
@@ -269,7 +335,8 @@ Returns a compact snapshot for an LLM. Fields are snake_case, and timestamps are
     "description": "…", "icon": "briefcase", "color": "indigo",
     "status": "needs" | "working" | "review" | "idle",
     "now_line": "Drafting the release notes",
-    "visible": true, "hidden": false, "pinned": false,
+    "visible": true, "hidden": false, "flagged": false,      // "flagged" replaced "pinned" in 0.4
+    "prompted_at": "…" | null,               // when the user last prompted one of its sessions (see Who prompted it)
     "session_ids": ["…"], "target_session_id": "…" | null,   // target = the session that takes new tasks
     "tasks_today": 1, "tasks_week": 4, "done_pct": 75 | null,
     "counts": { "queued": 0, "working": 1, "review": 0, "needs": 0, "done": 2 },
@@ -278,20 +345,20 @@ Returns a compact snapshot for an LLM. Fields are snake_case, and timestamps are
     "note": { "text": "…", "actions": [ … ] } | null,          // the note currently shown (null once dismissed)
     "user_overrides": { "name": null, "description": null, "icon": null, "color": null }   // user's edits always win
   }],
-  "tasks": [{                                 // session tasks only, newest first, at most 200
+  "tasks": [{                                 // session tasks only (a Project's coordinator and sub-sessions too), newest first, at most 200
     "id": "<session id>", "agent_key": "…", "title": "…", "one_liner": "…",
     "column": "needs" | "working" | "review" | "done",
     "state": "working" | "needs_input" | "idle" | "done" | "error" | "offline",
     "needs": [{ "kind": "question" | "plan" | "elicitation" | "permission", "text": "…" }],
     "result": { "kind": "handoff" | "task_complete" | "message" | "error", "preview": "…", "prs": ["https://…"] } | null,
-    "last_event_at": "…", "hidden": false
+    "last_event_at": "…", "prompted_at": "…" | null, "hidden": false, "flagged": false
   }],
   "sessions": [{                              // newest first, at most 150
     "id": "…", "title": "…", "agent_key": "…" | null, "type": "<the app's session type, e.g. project, agent, workflow, cli_session>" | null,
     "state": "…", "waiting_for": "question" | "plan" | "elicitation" | "permission" | null, "question": "…" | null,
     "intent": "…" | null, "latest_summary": "…" | null,
     "todos": { "done": 3, "total": 5, "in_progress": ["…"], "blocked": [] } | null,
-    "last_event_at": "…", "repo": "…" | null, "branch": "…" | null, "cwd": "…" | null,
+    "last_event_at": "…", "prompted_at": "…" | null, "repo": "…" | null, "branch": "…" | null, "cwd": "…" | null,
     "live": true,                             // sidecar in touch and runtime running
     "running": true | false | null            // false once its runtime is gone (see Live sessions); null when unknown
   }]
@@ -353,7 +420,7 @@ until those ids appear.
   - `message` actions send their `text` as the user, after the user confirms it in the browser. It
     goes to `session_id`, else the agent's target session, else the orchestrator.
   - `open_task` and `open_url` only navigate.
-- **User edits:** the user's name, description, icon and colour edits, pin and hide always win
+- **User edits:** the user's name, description, icon and colour edits, flags and hides always win
   (see `user_overrides`).
 - **Live state:** live state always wins. A curated `hidden` can't hide an agent that needs the
   user.
@@ -386,7 +453,7 @@ The browser uses these with its cookie. Scripts can use the bearer token instead
 
 | Endpoint | What it does |
 | --- | --- |
-| `GET /api/state`, `GET /api/stream` (SSE `state` event) | The whole page model: `{ hub, settings, orchestrator, curator, sessions, model: { agents, tasks, review, schedule, usage, counts } }` |
+| `GET /api/state`, `GET /api/stream` (SSE `state` event) | The whole page model: `{ hub, settings, orchestrator, curator, sessions, model: { agents, tasks, review, scopes, schedule, usage, counts } }`. `scopes.today`, `week`, `flagged` and `all` each list `agents` (keys), `tasks` (card ids) and `moreNeeds`. |
 | `POST /api/sessions/{id}/messages` `{ text, mode: "immediate" \| "enqueue" }` | **Steer now** or **Queue** |
 | `POST /api/sessions/{id}/abort` | **Stop** the current turn (live sessions only) |
 | `POST /api/messages/{id}/cancel` | Cancel a queued message |
@@ -396,7 +463,7 @@ The browser uses these with its cookie. Scripts can use the bearer token instead
 | Endpoint | What it does |
 | --- | --- |
 | `GET /api/agents/{key}`, `GET /api/agents/{key}/activity` | Agent detail and its activity feed |
-| `POST /api/agents/{key}/override` `{ name?, description?, icon?, color?, pinned?, hidden?, reset? }` | Your edits. `null` or `""` clears a field, and `reset: true` clears all of them. |
+| `POST /api/agents/{key}/override` `{ name?, description?, icon?, color?, flagged?, hidden?, reset? }` | Your edits. `null` or `""` clears a field, and `reset: true` clears all of them. `pinned` is still accepted as the old name of `flagged`. |
 | `POST /api/agents/{key}/note` `{ action: <index> \| "dismiss" }` | Run a note's `message` action, or dismiss the note |
 
 **Tasks and review**
@@ -406,6 +473,7 @@ The browser uses these with its cookie. Scripts can use the bearer token instead
 | `POST /api/tasks` `{ text, agent_key: <key> \| "orchestrator" \| null, repo? }` | **New task**. It goes to the agent's target session, or to the orchestrator. |
 | `GET /api/tasks/{id}` | Task detail: steps, results, pending prompts and activity |
 | `POST /api/tasks/{id}/review` `{ action: "reviewed" \| "reopen" \| "hide" \| "unhide" \| "rename", title? }` | Review actions |
+| `POST /api/tasks/{id}/flag` `{ flagged }` | Flag or unflag a pipeline card (a Project's card is `project:<coordinator id>`) |
 | `POST /api/tasks/{id}/send-back` `{ feedback }` | Queues "Changes requested…" with your feedback, and marks the task reviewed |
 | `POST /api/review/mark-all` `{ types? }` | Marks results and PRs reviewed (never questions or plans) |
 
@@ -462,7 +530,7 @@ The `response` shape depends on `kind`:
 ## Develop
 
 ```powershell
-npm test        # reducer, model, auth/Origin/Host checks, outbox, liveness, answers, review, curator API
+npm test        # reducer, model, prompts and scopes, Project cards, auth/Origin/Host checks, outbox, liveness, flags, answers, review, curator API
 ```
 
 | Path | Purpose |
@@ -500,6 +568,13 @@ npm test        # reducer, model, auth/Origin/Host checks, outbox, liveness, ans
   gone.
 - **The backfill relies on internal app files.** `data.db` and `events.jsonl` are undocumented and
   can change between app versions. The hub tolerates missing tables and columns.
+- **"Who prompted it" is inferred from message metadata.** It relies on the runtime's `source`
+  field and a few known patterns (see [Who prompted it](#who-prompted-it)). Answering a question or
+  approving a plan isn't a prompt. A typed first message in an interactive CLI session started in
+  autopilot mode looks like a headless run's kickoff, so it doesn't count. General chats still
+  aren't agents, so they never show in a scope.
+- **Right after an upgrade, the scopes fill in over a minute or so.** The one-time scan reads every
+  session log in view, and a very large log (hundreds of MB) takes a few seconds.
 - **"Steer now" is best effort.** It lands after any running tool call, and joins the queue if the
   turn ends first. If a sidecar dies mid-delivery, the message shows as *unconfirmed*; resend it
   yourself.

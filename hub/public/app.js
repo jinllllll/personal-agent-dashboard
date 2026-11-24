@@ -39,6 +39,13 @@
     { id: "results", label: "Results", types: ["result", "error"] },
     { id: "prs", label: "PRs", types: ["pr"] },
   ];
+  // What the overview shows: agents you prompted today or this week, what you flagged, or everything in view.
+  const SCOPES = [
+    { id: "today", label: "Today", sub: "you prompted today", empty: ["You haven't prompted an agent today", "Agents you message today, in Copilot or from here, show up in Today. Switch to This week or All to see the rest."] },
+    { id: "week", label: "This week", sub: "you prompted this week", empty: ["You haven't prompted an agent this week", "Agents you message show up here for 7 days. Switch to All to see everything in view."] },
+    { id: "flagged", label: "Flagged", sub: "flagged", empty: ["Nothing is flagged", "Flag an agent or a task with its flag button to keep it here, whenever you last touched it."] },
+    { id: "all", label: "All", sub: "in view", empty: ["No agents in view yet", "Projects, automations, workflows and sessions show up here as soon as they do something."] },
+  ];
 
   // ---------- DOM ----------
 
@@ -101,7 +108,7 @@
     plug: "M9 3v5M15 3v5M6.5 8h11v3.5a5.5 5.5 0 0 1-11 0zM12 17v4",
     bolt: "M13 2.5 4.5 14H12l-1 7.5L19.5 10H12z",
     moon: "M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5z",
-    pin: "M9 3.5h6l-1 5.5 3.5 3.5v2h-11v-2L10 9zM12 14.5V21",
+    flag: "M5 21V4M5 4.5c2.3-1.4 4.6-1.4 7 0s4.7 1.4 7 0V13c-2.3 1.4-4.6 1.4-7 0s-4.7-1.4-7 0",
     eyeOff: "M3 3l18 18M10.6 6.1c.5-.1.9-.1 1.4-.1 5 0 9 6 9 6a16 16 0 0 1-2.7 3.3M6.6 6.6C4.2 8.1 3 12 3 12s4 6 9 6c1.6 0 3-.4 4.3-1.1",
     dot: C(12, 12, 3),
     briefcase: "M4 8h16v11.5H4zM9 8V5.5h6V8M4 13h16",
@@ -156,11 +163,6 @@
     if (v >= 1e6) return `${(v / 1e6).toFixed(v >= 1e7 ? 0 : 1)}M`;
     if (v >= 1e3) return `${(v / 1e3).toFixed(v >= 1e4 ? 0 : 1)}K`;
     return String(v);
-  }
-  function startOfToday() {
-    const d = new Date();
-    d.setHours(0, 0, 0, 0);
-    return d.getTime();
   }
   const sameDay = (a, b) => a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
   function ago(iso) {
@@ -351,7 +353,7 @@
   const ui = {
     route: parseRoute(),
     agent: "all", // pipeline agent filter
-    range: "today", // pipeline range: today | week
+    scope: SCOPES.some((x) => x.id === localStorage.getItem("agenthub.scope")) ? localStorage.getItem("agenthub.scope") : "today",
     rtab: "all", // review tab
     picked: new Map(), // agent key -> selected task id
     expanded: new Set(),
@@ -639,10 +641,45 @@
   const agentHref = (key, taskId) => `#/agent/${enc(key)}${taskId ? `?task=${enc(taskId)}` : ""}`;
   const reviewHref = (id) => `#/review/${enc(id)}`;
   function openTask(t) {
-    if (t.column === "needs" && t.needs?.[0]) return go(reviewHref(`${t.id}#${t.needs[0].requestId}`));
-    if (t.column === "review" && t.result) return go(reviewHref(`${t.id}#result`));
-    go(agentHref(t.agentKey, t.id));
+    // A Project's card opens the sub-session (or coordinator) it's about.
+    const need = t.needs?.[0];
+    if (t.column === "needs" && need) return go(reviewHref(`${need.taskId || t.id}#${need.requestId}`));
+    const own = t.kind === "project" ? t.focus?.taskId : t.id;
+    // Only queued results open in the review queue: a Project's sub-session results go to its coordinator instead.
+    const queued = t.kind === "project" || t.cardId === t.id || t.role === "coordinator";
+    if (t.column === "review" && t.result && own && queued) return go(reviewHref(`${own}#result`));
+    go(agentHref(t.agentKey, own));
   }
+
+  // ---------- scope and flags ----------
+
+  /** The overview's current scope: its agents, pipeline cards, and the needs-you items it leaves out. */
+  function scopeNow() {
+    const s = S.model.scopes?.[ui.scope] || S.model.scopes?.all;
+    return { agents: new Set(s?.agents || []), tasks: new Set(s?.tasks || []), moreNeeds: s?.moreNeeds || 0 };
+  }
+  function setScope(id) {
+    ui.scope = id;
+    localStorage.setItem("agenthub.scope", id);
+    rerender();
+  }
+  function flagButton(flagged, what, send, cls = "flag-btn") {
+    const label = `${flagged ? "Unflag" : "Flag"} ${what}`;
+    return h("button", {
+      class: `${cls}${flagged ? " on" : ""}`,
+      title: label,
+      "aria-label": label,
+      "aria-pressed": flagged ? "true" : "false",
+      onclick: (e) => {
+        // Flag buttons sit inside clickable cards and links.
+        e.preventDefault();
+        e.stopPropagation();
+        act(e.currentTarget, () => send(!flagged), flagged ? `Unflagged ${what}` : `Flagged ${what}`);
+      },
+    }, icon("flag"));
+  }
+  const flagAgent = (a, cls) => flagButton(!!a.flagged, a.name, (on) => api("POST", `/api/agents/${enc(a.key)}/override`, { flagged: on }), cls);
+  const flagTask = (id, flagged, title, cls) => flagButton(!!flagged, cut(title || "this task", 60), (on) => api("POST", `/api/tasks/${enc(id)}/flag`, { flagged: on }), cls);
 
   // ---------- chrome ----------
 
@@ -677,7 +714,7 @@
   }
 
   function titles() {
-    const visible = S.model.agents.filter((a) => a.visible).length;
+    const visible = scopeNow().agents.size;
     const home = h("a", { href: "#/" }, "Agent Hub");
     const sep = h("span", { class: "sep" }, "›");
     switch (ui.route.page) {
@@ -743,42 +780,53 @@
   // ---------- page: overview ("Your AI team") ----------
 
   function pageOverview() {
-    const agents = S.model.agents.filter((a) => a.visible);
+    const sc = scopeNow();
+    const scope = SCOPES.find((x) => x.id === ui.scope) || SCOPES[0];
+    const agents = S.model.agents.filter((a) => sc.agents.has(a.key));
     return h("div", { class: "overview" },
+      scopeBar(sc),
       agents.length
         ? h("div", { class: "strip", "data-scroll": "strip" }, agents.map(agentCard))
-        : emptyCard("No agents in view yet", "Projects, automations, workflows and sessions show up here as soon as they do something."),
-      pipeline(agents));
+        : emptyCard(scope.empty[0], scope.empty[1], ...(ui.scope === "all" ? [] : [h("button", { class: "btn soft", onclick: () => setScope("all") }, "Show all")])),
+      pipeline(agents, sc, scope));
+  }
+
+  function scopeBar(sc) {
+    const n = (id) => S.model.scopes?.[id]?.agents?.length ?? 0;
+    return h("div", { class: "scopebar" },
+      h("div", { class: "seg scope", role: "group", "aria-label": "Show agents" }, SCOPES.map((x) => h("button", {
+        class: ui.scope === x.id ? "on" : null,
+        "aria-pressed": ui.scope === x.id ? "true" : "false",
+        title: `Agents ${x.sub}`,
+        onclick: () => setScope(x.id),
+      }, x.id === "flagged" ? icon("flag") : null, x.label, h("span", { class: "seg-n" }, n(x.id))))),
+      h("div", { class: "grow" }),
+      // Needs-you items stay one click away even when the scope leaves them out.
+      sc.moreNeeds ? h("a", { class: "more-needs", href: "#/review", title: "Open the review queue" }, h("i", { class: "pdot t-purple" }),
+        `${sc.moreNeeds} more need${sc.moreNeeds === 1 ? "s" : ""} you`, icon("forward")) : null);
   }
 
   function agentCard(a) {
-    return h("a", { class: "card acard", href: agentHref(a.key), title: a.description || a.name },
-      h("div", { class: "acard-top" }, avatar(a), statusPill(a.status)),
-      h("div", { class: "acard-name" }, a.pinned ? icon("pin", "pin") : null, a.name),
+    return h("a", { class: `card acard${a.flagged ? " flagged" : ""}`, href: agentHref(a.key), title: a.description || a.name },
+      h("div", { class: "acard-top" }, avatar(a), h("div", { class: "acard-tr" }, flagAgent(a), statusPill(a.status))),
+      h("div", { class: "acard-name" }, a.name),
       h("div", { class: "acard-now", title: a.nowDetail || null }, a.nowLine),
       h("div", { class: "acard-foot" }, h("span", {}, `${plural(a.tasksToday, "task")} today`), h("b", {}, `${a.progressPct ?? 0}%`)),
       bar(a.progressPct ?? 0, TONE[a.status]));
   }
 
-  function pipelineTasks() {
-    const visible = new Set(S.model.agents.filter((a) => a.visible).map((a) => a.key));
-    const since = ui.range === "today" ? startOfToday() : Date.now() - 7 * DAY;
-    return S.model.tasks.filter((t) => !t.hidden && visible.has(t.agentKey)
-      && (ui.agent === "all" || t.agentKey === ui.agent)
-      && (t.column !== "done" || ms(t.doneAt || t.lastEventAt) >= since));
-  }
-
-  function pipeline(agents) {
+  function pipeline(agents, sc, scope) {
     const by = Object.fromEntries(COLUMNS.map((c) => [c.id, []]));
-    for (const t of pipelineTasks()) by[t.column]?.push(t);
+    if (ui.agent !== "all" && !agents.some((a) => a.key === ui.agent)) ui.agent = "all";
+    for (const t of S.model.tasks) {
+      if (sc.tasks.has(t.id) && (ui.agent === "all" || t.agentKey === ui.agent)) by[t.column]?.push(t);
+    }
     by.queued.sort((a, b) => ms(a.startsAt || a.createdAt) - ms(b.startsAt || b.createdAt));
     by.working.sort((a, b) => ms(b.lastEventAt) - ms(a.lastEventAt));
     by.review.sort((a, b) => ms(b.readyAt) - ms(a.readyAt));
     by.needs.sort((a, b) => ms(a.needs[0]?.since) - ms(b.needs[0]?.since));
     by.done.sort((a, b) => ms(b.doneAt) - ms(a.doneAt));
-    if (ui.agent !== "all" && !agents.some((a) => a.key === ui.agent)) ui.agent = "all";
-    const scope = ui.agent === "all" ? agents : agents.filter((a) => a.key === ui.agent);
-    const count = ui.range === "today" ? scope.reduce((n, a) => n + a.tasksToday, 0) : scope.reduce((n, a) => n + a.tasksWeek, 0);
+    const count = COLUMNS.reduce((n, c) => n + by[c.id].length, 0);
     const needs = by.needs.length;
     const agentSelect = h("label", { class: "chip" }, icon("people"),
       h("select", {
@@ -790,19 +838,11 @@
           rerender();
         },
       }, h("option", { value: "all", selected: ui.agent === "all" }, "All agents"), agents.map((a) => h("option", { value: a.key, selected: ui.agent === a.key }, a.name))));
-    const range = h("div", { class: "seg" }, icon("calendar"),
-      [["today", "Today"], ["week", "This week"]].map(([id, label]) => h("button", {
-        class: ui.range === id ? "on" : null,
-        onclick: () => {
-          ui.range = id;
-          rerender();
-        },
-      }, label)));
     return h("section", { class: "panel pipeline" },
       h("div", { class: "panel-head" },
         h("div", {}, h("h2", { class: "panel-title" }, "Task pipeline"),
-          h("div", { class: "sub" }, `${plural(count, "task")} ${ui.range === "today" ? "today" : "this week"} · ${needs} need${needs === 1 ? "s" : ""} you`)),
-        h("div", { class: "row gap" }, agentSelect, range,
+          h("div", { class: "sub" }, `${plural(count, "task")} ${scope.sub} · ${needs} need${needs === 1 ? "s" : ""} you`)),
+        h("div", { class: "row gap" }, agentSelect,
           h("button", { class: "btn primary", onclick: () => openNewTask(ui.agent === "all" ? null : ui.agent) }, icon("plus"), "New task"))),
       h("div", { class: "kanban" }, COLUMNS.map((c) => column(c, by[c.id]))));
   }
@@ -819,32 +859,43 @@
   function taskCard(t) {
     const a = D.agents.get(t.agentKey);
     const need = t.needs?.[0];
+    const project = t.kind === "project";
+    const stopped = need ? need.stopped ?? t.stopped : t.stopped;
     let right;
     if (t.column === "queued") right = t.startsAt ? `Starts ${timeLabel(t.startsAt)}` : "Requested";
     else if (t.column === "working") right = t.progressPct != null ? h("b", {}, `${t.progressPct}%`) : null;
     else if (t.column === "review") right = `Ready ${agoText(t.readyAt)}`;
-    else if (t.column === "needs") right = t.stopped ? h("span", { class: "tc-stopped", title: "Its session isn't running any more" }, icon("stop"), `Not running · ${ago(need?.since)}`)
+    else if (t.column === "needs") right = stopped ? h("span", { class: "tc-stopped", title: "Its session isn't running any more" }, icon("stop"), `Not running · ${ago(need?.since)}`)
       : `${NEED_LABEL[need?.kind] || "Needs you"} · ${ago(need?.since)}`;
     else right = h("span", { class: "done-at" }, icon("check"), timeLabel(t.doneAt));
-    const line = t.column === "needs" ? need?.text : t.column === "working" || t.column === "queued" ? t.oneLiner : null;
+    const line = project ? t.oneLiner : t.column === "needs" ? need?.text : t.column === "working" || t.column === "queued" ? t.oneLiner : null;
+    // A Project's card names the sub-session it's about, where other cards name their agent.
+    const meta = project
+      ? h("span", { class: "achip", title: t.focus?.title || a?.name }, avatar(a, "xs"),
+        h("span", { class: "achip-name" }, need?.via || (t.sessions?.total ? `${plural(t.sessions.total, "sub-session")}${t.sessions.working > 1 ? ` · ${t.sessions.working} working` : ""}` : "Project")))
+      : agentChip(a);
     return h("div", {
-      class: `tcard tc-${t.column}`,
+      class: `tcard tc-${t.column}${t.flagged ? " flagged" : ""}`,
       role: "button",
       tabindex: "0",
-      title: t.oneLiner || t.title,
+      title: (project ? t.detail : null) || t.oneLiner || t.title,
       onclick: () => openTask(t),
-      onkeydown: onEnter(() => openTask(t)),
+      // Enter on a button inside the card (flag, Answer, Approve) belongs to that button.
+      onkeydown: (e) => e.target === e.currentTarget && onEnter(() => openTask(t))(e),
     },
-    h("div", { class: "tc-title" }, t.title),
+    // Queued runs and requests are replaced when they start, so only their agent can carry a flag.
+    h("div", { class: "tc-head" }, h("div", { class: "tc-title" }, t.title), t.kind === "scheduled" || t.kind === "request" ? null : flagTask(t.id, t.flagged, t.title)),
     line ? h("div", { class: "tc-line" }, line) : null,
-    h("div", { class: "tc-meta" }, agentChip(a), right ? h("span", { class: "tc-right" }, right) : null),
+    h("div", { class: "tc-meta" }, meta, right ? h("span", { class: "tc-right" }, right) : null),
     t.column === "working" && t.progressPct != null ? bar(t.progressPct, "blue") : null,
     t.column === "review" && t.result?.prs?.length ? h("div", { class: "tc-prs" }, icon("pr"), plural(t.result.prs.length, "pull request")) : null,
     t.column === "needs" && need ? needButtons(t, need) : null);
   }
 
   function needButtons(t, n) {
-    const id = `${t.id}#${n.requestId}`;
+    // On a Project's card, the request belongs to one of its sessions.
+    const id = `${n.taskId || t.id}#${n.requestId}`;
+    const sessionId = n.sessionId || t.sessionId;
     const stop = (fn) => (e) => {
       e.stopPropagation();
       fn(e);
@@ -852,21 +903,21 @@
     const review = h("button", { class: "btn sm soft", onclick: stop(() => go(reviewHref(id))) }, "Review");
     if (isSent(id)) return h("div", { class: "tc-actions" }, h("span", { class: "sent-note" }, icon("check"), "Answer sent"));
     // A session that stopped can only be picked up in the app.
-    if (t.stopped) return h("div", { class: "tc-actions" }, openInCopilot(t.sessionId, "btn sm primary", "Open in Copilot"));
+    if (n.stopped ?? t.stopped) return h("div", { class: "tc-actions" }, openInCopilot(sessionId, "btn sm primary", "Open in Copilot"));
     if (n.kind === "plan" && n.answerable) {
-      return h("div", { class: "tc-actions" }, h("button", { class: "btn sm primary", onclick: stop((e) => approvePlan(t, n, e.currentTarget)) }, "Approve"), review);
+      return h("div", { class: "tc-actions" }, h("button", { class: "btn sm primary", onclick: stop((e) => approvePlan(id, sessionId, n, e.currentTarget)) }, "Approve"), review);
     }
     if (n.answerable) return h("div", { class: "tc-actions" }, h("button", { class: "btn sm primary", onclick: stop(() => go(reviewHref(id))) }, "Answer"));
-    return h("div", { class: "tc-actions" }, openInCopilot(t.sessionId, "btn sm primary", "Open"), review);
+    return h("div", { class: "tc-actions" }, openInCopilot(sessionId, "btn sm primary", "Open"), review);
   }
 
-  async function approvePlan(t, n, btn) {
+  async function approvePlan(itemId, sessionId, n, btn) {
     const action = n.recommendedAction || (n.actions?.length ? n.actions[0] : null);
     const response = action ? { approved: true, selectedAction: action } : { approved: true };
-    const done = await act(btn, () => api("POST", "/api/answers", { session_id: t.sessionId, request_id: n.requestId, kind: "plan", response }),
+    const done = await act(btn, () => api("POST", "/api/answers", { session_id: sessionId, request_id: n.requestId, kind: "plan", response }),
       `Plan approved${action ? ` (${PLAN_ACTION[action] || action})` : ""}.`);
     if (done) {
-      sent.set(`${t.id}#${n.requestId}`, Date.now());
+      sent.set(itemId, Date.now());
       rerender();
     }
   }
@@ -880,8 +931,9 @@
       return emptyCard("This agent isn't in view", "It may be hidden, or it hasn't done anything for a while.",
         h("a", { class: "btn soft", href: "#/" }, icon("back"), "Back to your team"));
     }
+    // A Project's own card isn't a task here: its sessions are, so you can drill into each one.
     const tasks = S.model.tasks
-      .filter((t) => t.agentKey === key && !t.hidden)
+      .filter((t) => t.agentKey === key && !t.hidden && t.kind !== "project")
       .sort((x, y) => COLUMN_ORDER[x.column] - COLUMN_ORDER[y.column] || ms(y.lastEventAt || y.startsAt || y.createdAt) - ms(x.lastEventAt || x.startsAt || x.createdAt));
     const want = ui.route.task || ui.picked.get(key);
     const t = tasks.find((x) => x.id === want) || tasks[0] || null;
@@ -892,7 +944,7 @@
     return h("section", { class: "card col prof", "data-scroll": `prof:${a.key}` },
       h("div", { class: "prof-top" },
         h("button", { class: "round-btn", title: "Back", "aria-label": "Back", onclick: () => (history.length > 1 ? history.back() : go("#/")) }, icon("back")),
-        statusPill(a.status)),
+        h("div", { class: "row gap" }, flagAgent(a, "round-btn flag-round"), statusPill(a.status))),
       avatar(a, "xl"),
       h("h2", { class: "prof-name" }, a.name),
       h("p", { class: "prof-desc" }, a.description),
@@ -993,7 +1045,7 @@
           replaceRoute(agentHref(a.key, id));
           rerender();
         },
-      }, tasks.map((x) => h("option", { value: x.id, selected: x.id === t.id }, `${COLUMN_LABEL[x.column]} · ${cut(x.title, 70)}`))));
+      }, tasks.map((x) => h("option", { value: x.id, selected: x.id === t.id }, `${COLUMN_LABEL[x.column]} · ${x.role === "coordinator" ? "Project conversation" : cut(x.title, 70)}`))));
   }
 
   function currentTask(a, t, tasks) {
@@ -1227,9 +1279,12 @@
 
   function reviewRow(i, sel) {
     const a = D.agents.get(i.agentKey);
+    const type = TYPE_LABEL[i.type] || i.type;
     return h("a", { class: `rq-item${sel?.id === i.id ? " on" : ""}${isBlocking(i) ? " blocking" : ""}`, href: reviewHref(i.id) },
       avatar(a, "sm"),
-      h("div", { class: "rq-body" }, h("div", { class: "rq-title" }, i.title), h("div", { class: "rq-sub" }, `${a?.name || "Agent"} · ${TYPE_LABEL[i.type] || i.type}${i.stopped ? " · not running" : ""}`)),
+      h("div", { class: "rq-body" },
+        h("div", { class: "rq-title" }, i.flagged ? icon("flag", "rq-flag") : null, i.title),
+        h("div", { class: "rq-sub" }, `${a?.name || "Agent"} · ${i.sub ? `Sub-session ${type.toLowerCase()}` : type}${i.stopped ? " · not running" : ""}`)),
       isSent(i.id) ? pill("blue", "Sent") : h("span", { class: "rq-age" }, ago(i.since)));
   }
 
@@ -1267,8 +1322,10 @@
     const asked = isBlocking(i);
     const head = h("div", { class: "rd-head" }, avatar(a, "md"),
       h("div", { class: "rd-titles" }, h("h2", { class: "col-title" }, i.title),
-        h("div", { class: "sub" }, `${asked ? "From" : "Written by"} ${a?.name || "an agent"} · ${asked ? "asked" : "ready"} ${agoText(i.since)}`)),
+        h("div", { class: "sub" }, `${asked ? "From" : "Written by"} ${i.sub ? `a sub-session of ${a?.name || "a Project"}` : a?.name || "an agent"} · ${asked ? "asked" : "ready"} ${agoText(i.since)}`)),
       typePill(i),
+      // Flags the pipeline card this item belongs to (a Project's card for its sub-sessions).
+      flagTask(i.cardId || i.taskId, i.flagged, D.tasks.get(i.cardId)?.title || i.title, "round-btn flag-round"),
       h("a", { class: "round-btn", href: agentHref(i.agentKey, i.taskId), title: "Open the task on its agent page", "aria-label": "Open task" }, icon("forward")),
       openInCopilot(i.sessionId, "round-btn", null));
     let parts;
@@ -1588,10 +1645,12 @@
     const val = (k, fallback) => (drafts.has(k) ? drafts.get(k) : fallback);
     const row = (label, value) => h("div", { class: "kv" }, h("span", { class: "muted" }, label), h("span", {}, value));
     const hiddenAgents = S.model.agents.filter((a) => a.hidden);
-    const pinned = S.model.agents.filter((a) => a.pinned);
+    const flaggedAgents = S.model.agents.filter((a) => a.flagged);
+    const flaggedTasks = S.model.tasks.filter((t) => t.flagged && t.cardId === t.id);
     const hiddenTasks = S.model.tasks.filter((t) => t.hidden);
     const unhideAgent = (a, btn) => act(btn, () => api("POST", `/api/agents/${enc(a.key)}/override`, { hidden: false }), `${a.name} is visible again`);
-    const unpin = (a, btn) => act(btn, () => api("POST", `/api/agents/${enc(a.key)}/override`, { pinned: false }), `${a.name} unpinned`);
+    const unflagAgent = (a, btn) => act(btn, () => api("POST", `/api/agents/${enc(a.key)}/override`, { flagged: false }), `${a.name} unflagged`);
+    const unflagTask = (t, btn) => act(btn, () => api("POST", `/api/tasks/${enc(t.id)}/flag`, { flagged: false }), "Task unflagged");
     const unhideTask = (t, btn) => act(btn, () => api("POST", `/api/tasks/${enc(t.id)}/review`, { action: "unhide" }), "Task is visible again");
     return h("div", { class: "narrow settings" },
       h("section", { class: "card pad" },
@@ -1639,12 +1698,13 @@
           },
         }, "Save"))),
       h("section", { class: "card pad" },
-        h("h2", { class: "panel-title" }, "Hidden and pinned"),
-        hiddenAgents.length || pinned.length || hiddenTasks.length ? h("div", { class: "list" },
-          pinned.map((a) => h("div", { class: "lrow" }, avatar(a, "xs"), h("span", { class: "grow" }, a.name, h("span", { class: "tag" }, "pinned")), h("button", { class: "btn sm soft", onclick: (e) => unpin(a, e.currentTarget) }, "Unpin"))),
+        h("h2", { class: "panel-title" }, "Hidden and flagged"),
+        hiddenAgents.length || flaggedAgents.length || flaggedTasks.length || hiddenTasks.length ? h("div", { class: "list" },
+          flaggedAgents.map((a) => h("div", { class: "lrow" }, avatar(a, "xs"), h("span", { class: "grow" }, a.name, h("span", { class: "tag" }, "flagged")), h("button", { class: "btn sm soft", onclick: (e) => unflagAgent(a, e.currentTarget) }, "Unflag"))),
+          flaggedTasks.slice(0, 30).map((t) => h("div", { class: "lrow" }, icon("flag"), h("span", { class: "grow" }, t.title, h("span", { class: "tag" }, "flagged task")), h("button", { class: "btn sm soft", onclick: (e) => unflagTask(t, e.currentTarget) }, "Unflag"))),
           hiddenAgents.map((a) => h("div", { class: "lrow" }, avatar(a, "xs"), h("span", { class: "grow" }, a.name, h("span", { class: "tag" }, "hidden agent")), h("button", { class: "btn sm soft", onclick: (e) => unhideAgent(a, e.currentTarget) }, "Show"))),
           hiddenTasks.slice(0, 30).map((t) => h("div", { class: "lrow" }, icon("eyeOff"), h("span", { class: "grow" }, t.title, h("span", { class: "tag" }, "hidden task")), h("button", { class: "btn sm soft", onclick: (e) => unhideTask(t, e.currentTarget) }, "Show"))))
-          : h("p", { class: "muted" }, "Nothing is hidden or pinned. Use Edit on an agent's page to pin or hide it.")),
+          : h("p", { class: "muted" }, "Nothing is hidden or flagged. Flag agents and tasks with their flag button; hide an agent with Edit on its page.")),
       h("section", { class: "card pad" },
         h("h2", { class: "panel-title" }, "Hub"),
         h("div", { class: "kvs" },
@@ -1747,7 +1807,7 @@
     const picked = { icon: null, color: null };
     const name = h("input", { class: "input", value: o.name || "", placeholder: a.autoName || a.name, maxlength: "80" });
     const desc = h("textarea", { class: "input", rows: "2", value: o.description || "", placeholder: a.description, maxlength: "300" });
-    const pinned = h("input", { type: "checkbox", checked: !!a.pinned });
+    const flagged = h("input", { type: "checkbox", checked: !!a.flagged });
     const hidden = h("input", { type: "checkbox", checked: !!a.hidden });
     const icons = h("div", { class: "icon-grid" });
     const colors = h("div", { class: "color-row" });
@@ -1774,7 +1834,7 @@
       })));
     };
     const save = async (btn) => {
-      const body = { name: name.value.trim() || null, description: desc.value.trim() || null, pinned: pinned.checked, hidden: hidden.checked };
+      const body = { name: name.value.trim() || null, description: desc.value.trim() || null, flagged: flagged.checked, hidden: hidden.checked };
       if (picked.icon) body.icon = picked.icon;
       if (picked.color) body.color = picked.color;
       if (await act(btn, () => api("POST", `/api/agents/${enc(a.key)}/override`, body), "Saved")) close();
@@ -1788,7 +1848,7 @@
         h("label", { class: "ffield" }, h("span", { class: "flabel" }, "Description"), desc),
         h("div", { class: "ffield" }, h("span", { class: "flabel" }, "Icon"), icons),
         h("div", { class: "ffield" }, h("span", { class: "flabel" }, "Colour"), colors),
-        h("label", { class: "check" }, pinned, h("span", {}, "Pin to the front of the team")),
+        h("label", { class: "check" }, flagged, h("span", {}, "Flag it: it stays in view and shows under Flagged")),
         h("label", { class: "check" }, hidden, h("span", {}, "Hide this agent (it comes back if it needs you)")),
         h("p", { class: "muted small" }, "Edits are stored in the hub only and win over the curator's suggestions.")),
       [h("button", { class: "btn ghost", onclick: (e) => reset(e.currentTarget) }, icon("undo"), "Reset"), h("span", { class: "grow" }),
@@ -1865,7 +1925,7 @@
         go(agentHref(a.key));
       } });
     }
-    const tasks = S.model.tasks.filter((t) => !t.hidden && (q ? has(t.title) || has(t.oneLiner) : t.column === "needs" || t.column === "working")).slice(0, q ? 8 : 6);
+    const tasks = S.model.tasks.filter((t) => !t.hidden && (q ? has(t.title) || has(t.oneLiner) : t.cardId === t.id && (t.column === "needs" || t.column === "working"))).slice(0, q ? 8 : 6);
     for (const t of tasks) {
       items.push({ group: "Tasks", agent: D.agents.get(t.agentKey), label: t.title, sub: `${COLUMN_LABEL[t.column]} · ${D.agents.get(t.agentKey)?.name || ""}`, run: () => {
         closePalette();
@@ -1972,7 +2032,7 @@
       h("div", { class: "pop-head" }, h("b", {}, "Needs you"), h("span", { class: "muted small" }, items.length ? plural(items.length, "item") : "")),
       items.length ? h("div", { class: "pop-list" }, items.slice(0, 8).map((i) => h("a", { class: "pop-item", href: reviewHref(i.id), onclick: () => closeBell() },
         avatar(D.agents.get(i.agentKey), "sm"),
-        h("div", { class: "rq-body" }, h("div", { class: "rq-title" }, i.title), h("div", { class: "pop-text" }, `${TYPE_LABEL[i.type]}${i.stopped ? " · not running" : ""}: ${cut(i.text, 140)}`)),
+        h("div", { class: "rq-body" }, h("div", { class: "rq-title" }, i.title), h("div", { class: "pop-text" }, `${i.sub ? `Sub-session ${String(TYPE_LABEL[i.type]).toLowerCase()}` : TYPE_LABEL[i.type]}${i.stopped ? " · not running" : ""}: ${cut(i.text, 140)}`)),
         h("span", { class: "rq-age" }, ago(i.since)))))
         : h("div", { class: "pop-empty" }, icon("checks"), h("span", {}, "Nothing needs you right now.")),
       h("a", { class: "pop-foot", href: "#/review", onclick: () => closeBell() }, "Open the review queue", icon("forward")));

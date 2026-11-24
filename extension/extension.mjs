@@ -22,7 +22,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-const VERSION = "0.3.1";
+const VERSION = "0.4.0";
 const HOME = process.env.AGENT_HUB_HOME || path.join(os.homedir(), ".agent-hub");
 const FILES = {
   token: path.join(HOME, "token"),
@@ -332,7 +332,8 @@ function slim(ev) {
   let data;
   switch (ev.type) {
     case "user.message":
-      data = { content: cut(d.content, 600), messageId: d.messageId, source: cut(d.source, 60), isAutopilotContinuation: d.isAutopilotContinuation };
+      // source and agentMode tell the user's own prompts from kickoffs, automations and other agents (reducer isUserPrompt).
+      data = { content: cut(d.content, 600), messageId: d.messageId, source: cut(d.source, 80), agentMode: cut(d.agentMode, 20), isAutopilotContinuation: d.isAutopilotContinuation };
       break;
     case "assistant.message":
       data = { content: cut(d.content, 4000), messageId: d.messageId, originatingMessageId: d.originatingMessageId };

@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { buildModel, answerable, answerBlock } from "../hub/model.mjs";
+import { buildModel, answerable, answerBlock, promptedAt } from "../hub/model.mjs";
+import { isUserPrompt, notePrompt, newPromptRecord } from "../hub/reducer.mjs";
 import { emptyAppInfo } from "../hub/appdb.mjs";
 
 const NOW = Date.parse("2026-06-10T15:00:00Z");
@@ -33,9 +34,94 @@ test("a Project owns its child sessions, and a member's automation schedules the
   assert.ok(!m.agents.some((a) => a.key === "automation:a1"));
   assert.equal(project.status, "working");
   assert.equal(task(m, "child").column, "working");
-  assert.equal(task(m, "coord"), undefined, "an idle coordinator is not a task of its own Project");
+  assert.deepEqual([task(m, "coord").cardId, task(m, "child").cardId], ["project:coord", "project:coord"], "the Project's sessions sit inside its card");
+  const card = task(m, "project:coord");
+  assert.deepEqual([card.kind, card.title, card.column, card.oneLiner], ["project", "My Project", "working", "child"]);
   const queued = m.tasks.filter((t) => t.column === "queued");
   assert.deepEqual(queued.map((t) => [t.agentKey, t.startsAt]), [["project:coord", at(60)]]);
+});
+
+test("only the user's own messages are prompts: not automations, other agents, kickoffs or the app's resume message", () => {
+  const typed = { content: "Fix the build" };
+  assert.equal(isUserPrompt(typed), true);
+  assert.equal(isUserPrompt({ ...typed, agentMode: "autopilot" }), true, "typing into an autopilot session is still you");
+  for (const source of ["system", "autopilot", "agent-3f2a9c10-5d4e-4b7a-9c21-0e8f6a1b2c3d", "agent-coordinator-results", "agent-workspace-a37e1c24"]) {
+    assert.equal(isUserPrompt({ ...typed, source }), false, source);
+  }
+  assert.equal(isUserPrompt({ ...typed, isAutopilotContinuation: true }), false);
+  assert.equal(isUserPrompt({ content: "Continue from where you left off." }), false);
+  assert.equal(isUserPrompt({ content: "  " }), false);
+
+  // A workflow run and a headless CLI run start with a prompt that nobody typed; anything after it is yours.
+  const prompts = (...events) => events.reduce((p, ev) => (notePrompt(p, ev), p), newPromptRecord());
+  const msg = (minutes, data = {}) => ({ type: "user.message", timestamp: at(minutes), data: { content: "go", ...data } });
+  const kickoff = prompts(msg(-60, { agentMode: "autopilot" }));
+  assert.equal(promptedAt(view("run", { type: "workflow_workspace", prompts: kickoff })), null);
+  assert.equal(promptedAt(view("run", { prompts: kickoff }), new Set(["run"])), null, "a workflow run's session");
+  assert.equal(promptedAt(view("cli", { client: "github/cli", prompts: kickoff })), null);
+  assert.equal(promptedAt(view("cli", { client: "github/cli", prompts: prompts(msg(-60, { agentMode: "autopilot" }), msg(-5)) })), at(-5));
+  assert.equal(promptedAt(view("app", { client: "github/autopilot", prompts: kickoff })), at(-60), "the first message you type in the app counts");
+  assert.equal(promptedAt(view("kid", { prompts: prompts(msg(-60, { source: "agent-coord" }), msg(-30, { source: "agent-coordinator-results" })) })), null);
+  assert.equal(promptedAt(view("s", { dashboardPromptAt: at(-2) })), at(-2), "a dashboard prompt counts before it's delivered");
+});
+
+test("scopes: Today and This week show what you prompted, Flagged what you flagged, and needs-you items left out are counted", () => {
+  const app = emptyAppInfo();
+  app.coordinators.add("coord");
+  app.coordinatorOf.set("child", "coord");
+  const DAY = 24 * 60;
+  const prompted = (minutes) => ({ prompts: { first: null, firstAutopilot: false, last: at(minutes), scanned: true } });
+  const views = [
+    view("coord", { isCoordinator: true, title: "Dashboard", ...prompted(0) }),
+    view("child", { state: "working", title: "Build it", group: { id: "coord", kind: "project" } }),
+    view("old", { ...done("Wrote the report", -2 * DAY), ...prompted(-2 * DAY - 60) }),
+    view("asker", { state: "needs_input", live: true, waiting: [{ requestId: "q1", kind: "question", text: "Deploy now?", since: at(-10) }] }),
+  ];
+  const m = buildModel({ views, app, overrides: { "task:old": { flagged: true } }, now: NOW });
+  const scope = (id) => ({ agents: [...m.scopes[id].agents].sort(), tasks: [...m.scopes[id].tasks].sort(), moreNeeds: m.scopes[id].moreNeeds });
+  assert.deepEqual(scope("today"), { agents: ["project:coord"], tasks: ["project:coord"], moreNeeds: 1 }, "prompting the coordinator counts for the Project");
+  assert.deepEqual(scope("week"), { agents: ["other", "project:coord"], tasks: ["old", "project:coord"], moreNeeds: 1 });
+  assert.deepEqual(scope("flagged"), { agents: ["other"], tasks: ["old"], moreNeeds: 1 });
+  assert.deepEqual(scope("all"), { agents: ["other", "project:coord"], tasks: ["asker", "old", "project:coord"], moreNeeds: 0 });
+  assert.equal(m.review.items.length, 2, "the review queue isn't scoped");
+
+  // A flagged card keeps its agent in view after it goes quiet, past the cutoff and past the 7-day horizon.
+  const quiet = buildModel({ views: [view("gone", { ...done("Old report", -10 * DAY), lastEventAt: at(-10 * DAY) })], app: emptyAppInfo(), overrides: { "task:gone": { flagged: true } }, now: NOW });
+  assert.deepEqual([quiet.scopes.flagged.tasks, quiet.scopes.all.tasks, quiet.agents[0].visible], [["gone"], ["gone"], true]);
+});
+
+test("a Project is one card: sub-sessions' questions surface on it and in the queue, their results go to the coordinator", () => {
+  const app = emptyAppInfo();
+  app.coordinators.add("coord");
+  for (const id of ["api", "db", "docs"]) app.coordinatorOf.set(id, "coord");
+  app.results.push({ coordinatorSessionId: "coord", childSessionId: "docs", content: "Docs are written", createdAt: at(-40) });
+  const sub = (id, extra = {}) => view(id, { title: `Sub ${id}`, group: { id: "coord", kind: "project" }, ...extra });
+  const coord = view("coord", { isCoordinator: true, title: "Release", lastUser: { text: "ship it", at: at(-50) }, lastAssistant: { text: "All three are running.", at: at(-45) } });
+  const api = sub("api", { state: "working", todos: { done: 2, total: 4, inProgress: ["Routes"], blocked: [], items: [] } });
+  const db = sub("db", { state: "needs_input", live: true, waiting: [{ requestId: "q1", kind: "question", text: "Postgres or SQLite?", since: at(-8) }] });
+  const docs = sub("docs", { lastEventAt: at(-40) });
+  const build = (views, overrides = {}) => buildModel({ views, app, overrides, now: NOW });
+  const card = (m) => task(m, "project:coord");
+
+  let m = build([coord, api, db, docs]);
+  assert.deepEqual([card(m).column, card(m).oneLiner, card(m).needs[0].via, card(m).needs[0].sessionId], ["needs", "Sub-session needs you: Postgres or SQLite?", "Sub db", "db"]);
+  assert.deepEqual(m.scopes.all.tasks, ["project:coord"], "sub-sessions aren't cards of their own");
+  assert.deepEqual(m.review.items.map((i) => [i.id, i.agentKey, i.sub, i.cardId]), [
+    ["db#q1", "project:coord", true, "project:coord"],
+    ["coord#result", "project:coord", false, "project:coord"],
+  ], "the sub-session's question is the Project's; the handoff from docs isn't an item of its own, the coordinator's reply is");
+  assert.equal(m.agents.find((a) => a.key === "project:coord").nowLine, "Sub-session needs you: Postgres or SQLite?");
+
+  const quiet = { ...db, state: "idle", waiting: [] };
+  m = build([coord, api, quiet, docs]);
+  assert.deepEqual([card(m).column, card(m).oneLiner, card(m).progressPct], ["working", "Sub api", 50], "the active sub-session's title and todos");
+
+  const idle = [coord, { ...api, state: "idle", todos: null }, quiet, docs];
+  m = build(idle);
+  assert.deepEqual([card(m).column, card(m).oneLiner], ["review", "All three are running."]);
+  m = build(idle, { "task:coord": { reviewedAt: at(-1) } });
+  assert.deepEqual([card(m).column, card(m).oneLiner, card(m).progressPct], ["done", "3 of 3 sub-sessions finished", 100]);
+  assert.deepEqual(m.review.items, []);
 });
 
 test("stalled schedules are flagged but not queued, and paused automations are not agents", () => {

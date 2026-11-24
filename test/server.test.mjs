@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { startHub } from "../hub/server.mjs";
+import { Store } from "../hub/store.mjs";
 
 function request(port, { method = "GET", path: p, headers = {}, body } = {}) {
   return new Promise((resolve, reject) => {
@@ -236,6 +237,69 @@ test("a runtime pid seen dead stays dead, even if Windows reuses the number", as
   });
 });
 
+test("prompts are backfilled from each session's log: yours count; kickoffs, automations and headless runs don't", async () => {
+  await withHub(async ({ hub, home, port, bearer, browser }) => {
+    const minutesAgo = (n) => new Date(Date.now() - n * 60_000).toISOString();
+    const um = (n, data = {}) => ({ type: "user.message", id: `u${++seq}`, timestamp: minutesAgo(n), data: { content: "hello", ...data } });
+    const log = (id, events, client = null) => {
+      const dir = path.join(home, "session-state", id);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, "events.jsonl"), events.map((x) => JSON.stringify(x)).join("\n") + "\n");
+      if (client) fs.writeFileSync(path.join(dir, "workspace.yaml"), `id: ${id}\nclient_name: ${client}\n`);
+    };
+    const typed = um(60);
+    log("child-one", [um(120, { source: "agent-coord-1" }), typed, um(30, { source: "system" }), um(20, { source: "agent-coordinator-results" })]);
+    log("cli-run-1", [um(90, { agentMode: "autopilot" })], "github/cli");
+    // The hub meets both sessions after those prompts happened, so only the backfill can see them.
+    await ingest(port, bearer, "child-one", [e("assistant.turn_start", { turnId: "9" })]);
+    await ingest(port, bearer, "cli-run-1", [e("assistant.turn_start", { turnId: "9" })]);
+    await hub.scanPrompts();
+    const prompted = async (id) => (await request(port, { path: "/api/curator/context", headers: bearer })).json.sessions.find((s) => s.id === id)?.prompted_at;
+    assert.equal(await prompted("child-one"), typed.timestamp);
+    assert.equal(await prompted("cli-run-1"), null, "a headless run's own prompt isn't yours");
+    // Later prompts arrive live; a dashboard prompt counts as soon as it's sent.
+    await ingest(port, bearer, "child-one", [e("user.message", { content: "and the tests?" }), e("user.message", { content: "status", source: "agent-coord-1" })]);
+    assert.ok(Date.now() - Date.parse(await prompted("child-one")) < 60_000);
+    await request(port, { method: "POST", path: "/api/sessions/cli-run-1/messages", headers: browser, body: { text: "Also check the logs", mode: "enqueue" } });
+    assert.ok(Date.now() - Date.parse(await prompted("cli-run-1")) < 60_000);
+  });
+});
+
+test("flags: one click on an agent or a card; Flagged shows just those; pins from before 0.4 become flags", async () => {
+  await withHub(async ({ port, bearer, browser, state }) => {
+    await ingest(port, bearer, "s1", [e("user.message", { content: "hi" }), e("assistant.turn_start", { turnId: "1" })]);
+    await ingest(port, bearer, "s2", [e("user.message", { content: "hello" })]);
+    const flag = (id, flagged) => request(port, { method: "POST", path: `/api/tasks/${id}/flag`, headers: browser, body: { flagged } });
+    assert.equal((await flag("s1", "yes")).status, 400);
+    assert.equal((await flag("nope", true)).status, 404);
+    assert.equal((await flag("s1", true)).status, 200);
+    let m = (await state()).model;
+    assert.deepEqual([m.tasks.find((t) => t.id === "s1").flagged, m.scopes.flagged.tasks], [true, ["s1"]]);
+    // "pinned" is still accepted as the old name of "flagged".
+    await request(port, { method: "POST", path: "/api/agents/other/override", headers: browser, body: { pinned: true } });
+    m = (await state()).model;
+    assert.equal(m.agents.find((a) => a.key === "other").flagged, true);
+    assert.deepEqual([...m.scopes.flagged.tasks].sort(), ["s1", "s2"], "a flagged agent brings its cards");
+    await flag("s1", false);
+    await request(port, { method: "POST", path: "/api/agents/other/override", headers: browser, body: { flagged: false } });
+    assert.deepEqual((await state()).model.scopes.flagged, { agents: [], tasks: [], moreNeeds: 0 });
+    // Queued cards are replaced when they start, so a flag on one would be lost.
+    const queued = await request(port, { method: "POST", path: "/api/sessions/s2/messages", headers: browser, body: { text: "Later: tidy up", mode: "enqueue" } });
+    assert.equal((await flag(`msg:${queued.json.message.id}`, true)).status, 409);
+  });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-store-"));
+  try {
+    let store = new Store(path.join(dir, "hub.db"));
+    store.setOverride("agent:project:p1", { name: "Mine", pinned: true });
+    store.close();
+    store = new Store(path.join(dir, "hub.db"));
+    assert.deepEqual(store.overrides["agent:project:p1"], { name: "Mine", flagged: true });
+    store.close();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("a pending question puts its task in Needs you and the review queue until it completes", async () => {
   await withHub(async ({ port, bearer, state }) => {
     await ingest(port, bearer, "s1", [e("assistant.turn_start", { turnId: "1" }), e("user_input.requested", { requestId: "q1", question: "Ship it?" })]);
@@ -363,12 +427,12 @@ test("curator overlay v3: validated, groups sessions, renames tasks, and never b
     await put({ ...overlay, agents: [{ ...overlay.agents[0], note: { text: "A new suggestion" } }] });
     assert.equal((await state()).model.agents.find((a) => a.key === "backend").note.text, "A new suggestion");
 
-    const renamed = await request(port, { method: "POST", path: "/api/agents/backend/override", headers: browser, body: { name: "My backend", pinned: true } });
+    const renamed = await request(port, { method: "POST", path: "/api/agents/backend/override", headers: browser, body: { name: "My backend", flagged: true } });
     assert.equal(renamed.status, 200);
     await put(overlay);
     const ctx = (await request(port, { path: "/api/curator/context", headers: bearer })).json;
     const c = ctx.agents.find((a) => a.key === "backend");
-    assert.deepEqual([c.name, c.auto_name, c.pinned, c.user_overrides.name], ["My backend", "Backend", true, "My backend"]);
+    assert.deepEqual([c.name, c.auto_name, c.flagged, c.user_overrides.name], ["My backend", "Backend", true, "My backend"]);
     assert.equal(ctx.sessions.find((s) => s.id === "s2").question, "Which DB?");
     assert.ok(ctx.allowed.icons.includes("code"));
   });

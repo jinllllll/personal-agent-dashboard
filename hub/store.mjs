@@ -142,6 +142,10 @@ export class Store {
     };
     this.settings = new Map(this.db.prepare("SELECT key, value FROM settings").all().map((r) => [r.key, parse(r.value, null)]));
     this.overrides = Object.fromEntries(this.db.prepare("SELECT key, json FROM item_overrides").all().map((r) => [r.key, parse(r.json, {})]));
+    // v0.4: flags replace pins. A pinned agent becomes a flagged one, once.
+    for (const [key, o] of Object.entries(this.overrides)) {
+      if ("pinned" in o) this.setOverride(key, { pinned: null, ...(o.pinned ? { flagged: true } : {}) });
+    }
     this.sessions = new Map();
     this.dirty = new Set();
     this.listeners = new Set();
@@ -277,10 +281,31 @@ export class Store {
     const id = crypto.randomUUID();
     const now = Date.now();
     this.q.insertMsg.run(id, sessionId, kind, text ?? null, mode ?? null, now, now, ref);
-    this.ensure(sessionId);
+    const rec = this.ensure(sessionId);
+    // A prompt sent from the dashboard is the user prompting this session, even before it's delivered.
+    if (kind === "prompt") rec.flags.dashboardPromptAt = new Date(now).toISOString();
     this._emit(sessionId);
     this._wake(sessionId);
     return this.messageView(this.q.getMsg.get(id));
+  }
+
+  /**
+   * Merges a full events.jsonl scan (tail.mjs scanPrompts) into a session's prompt record. The scan saw the session's
+   * first message, so its view of that wins; the latest prompt is whichever is newer, since events may have arrived
+   * while it ran.
+   */
+  applyPromptScan(id, scan) {
+    const rec = this.ensure(id);
+    const p = (rec.state.prompts ??= { seen: 0, first: null, firstAutopilot: false, last: null, scanned: false });
+    if (scan?.seen) {
+      p.first = scan.first;
+      p.firstAutopilot = !!scan.firstAutopilot;
+      p.seen = Math.max(p.seen || 0, scan.seen);
+    }
+    if (scan?.last && (!p.last || scan.last > p.last)) p.last = scan.last;
+    if (scan?.client && !rec.state.meta.client) rec.state.meta.client = scan.client;
+    p.scanned = true;
+    this._emit(id);
   }
 
   /** The dashboard answer already sent (or in flight) for a pending request, if any. */
