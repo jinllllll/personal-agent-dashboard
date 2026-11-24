@@ -1,0 +1,404 @@
+import { DatabaseSync } from "node:sqlite";
+import crypto from "node:crypto";
+import { newSessionState, applyEvent, activityLine } from "./reducer.mjs";
+
+export const LIVE_MS = 75_000;
+const SEEN_LIMIT = 4000;
+const ACTIVITY_KEEP = 300;
+const PROMPT_TTL_MS = 24 * 3600_000;
+const ABORT_TTL_MS = 60_000;
+const CLAIM_TIMEOUT_MS = 60_000;
+const OPEN = new Set(["claimed", "accepted", "unconfirmed"]);
+
+const parse = (json, fallback) => {
+  try {
+    return json ? JSON.parse(json) : fallback;
+  } catch {
+    return fallback;
+  }
+};
+
+/**
+ * Hub state: session records (in memory, write-behind to SQLite), the activity
+ * log and the outbox of dashboard -> session messages.
+ *
+ * Outbox lifecycle (at-most-once, never retried automatically):
+ *   pending -> claimed (sidecar took it) -> accepted (session.send resolved)
+ *           -> delivered (matching user.message seen, or abort done)
+ *   pending -> cancelled | expired;  claimed/accepted -> failed;
+ *   claimed with no ack for 60s -> unconfirmed (user may resend manually)
+ */
+export class Store {
+  constructor(dbPath) {
+    this.db = new DatabaseSync(dbPath);
+    this.db.exec(`
+      PRAGMA journal_mode = WAL;
+      PRAGMA busy_timeout = 3000;
+      CREATE TABLE IF NOT EXISTS sessions (
+        id TEXT PRIMARY KEY,
+        state_json TEXT NOT NULL,
+        sidecar_json TEXT,
+        source TEXT,
+        flags_json TEXT,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS activity (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id TEXT NOT NULL,
+        ts TEXT NOT NULL,
+        type TEXT NOT NULL,
+        text TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS activity_by_session ON activity(session_id, seq);
+      CREATE TABLE IF NOT EXISTS outbox (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        text TEXT,
+        mode TEXT,
+        status TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        claimed_by TEXT,
+        sent_message_id TEXT,
+        error TEXT
+      );
+      CREATE INDEX IF NOT EXISTS outbox_by_session ON outbox(session_id, status);
+      CREATE TABLE IF NOT EXISTS settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS item_overrides (
+        key TEXT PRIMARY KEY,
+        json TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+    `);
+    this.q = {
+      allSessions: this.db.prepare("SELECT * FROM sessions"),
+      upsertSession: this.db.prepare(`
+        INSERT INTO sessions (id, state_json, sidecar_json, source, flags_json, updated_at) VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET state_json = excluded.state_json, sidecar_json = excluded.sidecar_json,
+          source = excluded.source, flags_json = excluded.flags_json, updated_at = excluded.updated_at`),
+      insertActivity: this.db.prepare("INSERT INTO activity (session_id, ts, type, text) VALUES (?, ?, ?, ?)"),
+      activity: this.db.prepare("SELECT ts, type, text FROM activity WHERE session_id = ? ORDER BY seq DESC LIMIT ?"),
+      pruneActivity: this.db.prepare(`
+        DELETE FROM activity WHERE seq IN (
+          SELECT seq FROM (SELECT seq, ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY seq DESC) AS rn FROM activity)
+          WHERE rn > ?)`),
+      insertMsg: this.db.prepare(
+        "INSERT INTO outbox (id, session_id, kind, text, mode, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)"),
+      getMsg: this.db.prepare("SELECT * FROM outbox WHERE id = ?"),
+      claim: this.db.prepare(
+        "UPDATE outbox SET status = 'claimed', claimed_by = ?, updated_at = ? WHERE session_id = ? AND status = 'pending' RETURNING *"),
+      setStatus: this.db.prepare(
+        "UPDATE outbox SET status = ?, updated_at = ?, sent_message_id = COALESCE(?, sent_message_id), error = COALESCE(?, error) WHERE id = ?"),
+      openBySentId: this.db.prepare(
+        "SELECT id FROM outbox WHERE session_id = ? AND sent_message_id = ? AND status IN ('claimed', 'accepted', 'unconfirmed')"),
+      recentMsgs: this.db.prepare("SELECT * FROM outbox WHERE session_id = ? ORDER BY created_at DESC LIMIT ?"),
+      expirePrompts: this.db.prepare(
+        "UPDATE outbox SET status = 'expired', updated_at = ? WHERE status = 'pending' AND kind = 'prompt' AND created_at < ? RETURNING session_id"),
+      expireAborts: this.db.prepare(
+        "UPDATE outbox SET status = 'expired', updated_at = ? WHERE status = 'pending' AND kind = 'abort' AND created_at < ? RETURNING session_id"),
+      staleClaims: this.db.prepare(`
+        UPDATE outbox SET status = 'unconfirmed', updated_at = ?,
+          error = 'sidecar claimed the message but never confirmed it; not retried automatically'
+        WHERE status = 'claimed' AND updated_at < ? RETURNING session_id`),
+      openPromptLike: this.db.prepare(
+        "SELECT * FROM outbox WHERE session_id = ? AND kind = 'prompt' AND text = ? AND status IN ('pending', 'claimed', 'accepted') AND created_at > ? ORDER BY created_at DESC LIMIT 1"),
+      setSetting: this.db.prepare("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"),
+      deleteSetting: this.db.prepare("DELETE FROM settings WHERE key = ?"),
+      setOverride: this.db.prepare(
+        "INSERT INTO item_overrides (key, json, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET json = excluded.json, updated_at = excluded.updated_at"),
+      deleteOverride: this.db.prepare("DELETE FROM item_overrides WHERE key = ?"),
+    };
+    this.settings = new Map(this.db.prepare("SELECT key, value FROM settings").all().map((r) => [r.key, parse(r.value, null)]));
+    this.overrides = Object.fromEntries(this.db.prepare("SELECT key, json FROM item_overrides").all().map((r) => [r.key, parse(r.json, {})]));
+    this.sessions = new Map();
+    this.dirty = new Set();
+    this.listeners = new Set();
+    this.waiters = new Map();
+    for (const row of this.q.allSessions.all()) {
+      const rec = this._newRecord(row.id, { ...newSessionState(row.id), ...parse(row.state_json, {}) });
+      rec.sidecar = parse(row.sidecar_json, null);
+      rec.source = row.source ?? null;
+      rec.flags = parse(row.flags_json, {}) || {};
+      this.sessions.set(row.id, rec);
+    }
+  }
+
+  _newRecord(id, state) {
+    return { state, sidecar: null, source: null, flags: {}, seen: new Set(), seenQueue: [], recentUserIds: [], pollsOpen: 0 };
+  }
+
+  onChange(fn) {
+    this.listeners.add(fn);
+  }
+
+  _emit(id) {
+    this.dirty.add(id);
+    for (const fn of this.listeners) fn(id);
+  }
+
+  ensure(id) {
+    let rec = this.sessions.get(id);
+    if (!rec) {
+      rec = this._newRecord(id, newSessionState(id));
+      this.sessions.set(id, rec);
+      this.dirty.add(id);
+    }
+    return rec;
+  }
+
+  isLive(rec, now = Date.now()) {
+    return !!rec?.sidecar && (rec.pollsOpen > 0 || now - (rec.sidecar.lastSeen || 0) < LIVE_MS);
+  }
+
+  touchSidecar(id, info = {}) {
+    const rec = this.ensure(id);
+    const wasLive = this.isLive(rec);
+    const next = { ...(rec.sidecar || {}), lastSeen: Date.now() };
+    if (Number.isInteger(info?.pid)) next.pid = info.pid;
+    if (typeof info?.version === "string") next.version = info.version.slice(0, 20);
+    if (typeof info?.startedAt === "string") next.startedAt = info.startedAt.slice(0, 40);
+    rec.sidecar = next;
+    rec.source = "sidecar";
+    this.dirty.add(id);
+    if (!wasLive) this._emit(id);
+  }
+
+  /** Let a sidecar that vanished go stale after `graceMs` unless it reconnects first. */
+  markSidecarLost(id, graceMs) {
+    const rec = this.sessions.get(id);
+    if (!rec?.sidecar) return;
+    rec.sidecar.lastSeen = Math.min(rec.sidecar.lastSeen || 0, Date.now() - LIVE_MS + graceMs);
+    this.dirty.add(id);
+  }
+
+  /** Applies a batch of events from the sidecar ("sidecar") or the events.jsonl backfill ("tail"). */
+  ingest(id, events, source) {
+    const rec = this.ensure(id);
+    let changed = false;
+    for (const ev of events) {
+      if (!ev || typeof ev !== "object" || typeof ev.type !== "string") continue;
+      if (typeof ev.id === "string") {
+        if (rec.seen.has(ev.id)) continue;
+        rec.seen.add(ev.id);
+        rec.seenQueue.push(ev.id);
+        if (rec.seenQueue.length > SEEN_LIMIT) rec.seen.delete(rec.seenQueue.shift());
+      }
+      // The log only replays history: skip anything we already know (an equal timestamp is the event we last applied).
+      if (source === "tail" && rec.state.lastEventAt && typeof ev.timestamp === "string" && ev.timestamp <= rec.state.lastEventAt) continue;
+      if (applyEvent(rec.state, ev)) changed = true;
+      const line = activityLine(ev);
+      if (line) {
+        this.q.insertActivity.run(id, typeof ev.timestamp === "string" ? ev.timestamp : new Date().toISOString(), ev.type, line);
+        changed = true;
+      }
+      const messageId = ev.type === "user.message" && !ev.agentId ? ev.data?.messageId : null;
+      if (typeof messageId === "string") {
+        rec.recentUserIds.push(messageId);
+        if (rec.recentUserIds.length > 50) rec.recentUserIds.shift();
+        if (this._markDelivered(id, messageId)) changed = true;
+      }
+    }
+    if (source === "tail" && rec.source !== "sidecar") rec.source = "tail";
+    if (changed) this._emit(id);
+    return changed;
+  }
+
+  _markDelivered(sessionId, messageId) {
+    const rows = this.q.openBySentId.all(sessionId, messageId);
+    for (const r of rows) this.q.setStatus.run("delivered", Date.now(), null, null, r.id);
+    return rows.length > 0;
+  }
+
+  activity(id, limit = 50) {
+    return this.q.activity.all(id, Math.max(1, Math.min(limit, 300)));
+  }
+
+  createMessage(sessionId, kind, text, mode) {
+    const id = crypto.randomUUID();
+    const now = Date.now();
+    this.q.insertMsg.run(id, sessionId, kind, text ?? null, mode ?? null, now, now);
+    this.ensure(sessionId);
+    this._emit(sessionId);
+    this._wake(sessionId);
+    return this.messageView(this.q.getMsg.get(id));
+  }
+
+  claim(sessionId, claimant) {
+    const rows = this.q.claim.all(claimant, Date.now(), sessionId);
+    if (!rows.length) return [];
+    this._emit(sessionId);
+    return rows
+      .sort((a, b) => a.created_at - b.created_at)
+      .map((r) => ({ id: r.id, sessionId: r.session_id, kind: r.kind, text: r.text, mode: r.mode, createdAt: r.created_at }));
+  }
+
+  ack(id, body = {}) {
+    const m = this.q.getMsg.get(id);
+    if (!m) return null;
+    const now = Date.now();
+    const sentId = typeof body.sentMessageId === "string" ? body.sentMessageId.slice(0, 200) : null;
+    const error = typeof body.error === "string" ? body.error.slice(0, 500) : null;
+    if (body.phase === "accepted" && (m.status === "claimed" || m.status === "unconfirmed")) {
+      const alreadySeen = sentId && this.sessions.get(m.session_id)?.recentUserIds.includes(sentId);
+      this.q.setStatus.run(alreadySeen ? "delivered" : "accepted", now, sentId, null, id);
+    } else if (body.phase === "delivered" && OPEN.has(m.status)) {
+      this.q.setStatus.run("delivered", now, sentId, null, id);
+    } else if (body.phase === "failed" && OPEN.has(m.status)) {
+      this.q.setStatus.run("failed", now, null, error || "failed", id);
+    } else {
+      return this.messageView(m);
+    }
+    this._emit(m.session_id);
+    return this.messageView(this.q.getMsg.get(id));
+  }
+
+  cancel(id) {
+    const m = this.q.getMsg.get(id);
+    if (!m) return null;
+    if (m.status !== "pending") return { conflict: true, message: this.messageView(m) };
+    this.q.setStatus.run("cancelled", Date.now(), null, null, id);
+    this._emit(m.session_id);
+    return { message: this.messageView(this.q.getMsg.get(id)) };
+  }
+
+  recentMessages(sessionId, limit = 5) {
+    return this.q.recentMsgs.all(sessionId, limit).map((r) => this.messageView(r));
+  }
+
+  /** An identical prompt still in flight to this session (used to de-duplicate curator refreshes). */
+  openPrompt(sessionId, text, withinMs) {
+    return this.messageView(this.q.openPromptLike.get(sessionId, text, Date.now() - withinMs));
+  }
+
+  getSetting(key, fallback = null) {
+    return this.settings.has(key) ? this.settings.get(key) : fallback;
+  }
+
+  setSetting(key, value) {
+    if (value === null || value === undefined) {
+      this.settings.delete(key);
+      this.q.deleteSetting.run(key);
+    } else {
+      this.settings.set(key, value);
+      this.q.setSetting.run(key, JSON.stringify(value));
+    }
+  }
+
+  /** Merges a patch into the user's override for an item key; `{ reset: true }` clears it. */
+  setOverride(key, patch = {}) {
+    const next = patch.reset === true ? {} : { ...(this.overrides[key] || {}) };
+    if (patch.reset !== true) {
+      for (const flag of ["pinned", "hidden", "done"]) {
+        if (typeof patch[flag] !== "boolean") continue;
+        if (patch[flag]) next[flag] = true;
+        else delete next[flag];
+        if (flag === "done") {
+          if (patch.done) next.doneAt = new Date().toISOString();
+          else delete next.doneAt;
+        }
+      }
+      if (patch.title === null || (typeof patch.title === "string" && !patch.title.trim())) delete next.title;
+      else if (typeof patch.title === "string") next.title = patch.title.trim().slice(0, 200);
+    }
+    if (Object.keys(next).length) {
+      this.overrides[key] = next;
+      this.q.setOverride.run(key, JSON.stringify(next), Date.now());
+    } else {
+      delete this.overrides[key];
+      this.q.deleteOverride.run(key);
+    }
+    return next;
+  }
+
+  messageView(r) {
+    return r && {
+      id: r.id,
+      sessionId: r.session_id,
+      kind: r.kind,
+      text: r.text,
+      mode: r.mode,
+      status: r.status,
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+      error: r.error ?? null,
+    };
+  }
+
+  addWaiter(sessionId, fn) {
+    let set = this.waiters.get(sessionId);
+    if (!set) this.waiters.set(sessionId, (set = new Set()));
+    set.add(fn);
+    return () => {
+      set.delete(fn);
+      if (!set.size) this.waiters.delete(sessionId);
+    };
+  }
+
+  _wake(sessionId) {
+    const set = this.waiters.get(sessionId);
+    if (set) for (const fn of [...set]) fn();
+  }
+
+  setFlags(id, body = {}) {
+    const rec = this.ensure(id);
+    if (body.ack === true) rec.flags.ackAt = new Date().toISOString();
+    if (typeof body.pinned === "boolean") rec.flags.pinned = body.pinned;
+    if (body.snoozeMinutes === null || body.snoozeMinutes === 0) delete rec.flags.snoozeUntil;
+    else if (Number.isFinite(body.snoozeMinutes) && body.snoozeMinutes > 0) {
+      rec.flags.snoozeUntil = new Date(Date.now() + Math.min(body.snoozeMinutes, 7 * 24 * 60) * 60_000).toISOString();
+    }
+    this._emit(id);
+    return rec.flags;
+  }
+
+  /** Time-based outbox transitions. */
+  sweep(now = Date.now()) {
+    const touched = new Set();
+    for (const r of this.q.expirePrompts.all(now, now - PROMPT_TTL_MS)) touched.add(r.session_id);
+    for (const r of this.q.expireAborts.all(now, now - ABORT_TTL_MS)) touched.add(r.session_id);
+    for (const r of this.q.staleClaims.all(now, now - CLAIM_TIMEOUT_MS)) touched.add(r.session_id);
+    for (const id of touched) this._emit(id);
+  }
+
+  persist() {
+    if (!this.dirty.size) return;
+    const ids = [...this.dirty];
+    this.dirty.clear();
+    this.db.exec("BEGIN");
+    try {
+      for (const id of ids) {
+        const rec = this.sessions.get(id);
+        if (!rec) continue;
+        this.q.upsertSession.run(
+          id,
+          JSON.stringify(rec.state),
+          rec.sidecar ? JSON.stringify(rec.sidecar) : null,
+          rec.source,
+          JSON.stringify(rec.flags || {}),
+          Date.now(),
+        );
+      }
+      this.db.exec("COMMIT");
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      for (const id of ids) this.dirty.add(id);
+      throw err;
+    }
+  }
+
+  pruneActivity() {
+    this.q.pruneActivity.run(ACTIVITY_KEEP);
+  }
+
+  close() {
+    try {
+      this.persist();
+    } finally {
+      this.db.close();
+    }
+  }
+}
