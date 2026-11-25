@@ -9,6 +9,9 @@ const PROMPT_TTL_MS = 24 * 3600_000;
 const ABORT_TTL_MS = 60_000;
 // An answer is only meaningful while its question is still open.
 const ANSWER_TTL_MS = 10 * 60_000;
+// A scheduled trigger for Atlas that nobody picked up soon is dropped: the schedule never builds a backlog.
+const TRIGGER_TTL_MS = 10 * 60_000;
+const TRIGGER_OPEN_MS = 30 * 60_000;
 const CLAIM_TIMEOUT_MS = 60_000;
 const OPEN = new Set(["claimed", "accepted", "unconfirmed"]);
 
@@ -128,6 +131,10 @@ export class Store {
         "UPDATE outbox SET status = 'expired', updated_at = ? WHERE status = 'pending' AND kind = 'prompt' AND created_at < ? RETURNING session_id"),
       expireAborts: this.db.prepare(
         "UPDATE outbox SET status = 'expired', updated_at = ? WHERE status = 'pending' AND kind = 'abort' AND created_at < ? RETURNING session_id"),
+      expireTriggers: this.db.prepare(
+        "UPDATE outbox SET status = 'expired', updated_at = ? WHERE status = 'pending' AND kind = 'trigger' AND created_at < ? RETURNING session_id"),
+      openTrigger: this.db.prepare(
+        "SELECT * FROM outbox WHERE session_id = ? AND kind = 'trigger' AND status IN ('pending', 'claimed', 'accepted', 'unconfirmed') AND created_at > ? LIMIT 1"),
       staleClaims: this.db.prepare(`
         UPDATE outbox SET status = 'unconfirmed', updated_at = ?,
           error = 'sidecar claimed the message but never confirmed it; not retried automatically'
@@ -373,6 +380,11 @@ export class Store {
     return this.messageView(this.q.openPromptLike.get(sessionId, text, Date.now() - withinMs));
   }
 
+  /** A trigger to this session that hasn't been seen through yet (Atlas gets one at a time). */
+  openTrigger(sessionId) {
+    return this.messageView(this.q.openTrigger.get(sessionId, Date.now() - TRIGGER_OPEN_MS));
+  }
+
   getSetting(key, fallback = null) {
     return this.settings.has(key) ? this.settings.get(key) : fallback;
   }
@@ -463,6 +475,7 @@ export class Store {
     const touched = new Set();
     for (const r of this.q.expirePrompts.all(now, now - PROMPT_TTL_MS)) touched.add(r.session_id);
     for (const r of this.q.expireAborts.all(now, now - ABORT_TTL_MS)) touched.add(r.session_id);
+    for (const r of this.q.expireTriggers.all(now, now - TRIGGER_TTL_MS)) touched.add(r.session_id);
     for (const r of this.q.expireAnswers.all(now, now - ANSWER_TTL_MS)) touched.add(r.session_id);
     for (const r of this.q.staleClaims.all(now, now - CLAIM_TIMEOUT_MS)) touched.add(r.session_id);
     for (const id of touched) this._emit(id);

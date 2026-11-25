@@ -9,7 +9,9 @@ Everything runs on `127.0.0.1`. Nothing leaves your machine.
 
 ## Pages
 
-- **Your AI team** (the start page) has three parts:
+- **Today** (the start page, `#/`) is your day: what matters, who's on it, and how it went. See
+  [Today](#today-priorities-atlas-nudges-diary) below.
+- **Your AI team** (`#/team`) has three parts:
   - A **scope** control: **Today** (agents you prompted today, the default), **This week** (in the
     last 7 days), **Flagged** and **All** (everything active within the cutoff, plus flags). It
     applies to the agent row, the pipeline and the counts. Anything that needs you but falls
@@ -43,12 +45,78 @@ Everything runs on `127.0.0.1`. Nothing leaves your machine.
 - **Schedule** lists the runs due in the next 24 hours, later runs, **stalled** automations
   (overdue but not started), and paused ones.
 - **Usage** shows tokens per agent per day for the last 7 days.
-- **Settings** sets the orchestrator, the curator, the cutoff and the theme, lists hidden and
-  flagged items, and shows hub status.
+- **Weekly review** (`#/week`, or `#/week/<monday>` for an earlier week): planned versus done,
+  what slipped, what couldn't be done, where agent effort went, and next week's focus goals.
+- **Settings** sets the orchestrator, the curator, Atlas and its schedule, the planning times and
+  notifications, the cutoff and the theme, lists hidden and flagged items, and shows hub status.
 - **Ask anything** (`Ctrl+K` or `⌘K`) searches agents and tasks. **Enter** sends your text to the
   orchestrator ("Atlas") as a message, and shows its reply inline.
-- **The bell** lists everything that needs you. A red **Hub offline** banner appears if the hub
-  stops.
+- **The bell** lists everything that needs you, and today's nudges. A red **Hub offline** banner
+  appears if the hub stops.
+
+## Today: priorities, Atlas, nudges, diary
+
+Everything here lives in `hub.db` on your machine.
+
+**Atlas plans the day.** Atlas is the session that plans with you (Settings, **Atlas**; by default
+the curator's session).
+- **The draft:** each weekday at 8:00 (configurable) the hub wakes Atlas, which writes today's
+  plan: a one-line summary, 3 to 5 priorities with a why and a proposed owner (you, an agent, or a
+  new agent), and items it suggests pushing to later. It can add a **Your day** block: today's
+  meetings and the asks waiting on you (flagged email, Teams mentions), which it reads through
+  WorkIQ. The block stays in `hub.db` and is never logged.
+- **Your changes:** the plan shows as **Proposed by Atlas**. Change, remove or add anything, then
+  **Accept plan**. What you changed by hand (wording, "mine", links, order, removals) stays when
+  Atlas revises the plan.
+- **Agents still need your click:** Atlas's proposed owners show as suggestion chips, so linking
+  an agent or starting a new one is still your click.
+- **When Atlas is offline**, the page says so with **Open in Copilot**, and you plan by hand:
+  type priorities and press **Enter**, then **Start my day**.
+
+**Directions.** Type into **Tell Atlas what to change…**, for example "I'm out after 3, move the
+doc to tomorrow".
+- **Delivery:** it goes to Atlas as a normal message from you, with a header naming the direction
+  and the plan revision it applies to.
+- **The reply:** the page shows **Updating…** until Atlas writes a new revision answering it. Then
+  it shows Atlas's one-line change, with **Undo** to go back to the previous revision.
+- **Atlas offline:** the page says it'll pick the direction up when it's next running.
+- **History and midday suggestions:** **Plan history** lists every revision of the day. A
+  revision Atlas sends without being asked after the day started, such as its midday re-plan,
+  waits for **Apply**.
+
+**Through the day.** Each priority shows:
+- an owner chip: **You**, the agent, or **Assign**;
+- live status from its linked agents or cards, such as working, needs you or has a result;
+- suggestion chips from the hub, the curator or Atlas, which you accept or dismiss.
+
+Its **⋯** menu links an agent or task, gives it to an agent (New task, prefilled, which links
+whoever takes it), marks it yours, pushes it to tomorrow or next week, flags **Can't do it** with a
+reason (blocked, needs someone else, no time; then push it or keep it flagged), drops, reorders or
+deletes it. Unfinished and pushed items wait as **carry-overs** on the next planned day: **Keep**
+copies them in and counts a slip.
+
+**Evening.** At wrap-up, **Finish day** moves what's left to tomorrow or next week, or drops it.
+The **work diary** is drafted from the day (priorities with reasons, finished agent work and PRs,
+sessions you prompted, blockers), first by the hub and then by Atlas. Edit it inline; your text
+wins.
+
+**Friday.** At 4:00 PM (configurable) the **weekly review** is ready. It shows:
+- planned versus done;
+- items that slipped twice or more;
+- what couldn't be done;
+- tasks, PRs and tokens per agent;
+- a draft by the hub or Atlas.
+
+Edit it and **Accept**: its 3 focus goals show on each morning's plan next week.
+
+**Nudges** come as Windows notifications (through PowerShell, no extra install) and in the bell.
+- **Times:** **Plan your day** at 9:00 (or **Your plan for today is ready** when Atlas drafted
+  one), a 2:00 PM check-in on priorities nobody has touched, a 5:30 PM wrap-up, the weekly
+  review, and once per request when a linked agent needs you.
+- **Quiet:** no daily nudges on weekends, **Mute today**, and nothing between 9 PM and 7 AM. A
+  nudge missed while the hub was down comes once when it's back, the same day.
+- **Signing in:** clicking a notification opens the dashboard in your default browser. It never
+  carries the token, so that browser may need a one-time sign-in (`npm run url`).
 
 ## How it works
 
@@ -317,15 +385,21 @@ Returns a compact snapshot for an LLM. Fields are snake_case, and timestamps are
 ```jsonc
 {
   "generated_at": "2026-11-24T00:10:00.000Z",
-  "hub": { "version": "0.4.0", "item_cutoff_days": 3 },
+  "hub": { "version": "0.5.0", "item_cutoff_days": 3 },
   "curator": { "curator_session_id": "…", "overlay_generated_at": "…" | null, "overlay_received_at": "…" | null },
   "orchestrator_session_id": "…" | null,
+  "planner_session_id": "…" | null,         // Atlas: planner_session_id, else the curator (0.5)
   "allowed": {
     "icons": ["briefcase", "chart", "megaphone", "building", "people", "scale", "code", "bug", "sparkle", "robot", "book",
               "shield", "calendar", "mail", "search", "rocket", "flask", "database", "clock", "repeat", "chat", "globe"],
     "colors": ["green", "purple", "orange", "slate", "blue", "yellow", "pink", "teal", "red", "indigo"],
-    "note_action_types": ["message", "open_task", "open_url", "dismiss"]
+    "note_action_types": ["message", "open_task", "open_url", "dismiss"],
+    "suggestion_types": ["agent", "task", "start_agent", "only_you"],
+    "cant_reasons": ["blocked", "someone_else", "no_time"]
   },
+  "today": { … },                           // the user's day (0.5): see "Atlas and the day" below
+  "due": { … },                             // what to write now
+  "week": { … },                            // only while a weekly review is due
   "agents": [{
     "key": "project:6f1c2b9e-…",            // stable id; reuse it to overlay this agent
     "kind": "project" | "automation" | "workflow" | "other" | "curated",
@@ -430,17 +504,167 @@ until those ids appear.
 The dashboard's **Refresh** button calls this. It queues one ordinary user message,
 `Refresh the Agent Hub agents and tasks (requested from the dashboard).`, to `curator_session_id`.
 The message is deduplicated for 15 minutes. The response is
-`{ "ok": true, "deduplicated": bool, "message": {…} }`, or `409` when no curator is set. The hub
-never sends this by itself.
+`{ "ok": true, "deduplicated": bool, "message": {…} }`, or `409` when no curator is set. Starting
+the day, and adding or rewording a priority after that, sends the same message if a priority still
+waits for a match: the user's action, not the hub's.
+
+### Atlas and the day (0.5)
+
+Atlas plans the user's day; the curator matches priorities, drafts the diary and the weekly review.
+Until `planner_session_id` is set, both are the curator's session. They read the same context and
+write through the endpoints below.
+
+**Context: `today`**
+
+```jsonc
+"today": {
+  "date": "2026-11-24", "weekday": "Tuesday", "started": false, "finished": false, "muted": false,
+  "priorities": [{
+    "id": "<uuid>", "text": "Ship the export", "why": "Due today" | null, "origin": "atlas" | "you",
+    "status": "open" | "done" | "pushed" | "dropped" | "blocked",
+    "mine": false, "links": [{ "agent_key": "…" } | { "task_id": "…" }], "live_status": "working" | … | null,
+    "user_set": ["text", "mine", "links"],     // changed by the user: revisions leave these alone
+    "cant": { "reason": "no_time", "note": "…" } | null, "pushed_to": "2026-11-25" | null,
+    "slips": 0, "carried": false, "position": 1,
+    "suggestions": [{ "type": "agent", "agent_key": "…", "reason": "…", "source": "curator" | "atlas" | "hub" }],
+    "dismissed": ["agent:…"], "created_at": "…", "updated_at": "…", "matched_at": "…" | null
+  }],
+  "carryovers": [{ "id": "…", "text": "…", "from_date": "…", "status": "open" | "pushed" | "blocked", "pushed_to": "…" | null, "cant": {…} | null, "slips": 0 }],
+  "removed": ["<priority id>"],              // the user deleted these today: don't propose them again
+  "plan": {
+    "revision": 2,                            // the applied revision; write your next one against it
+    "accepted": true,                         // the user accepted the day (started it)
+    "summary": "…" | null,
+    "deferrals": [{ "priority_id": "…", "to": "tomorrow", "reason": "…" }],
+    "pending_revision": 3 | null,             // offered after the day started, waiting for the user's Apply
+    "history": [{ "revision": 1, "at": "…", "kind": "draft" | "reply" | "midday", "state": "applied" | "pending" | "dismissed" | "undone" | "superseded", "changes": "…" | null, "in_reply_to": "…" | null }]
+  },
+  "directions": [{ "id": "<uuid>", "text": "Move the doc to tomorrow", "at": "…", "status": "queued" | "sent" | "delivered" | "applied" | "failed", "revision": 1, "applied_revision": 2 | null }],
+  "day": {                                  // filled by Atlas (WorkIQ: calendar, flagged mail, Teams mentions); kept in hub.db only, never logged
+    "summary": "…" | null,
+    "meetings": [{ "start": "10:00", "end": "10:30" | null, "title": "Standup" }],
+    "asks": [{ "source": "email" | "teams", "from": "Robin Sample", "summary": "Can you review the rollout plan?", "link": "https://…" | null }],
+    "notes": "…" | null
+  } | null,
+  "inputs": {                                 // what to weigh when planning
+    "needs_you": [{ "item_id": "…", "agent_key": "…", "task_id": "…", "type": "question", "text": "…", "since": "…" }],
+    "unreviewed": [ …same shape, results and PRs… ],
+    "in_flight": [{ "task_id": "…", "agent_key": "…", "title": "…", "one_liner": "…", "progress_pct": 40 }],
+    "queued_runs": [{ "task_id": "…", "agent_key": "…", "title": "…", "starts_at": "…" }],
+    "flagged": [{ "kind": "agent", "agent_key": "…", "name": "…" } | { "kind": "task", "task_id": "…", "agent_key": "…", "title": "…" }]
+  },
+  "diary": { "source": "hub" | "curator" | "you", "markdown": "…", "drafted_at": "…" | null, "edited_at": "…" | null, "finished_at": "…" | null },
+  "focus_goals": ["…"]                        // accepted in last week's review
+}
+```
+
+**Context: `due` and `week`**
+
+```jsonc
+"due": {
+  "plan": "2026-11-24" | null,           // no plan yet today, from the plan time (8:00)
+  "midday": "2026-11-24" | null,         // the day started, half an hour before the check-in, no midday revision yet
+  "directions": ["<direction id>"],      // the user's directions with no revision answering them yet
+  "matches": ["<priority id>"],          // open, unlinked, not the user's own, and not looked at since they last changed
+  "diary": "2026-11-24" | null,          // from half an hour before wrap-up, until the user writes their own
+  "weekly_review": "2026-11-23" | null   // the week's Monday: from half an hour before the review time, until drafted
+},
+"week": {                                // only while due.weekly_review is set
+  "start": "2026-11-23",
+  "days": [{ "date": "…", "priorities": [{ "id", "text", "status", "mine", "links", "cant", "pushed_to", "slips", "carried" }], "diary": "…" | null }],
+  "summary": { "planned": 13, "done": 10, "slipped": [{ "text", "slips", "status" }], "blocked": [{ "text", "day", "reason", "note", "days" }], "effort": [{ "agentKey", "name", "tasks", "prs", "tokens" }] },
+  "review": { "markdown": "…", "source": "hub" | "curator" | "you", "focus_goals": ["…"], "accepted_at": "…" | null }
+}
+```
+
+**`PUT /api/plan/draft`** (Atlas): writes a revision of the day's plan.
+
+```jsonc
+{
+  "date": "2026-11-24",                  // optional: today (or a later day)
+  "revision": 1,                          // required: today.plan.revision as you read it; anything else is 409
+  "in_reply_to": "<direction id>",        // when answering the user's direction
+  "kind": "midday",                       // optional: "draft" (default) or "midday"
+  "changes": "Moved the doc to tomorrow", // required with in_reply_to or revision > 0: one line, ≤ 200
+  "summary": "A focused day: ship the export, then writing", // optional, ≤ 200
+  "priorities": [{                        // at most 7; 3 to 5 is the aim
+    "id": "<priority id>",                // keep, reword or reorder an existing priority, or carry in a carry-over; omit for a new one
+    "title": "Ship the export",           // required, ≤ 200
+    "why": "Due today",                   // optional, ≤ 200
+    "owner": "you" | "new_agent" | "<agent key>",   // optional
+    "agent_keys": ["…"], "task_ids": ["…"],         // optional extra links to suggest, ≤ 8 each
+    "new_agent_name": "UI helper"         // optional, with owner "new_agent"
+  }],
+  "deferrals": [{ "priority_id": "…", "to": "tomorrow" | "next_week" | "2026-11-30", "reason": "…" }],   // ≤ 10
+  "day": {                                // optional; null clears it. At most 20 meetings and 20 asks
+    "summary": "…", "notes": "…",
+    "meetings": [{ "start": "10:00", "end": "10:30", "title": "Standup" }],
+    "asks": [{ "source": "email" | "teams", "from": "…", "summary": "one line", "link": "https://…" }]   // link optional, https only
+  }
+}
+```
+
+- **When it applies:** before the user accepts the day, and whenever it answers a direction, the
+  revision is applied at once. Otherwise it waits for the user's **Apply**
+  (`state: "pending"`), and a newer revision replaces a pending one.
+- **What survives a revision:**
+  - The user's wording, "mine" and links stay. Their order stays once they've reordered.
+  - Priorities the user removed aren't added back.
+  - The user's own priorities stay.
+  - Your untouched proposals that a revision no longer lists are withdrawn, unless the revision
+    suggests deferring them: those stay until the user moves them.
+- **Owners and links are suggestions:** they show as chips, and only the user links an agent or
+  starts one.
+- **The response** is `{ "ok": true, "date", "revision", "state": "applied" | "pending",
+  "kind", "unknown_agent_keys": [], "unknown_task_ids": [], "unknown_priority_ids": [] }`.
+  Unknown ids are dropped, not fatal.
+
+**Other writes**
+
+| Endpoint | What it does |
+| --- | --- |
+| `PUT /api/plan/day` `{ date?, day }` | Sets or clears (`null`) the **Your day** block on its own. |
+| `PUT /api/curator/priority-matches` `{ date?, matches: [{ priority_id, suggestions: [{ type, agent_key? \| task_id?, agent_name?, reason? }] }] }` | Link suggestions (at most 4 per priority) for priorities in `due.matches`. Each listed priority's suggestions replace its earlier ones. Reports `unknown_priority_ids`, `unknown_agent_keys` and `unknown_task_ids`. |
+| `PUT /api/curator/diary-draft` `{ date, markdown }` | The day's diary draft (Markdown, ≤ 20,000 characters). Never a future day. |
+| `PUT /api/curator/weekly-review-draft` `{ week, markdown, focus_goals? }` | The week's review draft. `week` is its Monday; `focus_goals` has at most 5 strings, 3 is the aim. |
+| `POST /api/atlas/check/{id}` `{ meetings? }` | Atlas's answer to a **Check** (see below); the WorkIQ check sends only a meeting count. |
+
+### Atlas's schedule
+
+The hub schedules Atlas itself: it wakes Atlas's session for the jobs below. This is the one
+exception to "the hub never messages a session by itself".
+- **What it sends:** fixed texts only, and only to the planner session.
+- **How it's marked:** each one is an automation turn, `source: "automation-agent-hub"`, which
+  carries no human authority and never counts as the user's prompt.
+- **Delivery:** at most one at a time, only through a sidecar 0.5 or later (older ones can't set
+  the source), and never with the kill switch on. Every send is logged.
+
+| Job | When (weekdays, configurable) | Text starts with |
+| --- | --- | --- |
+| `plan` | From the plan draft time (8:00) until half an hour before the check-in, if there's no plan yet and the day hasn't started | `[Agent Hub schedule: plan, <date>] Draft today's plan…` |
+| `midday` | Half an hour before the check-in, if the day started and something's open | `[Agent Hub schedule: midday, <date>] Midday re-plan…` |
+| `diary` | Half an hour before wrap-up | `[Agent Hub schedule: diary, <date>] Draft today's work diary…` |
+| `weekly` | Half an hour before the weekly review time, on its day | `[Agent Hub schedule: weekly, <date>] Draft this week's review…` |
+| `curate` | Every 30 minutes from 8:00 to 18:00, only if sessions other than Atlas's changed since its last overlay | `[Agent Hub schedule: curate, <date>] Curation pass…` |
+| `check` | When you press **Check Atlas** in Settings | `[Agent Hub schedule: check, <date>] Agent Hub automation check…`, asking for one shell call to `POST /api/atlas/check/<id>` |
+| `check_workiq` | When you press **Check WorkIQ** in Settings | `[Agent Hub schedule: check_workiq, <date>] Agent Hub automation check (WorkIQ)…`: one read-only WorkIQ call for today's meetings, then the same shell call with `{ "meetings": <count> }` (only the count reaches the hub) |
+
+- **When Atlas isn't running,** a job is marked missed, not queued.
+  - At plan time, the page shows **Atlas is offline** with **Open in Copilot**.
+  - A notification says **Open Atlas to plan your day**.
+- **Windows:** a job whose window passed while the hub was down is skipped. A message nobody
+  picks up within 10 minutes expires. Nothing runs between 9 PM and 7 AM.
+- **Settings:** the **Atlas** card shows the recent jobs and turns the schedule off.
 
 ### Settings: `GET /api/settings` and `PUT /api/settings`
 
 ```jsonc
-{ "curator_session_id": "…" | null, "orchestrator_session_id": "…" | null, "orchestrator_name": "Atlas", "item_cutoff_days": 3 }
+{ "curator_session_id": "…" | null, "planner_session_id": "…" | null, "orchestrator_session_id": "…" | null, "orchestrator_name": "Atlas", "item_cutoff_days": 3 }
 ```
 
 - **Partial updates:** `PUT` accepts any subset of these fields.
 - **Clearing values:** `null` clears a session id, or resets the name or cutoff to its default.
+  With no `planner_session_id`, Atlas is the curator's session.
 - **Cutoff range:** `item_cutoff_days` must be from 0.25 to 90.
 - **Command line:** `npm run curator -- <id>` and `npm run orchestrator -- <id>` do the same.
 - **Removed endpoint:** `PUT /api/items` (0.2) returns `410 Gone`.
@@ -453,7 +677,7 @@ The browser uses these with its cookie. Scripts can use the bearer token instead
 
 | Endpoint | What it does |
 | --- | --- |
-| `GET /api/state`, `GET /api/stream` (SSE `state` event) | The whole page model: `{ hub, settings, orchestrator, curator, sessions, model: { agents, tasks, review, scopes, schedule, usage, counts } }`. `scopes.today`, `week`, `flagged` and `all` each list `agents` (keys), `tasks` (card ids) and `moreNeeds`. |
+| `GET /api/state`, `GET /api/stream` (SSE `state` event) | The whole page model: `{ hub, settings, orchestrator, curator, sessions, model: { agents, tasks, review, scopes, schedule, usage, counts }, planner, atlas }`. `scopes.today`, `week`, `flagged` and `all` each list `agents` (keys), `tasks` (card ids) and `moreNeeds`. `planner` is the Today page (priorities, Atlas's plan, carry-overs, diary, week, nudges, settings); `atlas` is Atlas's session, whether it runs and can take the schedule, and its recent jobs. |
 | `POST /api/sessions/{id}/messages` `{ text, mode: "immediate" \| "enqueue" }` | **Steer now** or **Queue** |
 | `POST /api/sessions/{id}/abort` | **Stop** the current turn (live sessions only) |
 | `POST /api/open-in-copilot` `{ session_id }` | **Open in Copilot**: the hub opens `ghapp://sessions/<id>` with the OS handler for the scheme. `400` unless `session_id` is a UUID, `404` unless the hub knows the session, `502` if the handler couldn't be started. |
@@ -493,6 +717,24 @@ The `response` shape depends on `kind`:
 | `plan` | `{ approved, selectedAction?, feedback? }`. `feedback` is required when `approved` is false. |
 | `elicitation` | `{ action: "accept" \| "decline" \| "cancel", content? }` |
 
+**Today and Atlas**
+
+| Endpoint | What it does |
+| --- | --- |
+| `GET /api/planner`, `GET /api/planner/week?week=<monday>` | The Today page, or one week's review |
+| `POST /api/planner/priorities` `{ text, date?, mine?, agent_key? \| task_id? }` | Adds a priority |
+| `PATCH /api/planner/priorities/{id}` `{ text?, mine?, done? }`, `DELETE …/{id}` | Edits (your override) or deletes it |
+| `POST /api/planner/priorities/{id}/{action}` | `link` and `unlink` `{ agent_key \| task_id }`, `suggestion` `{ key, accept }`, `push` `{ to: tomorrow \| next_week \| <date> }`, `cant` `{ reason, note?, then: flag \| tomorrow \| next_week }`, `drop`, `reopen`, `keep` and `discard` (carry-overs) |
+| `POST /api/planner/reorder` `{ ids }`, `POST /api/planner/start`, `POST /api/planner/mute` `{ muted }` | Order, **Start my day** or **Accept plan**, **Mute today** |
+| `PUT /api/planner/diary` `{ markdown \| null }`, `POST /api/planner/finish` `{ decisions: [{ id, to }] }`, `POST /api/planner/reopen-day` | The diary, **Finish day** |
+| `PUT /api/planner/review` `{ week?, markdown?, focus_goals? }`, `POST /api/planner/review/accept`, `…/review/reopen` | The weekly review |
+| `GET`/`PUT /api/planner/settings` | Planning times, notifications and Atlas's schedule: `plan_at`, `checkin_at`, `wrapup_at`, `weekly_day`, `weekly_at`, `notifications`, `atlas_triggers`, `atlas_plan_at`, `work_from`, `work_until`, `curate_every` |
+| `POST /api/planner/nudges/read`, `POST /api/planner/notify-test` | Marks today's nudges read; sends a test notification |
+| `POST /api/plan/directions` `{ text }` | **Tell Atlas what to change**: a message from you to the planner session |
+| `POST /api/plan/revisions/{rev}/apply` \| `dismiss` \| `undo` | A pending revision, or undo the latest applied one |
+| `POST /api/plan/deferrals/{priority_id}/keep` | **Keep** on one of Atlas's deferrals |
+| `POST /api/atlas/check` `{ kind: "hub" \| "workiq" }` | **Check Atlas** or **Check WorkIQ** (see Atlas's schedule) |
+
 ## Stop, disable, uninstall
 
 | Goal | Command |
@@ -519,9 +761,13 @@ The `response` shape depends on `kind`:
   dashboard.
 - **Messages only on your request:** `session.send()` runs only for a message you sent from the
   dashboard to that exact session. That covers **Steer now**, **Queue**, **New task**, **Send
-  back**, **Ask anything**, a confirmed note action, and **Refresh** for the curator. Each message
-  is delivered at most once and never retried automatically. The hub never messages a session by
-  itself.
+  back**, **Ask anything**, a confirmed note action, plan directions, and **Refresh** for the
+  curator. Each message is delivered at most once and never retried automatically. The one
+  exception is [Atlas's schedule](#atlass-schedule): fixed texts to the planner session alone, sent
+  as automation turns (`source: "automation-agent-hub"`) that carry no human authority, through
+  0.5 sidecars only, one at a time, never with the kill switch on.
+- **Your day stays here:** priorities, diaries, reviews and nudges live in `hub.db`. Notifications
+  link to the dashboard without the token.
 - **Read-only app data:** the hub opens the app's `data.db` and session logs read-only, and never
   reads account credentials.
 - **Contained auto-start:** auto-start only runs the `server.mjs` recorded at install time (an
@@ -534,13 +780,15 @@ The `response` shape depends on `kind`:
 ## Develop
 
 ```powershell
-npm test        # reducer, model, prompts and scopes, Project cards, auth/Origin/Host checks, outbox, liveness, flags, answers, review, curator API
+npm test        # reducer, model, prompts and scopes, Project cards, auth/Origin/Host checks, outbox, liveness, flags, answers, review, curator API, planner, Atlas
 ```
 
 | Path | Purpose |
 | --- | --- |
 | `extension/extension.mjs` | The sidecar, a single self-contained file |
-| `hub/server.mjs` | HTTP API, SSE, session views, answers and the curator API |
+| `hub/server.mjs` | HTTP API, SSE, session views, answers, the curator API, the planner API and Atlas's schedule |
+| `hub/planner.mjs` | Priorities, carry-overs, Atlas's plan revisions and directions, the diary, the weekly review, nudges and the schedule's timing |
+| `hub/notify.mjs` | Windows notifications through PowerShell |
 | `hub/model.mjs` | Pure agent, task, review, schedule and usage builder |
 | `hub/reducer.mjs` | Pure event-to-session-state reducer |
 | `hub/store.mjs` | SQLite state, activity, outbox, reviews, settings and overrides |
@@ -589,3 +837,9 @@ npm test        # reducer, model, prompts and scopes, Project cards, auth/Origin
   link itself.
 - **Single local user.** There's one shared token per install, and cookies on `127.0.0.1` are
   shared across ports.
+- **Atlas needs to be running.** The hub only wakes a running planner session with a 0.5
+  sidecar; reload its extensions after upgrading. Automation turns carry no human authority, so
+  the runtime may ask you to approve a command in them, for example one that uses a credential.
+  **Check Atlas** tells you whether its calls to the hub go through.
+- **The weekly effort covers about 7 days.** Tokens and task activity for older weeks are sparse.
+- **Notifications are Windows only.** Elsewhere, nudges show in the bell.

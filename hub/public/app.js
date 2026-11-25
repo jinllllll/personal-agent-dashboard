@@ -1674,7 +1674,7 @@
 
   function pageSettings() {
     const st = S.settings;
-    const sessionSelect = (k, current) => {
+    const sessionSelect = (k, current, none = "None") => {
       const value = drafts.has(k) ? drafts.get(k) : current || "";
       const sel = h("select", {
         class: "input",
@@ -1683,7 +1683,7 @@
           drafts.set(k, e.target.value);
           e.target.blur();
         },
-      }, h("option", { value: "", selected: !value }, "None"),
+      }, h("option", { value: "", selected: !value }, none),
       S.sessions.map((x) => h("option", { value: x.id, selected: x.id === value }, `${cut(x.title, 70)}${x.live ? " · live" : ""}`)));
       if (value && !S.sessions.some((x) => x.id === value)) sel.append(h("option", { value, selected: true }, `${value.slice(0, 8)}… (not in view)`));
       return sel;
@@ -1730,6 +1730,7 @@
             disabled: !st.curator_session_id,
             onclick: (e) => act(e.currentTarget, () => api("POST", "/api/curator/refresh", {}), (r) => (r.deduplicated ? "A refresh is already queued" : "Refresh requested")),
           }, icon("refresh"), "Refresh now"))),
+      atlasSettingsCard(sessionSelect),
       plannerSettingsCard(),
       h("section", { class: "card pad" },
         h("h2", { class: "panel-title" }, "View"),
@@ -1767,6 +1768,65 @@
           row("Auto-start", S.hub.autostart ? "On: a sidecar restarts the hub when it's down" : "Off (run npm run install-extension to turn it on)"),
           row("Kill switch", S.hub.killSwitch ? "On: sidecars are inert (npm run enable)" : "Off (npm run disable turns it on)"),
           row("Copilot app data", S.hub.appDb?.ok ? "Readable (read-only)" : `Unavailable${S.hub.appDb?.error ? `: ${cut(S.hub.appDb.error, 80)}` : ""}`))));
+  }
+
+  function atlasSettingsCard(sessionSelect) {
+    const A = S.atlas;
+    const P = S.planner;
+    if (!A || !P) return null;
+    const s = P.settings;
+    const name = atlasName();
+    const KEYS = ["atlas_plan_at", "work_from", "work_until", "curate_every", "atlas_triggers"];
+    const val = (k) => (drafts.has(`atlas:${k}`) ? drafts.get(`atlas:${k}`) : s[k]);
+    const time = (k) => draftInput("input", `atlas:${k}`, { class: "input", type: "time", step: "300", value: s[k] });
+    const field = (label, ...kids) => h("label", { class: "ffield" }, h("span", { class: "flabel" }, label), ...kids);
+    const on = h("input", { type: "checkbox", checked: !!val("atlas_triggers"), onchange: (e) => drafts.set("atlas:atlas_triggers", e.target.checked) });
+    const save = async (btn) => {
+      const session = drafts.has("set:planner") ? drafts.get("set:planner") : S.settings.planner_session_id || "";
+      if (!(await act(btn, () => api("PUT", "/api/settings", { planner_session_id: session || null })))) return;
+      const body = Object.fromEntries(KEYS.map((k) => [k, val(k)]));
+      body.curate_every = Number(body.curate_every);
+      body.atlas_triggers = on.checked;
+      if (await act(btn, () => api("PUT", "/api/planner/settings", body), `${name}'s schedule saved`)) {
+        for (const k of KEYS) drafts.delete(`atlas:${k}`);
+        drafts.delete("set:planner");
+        rerender();
+      }
+    };
+    const status = !A.sessionId ? "No session: choose one here, or set the curator below."
+      : `${A.title ? cut(A.title, 48) : `${A.sessionId.slice(0, 8)}…`} · ${A.live ? "running" : "not running"} · sidecar ${A.sidecarVersion || "unknown"}`
+        + (A.canTrigger ? "" : ". The schedule needs sidecar 0.5: reload its extensions.");
+    const checkLine = (c, what) => !c ? null
+      : c.answeredAt ? `${what}: answered at ${clockOnly(c.answeredAt)}${c.answer && c.answer !== "ok" ? ` (${c.answer})` : ""}.`
+      : c.status === "sent" ? `${what}: sent at ${clockOnly(c.at)}, not answered yet. If it's waiting for your approval, that shows in the review queue.`
+      : `${what}: ${c.status}${c.reason ? `, ${c.reason}` : ""}.`;
+    const checks = [checkLine(A.check, "Last check"), checkLine(A.checkWorkiq, "Last WorkIQ check")].filter(Boolean);
+    const runCheck = (btn, kind) => act(btn, () => api("POST", "/api/atlas/check", { kind }), `Check sent to ${name}`);
+    return h("section", { class: "card pad" },
+      h("h2", { class: "panel-title" }, name),
+      h("p", { class: "sub" }, `${name} drafts your plan each morning, revises it when you give directions, and drafts the diary and the weekly review. `
+        + `The hub wakes it on this schedule with fixed messages marked as automations, which carry no authority of yours: only in this session, never at night or with the kill switch on. `
+        + `If ${name} isn't running, a job is missed, not queued.`),
+      h("div", { class: "form two" },
+        field("Session", sessionSelect("set:planner", S.settings.planner_session_id, "Same as the curator")),
+        h("div", { class: "ffield" }, h("span", { class: "flabel" }, "Status"), h("div", { class: "muted small" }, status)),
+        field("Draft the plan at", time("atlas_plan_at")),
+        field("Curation pass every (minutes)", draftInput("input", "atlas:curate_every", { class: "input", type: "number", min: "15", max: "240", step: "5", value: String(s.curate_every) })),
+        field("Working hours from", time("work_from")),
+        field("Working hours until", time("work_until"))),
+      h("label", { class: "check" }, on, h("span", {}, `Let the hub wake ${name} on this schedule`)),
+      h("p", { class: "muted small" }, `Also on the schedule: a midday re-plan, the diary and the weekly review, each half an hour before your check-in, wrap-up and review times. Curation runs only when sessions changed since its last pass.`),
+      h("div", { class: "row gap" },
+        h("button", { class: "btn primary", onclick: (e) => save(e.currentTarget) }, "Save"),
+        h("button", { class: "btn soft", disabled: !A.sessionId, title: `Sends ${name} one automation message whose shell call reports back to the hub`, onclick: (e) => runCheck(e.currentTarget, "hub") }, icon("bolt"), `Check ${name}`),
+        h("button", { class: "btn soft", disabled: !A.sessionId, title: `Also has ${name} make one read-only WorkIQ call for today's meetings`, onclick: (e) => runCheck(e.currentTarget, "workiq") }, icon("calendar"), "Check WorkIQ"),
+        A.sessionId ? openInCopilot(A.sessionId, "btn ghost", "Open in Copilot") : null),
+      checks.length ? h("p", { class: "muted small" }, checks.join(" ")) : null,
+      A.triggers.length ? h("div", { class: "list" }, h("div", { class: "label" }, "Recent schedule"),
+        A.triggers.slice(0, 8).map((t) => h("div", { class: "lrow" },
+          pill(t.status === "sent" ? "blue" : t.status === "missed" ? "orange" : "grey", TRIGGER_LABEL[t.kind] || t.kind),
+          h("span", { class: "grow" }, `${t.status}${t.reason ? `: ${t.reason}` : ""}${t.answeredAt ? ` · answered ${clockOnly(t.answeredAt)}` : ""}`),
+          h("span", { class: "muted small" }, timeLabel(t.at))))) : null);
   }
 
   function plannerSettingsCard() {
@@ -1814,7 +1874,7 @@
   // ---------- page: today (priorities, diary, nudges) ----------
 
   const CANT = [["blocked", "Blocked"], ["someone_else", "Needs someone else"], ["no_time", "No time"]];
-  const NUDGE_ICON = { plan: ["sun", "orange"], checkin: ["clock", "blue"], wrapup: ["moon", "indigo"], weekly: ["calendar", "green"], need: ["help", "purple"] };
+  const NUDGE_ICON = { plan: ["sun", "orange"], checkin: ["clock", "blue"], wrapup: ["moon", "indigo"], weekly: ["calendar", "green"], need: ["help", "purple"], atlas: ["sparkle", "orange"] };
   const PRIO_ORDER = { open: 0, done: 1, blocked: 2, pushed: 3, dropped: 4 };
   const LINK_STATUS = { review: "has a result for you", queued: "queued", done: "done", idle: "idle" };
   const WEEKDAY_NAMES = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
@@ -1850,29 +1910,173 @@
 
   function planCard(P) {
     const planning = P.phase === "plan";
+    const proposed = !!P.plan?.proposed;
     const rows = [...P.priorities].sort((a, b) => PRIO_ORDER[a.status] - PRIO_ORDER[b.status] || a.position - b.position);
     const c = P.counts;
     return h("section", { class: `card plan${planning ? " planning" : ""}` },
       planning
         ? h("div", { class: "plan-intro" },
           h("div", { class: "plan-date" }, icon("sun"), longDate(P.date)),
-          h("h2", { class: "plan-q" }, "What matters today?"),
-          h("p", { class: "plan-sub" }, "Add 3 to 5 priorities. The curator matches your agents to them, and you get a nudge when something stalls."))
+          h("h2", { class: "plan-q" }, proposed ? "Here's your day" : "What matters today?"),
+          h("p", { class: "plan-sub" }, proposed
+            ? `${atlasName()} drafted this plan. Change, remove or add anything, then accept it. Your changes stay when ${atlasName()} revises it.`
+            : "Add 3 to 5 priorities. The curator matches your agents to them, and you get a nudge when something stalls."))
         : h("div", { class: "plan-head" },
           h("div", { class: "grow" }, h("h2", { class: "panel-title" }, "Today's priorities"), h("div", { class: "sub" }, dayLine(c))),
           P.phase === "day" ? h("button", { class: "btn sm soft", onclick: () => openFinishDay(P) }, icon("moon"), "Finish day") : null),
+      atlasBar(P),
+      P.plan?.day ? dayBlockView(P.plan.day) : null,
       !planning && c.total ? h("div", { class: "plan-bar" }, bar((c.done / c.total) * 100, "green")) : null,
       P.focusGoals.length ? h("div", { class: "focus" }, h("span", { class: "focus-l" }, icon("target"), "This week's focus"), P.focusGoals.map((g) => h("span", { class: "goal" }, g))) : null,
       phaseCallout(P),
+      pendingCallout(P),
       rows.length ? h("div", { class: "prios" }, rows.map((p) => prioRow(p, P, rows))) : null,
+      deferralList(P),
       P.phase === "finished" ? null : addBox(P),
+      directionsBox(P),
       planning && P.priorities.length > 5 ? h("div", { class: "muted small plan-hint" }, "That's more than 5. A short list is easier to finish: push the rest to tomorrow from their ⋯ menu.") : null,
       P.carryovers.length ? carryBox(P) : null,
+      planHistory(P),
       planning ? h("div", { class: "plan-foot" },
-        h("span", { class: "muted small grow" }, P.priorities.length
-          ? "Starting your day asks the curator to match agents to these. Nothing is sent to your agents."
+        h("span", { class: "muted small grow" }, proposed
+          ? `Accepting starts your day. Linking agents and starting new ones still take your click.`
+          : P.priorities.length ? "Starting your day asks the curator to match agents to these. Nothing is sent to your agents."
           : "Your list is saved as you type. Start the day when it looks right."),
-        h("button", { class: "btn primary", disabled: !P.priorities.length, onclick: (e) => startDay(e.currentTarget) }, "Start my day", icon("forward"))) : null);
+        h("button", { class: "btn primary", disabled: !P.priorities.length, onclick: (e) => startDay(e.currentTarget) }, proposed ? "Accept plan" : "Start my day", icon("forward"))) : null);
+  }
+
+  // ---------- Atlas on the plan ----------
+
+  const atlasName = () => S.atlas?.name || orchName();
+  const REV_KIND = { draft: "Morning draft", reply: "After your direction", midday: "Midday suggestion" };
+  const REV_STATE = { applied: "applied", pending: "waiting for you", dismissed: "dismissed", undone: "undone", superseded: "replaced" };
+  const TRIGGER_LABEL = { plan: "Plan draft", midday: "Midday re-plan", diary: "Diary draft", weekly: "Weekly review", curate: "Curation", check: "Check", check_workiq: "WorkIQ check" };
+
+  /** Who planned the day: Atlas's proposal and summary, or where Atlas is with it (drafting, offline, not yet). */
+  function atlasBar(P) {
+    const A = S.atlas;
+    if (!A?.sessionId) return null;
+    const name = atlasName();
+    if (P.plan?.revision) {
+      return h("div", { class: "atlas-bar" },
+        h("span", { class: "atlas-badge" }, icon("sparkle"), P.plan.proposed ? `Proposed by ${name}` : `Planned with ${name}`, P.plan.at ? h("span", { class: "atlas-at" }, ` · ${clockOnly(P.plan.at)}`) : null),
+        P.plan.summary ? h("span", { class: "atlas-summary" }, P.plan.summary) : null);
+    }
+    if (P.phase !== "plan") return null;
+    const t = A.triggers.find((x) => x.kind === "plan" && x.day === P.date);
+    if (t?.status === "sent" && !t.stale && !["failed", "expired", "cancelled"].includes(t.messageStatus)) {
+      return h("div", { class: "atlas-bar" }, h("span", { class: "atlas-badge" }, h("i", { class: "spinner" }), `${name} is drafting your plan…`));
+    }
+    if (!A.live) {
+      return h("div", { class: "callout t-orange atlas-off" }, icon("moon"),
+        h("div", { class: "grow" }, h("b", {}, `${name} is offline. `), `It can't draft today's plan until it's running. Plan here yourself in the meantime.`),
+        openInCopilot(A.sessionId, "btn sm soft", "Open in Copilot"));
+    }
+    return h("div", { class: "atlas-bar" },
+      h("span", { class: "atlas-badge" }, icon("sparkle"), t?.status === "missed" ? `${name} wasn't running at ${hhmm(P.settings.atlas_plan_at)}, so there's no draft yet`
+        : P.plan?.planDue ? `No plan from ${name} yet today` : `${name} drafts your plan at ${hhmm(P.settings.atlas_plan_at)}`),
+      h("span", { class: "grow" }),
+      h("button", { class: "btn sm soft", onclick: (e) => sendDirection(e.currentTarget, "Please draft today's plan now.") }, "Ask it now"));
+  }
+
+  function dayBlockView(d) {
+    return h("div", { class: "dayblock" },
+      h("div", { class: "dayblock-row" },
+        h("span", { class: "dayblock-l" }, icon("calendar"), "Your day"),
+        d.summary ? h("span", { class: "dayblock-sum" }, d.summary) : null,
+        d.meetings?.length ? h("div", { class: "meetings" }, d.meetings.map((m) => h("span", { class: "meeting", title: m.end ? `${hhmm(m.start)} to ${hhmm(m.end)}` : null }, h("b", {}, hhmm(m.start)), m.title))) : null),
+      d.asks?.length ? h("div", { class: "asks" },
+        h("span", { class: "dayblock-l" }, icon("mail"), `Asks for you · ${d.asks.length}`),
+        d.asks.map((a) => h("div", { class: "ask-row" },
+          h("span", { class: `ask-src t-${a.source === "teams" ? "indigo" : "blue"}` }, icon(a.source === "teams" ? "chat" : "mail")),
+          h("span", { class: "ask-from" }, a.from),
+          h("span", { class: "grow ask-sum" }, a.summary),
+          a.link ? link(a.link, a.source === "teams" ? "Open in Teams" : "Open email") : null))) : null,
+      d.notes ? h("div", { class: "muted small dayblock-notes" }, d.notes) : null);
+  }
+
+  async function sendDirection(btn, text) {
+    const r = await act(btn, () => api("POST", "/api/plan/directions", { text }));
+    if (r) toast(r.live ? `Sent to ${atlasName()}.` : `${atlasName()} isn't running. It'll pick this up when it's next running.`);
+    return r;
+  }
+
+  /** "Tell Atlas what to change…", and what became of the last direction: updating, waiting for Atlas, or the change it made. */
+  function directionsBox(P) {
+    const A = S.atlas;
+    if (!A?.sessionId || P.phase === "finished") return null;
+    const name = atlasName();
+    const k = "plan:direction";
+    const input = draftInput("input", k, { class: "addbox-input", maxlength: "2000", placeholder: `Tell ${name} what to change…`, "aria-label": `Tell ${name} what to change` });
+    const send = async (btn) => {
+      const text = input.value.trim();
+      if (!text) return;
+      if (await sendDirection(btn, text)) {
+        drafts.delete(k);
+        input.value = "";
+      }
+    };
+    input.addEventListener("keydown", onEnter(() => send(null)));
+    const dirs = P.plan?.directions || [];
+    const last = dirs[dirs.length - 1];
+    const change = P.plan?.last;
+    let status = null;
+    if (last && ["queued", "sent", "delivered"].includes(last.status)) {
+      status = A.live
+        ? h("div", { class: "dir-status" }, h("i", { class: "spinner" }), h("span", { class: "grow" }, h("b", {}, "Updating… "), `${name} is revising the plan: “${cut(last.text, 90)}”`))
+        : h("div", { class: "dir-status t-orange" }, icon("clock"), h("span", { class: "grow" }, `${name} isn't running. It'll pick up “${cut(last.text, 70)}” when it's next running.`), openInCopilot(A.sessionId, "btn sm soft", "Open in Copilot"));
+    } else if (last?.status === "failed") {
+      status = h("div", { class: "dir-status t-red" }, icon("alert"), h("span", { class: "grow" }, `Couldn't send “${cut(last.text, 60)}”: ${last.error || "it failed"}.`));
+    }
+    return h("div", { class: "directions" },
+      h("label", { class: "addbox atlas-box" }, icon("sparkle"), input,
+        h("button", { class: "btn sm primary", onclick: (e) => send(e.currentTarget) }, icon("send"), "Send")),
+      status,
+      !status && change ? h("div", { class: "dir-change" }, icon("check"),
+        h("span", { class: "grow" }, h("b", {}, `${name} updated the plan`), change.changes ? `: ${change.changes}` : "", h("span", { class: "muted" }, ` · ${clockOnly(change.at)}`)),
+        h("button", { class: "btn sm ghost", onclick: (e) => act(e.currentTarget, () => api("POST", `/api/plan/revisions/${change.rev}/undo`, {}), "Undone: back to the previous plan") }, icon("undo"), "Undo")) : null);
+  }
+
+  /** A revision Atlas offered after the day started: nothing changes until the user applies it. */
+  function pendingCallout(P) {
+    const pd = P.plan?.pending;
+    if (!pd) return null;
+    const run = (btn, action, ok) => act(btn, () => api("POST", `/api/plan/revisions/${pd.rev}/${action}`, {}), ok);
+    return h("div", { class: "callout t-purple" }, icon("sparkle"),
+      h("div", { class: "grow" },
+        h("b", {}, `${atlasName()} suggests changes${pd.kind === "midday" ? " for the afternoon" : ""}: `), pd.changes || pd.summary || "a revised plan.",
+        pd.titles?.length ? h("div", { class: "muted small mt" }, pd.titles.join(" · ")) : null),
+      h("button", { class: "btn sm primary", onclick: (e) => run(e.currentTarget, "apply", "Plan updated") }, "Apply"),
+      h("button", { class: "btn sm ghost", onclick: (e) => run(e.currentTarget, "dismiss", "Dismissed") }, "Dismiss"));
+  }
+
+  function deferralList(P) {
+    const list = P.plan?.deferrals || [];
+    if (!list.length || P.phase === "finished") return null;
+    return h("div", { class: "deferrals" }, list.map((d) => h("div", { class: "deferral" }, icon("forward"),
+      h("div", { class: "grow" }, `${atlasName()} suggests moving `, h("b", {}, d.text), ` to ${inSentence(d.toLabel)}`, d.reason ? h("span", { class: "muted" }, `: ${d.reason}`) : null),
+      h("button", { class: "btn sm soft", onclick: (e) => prioPost(e.currentTarget, d.priorityId, "push", { to: d.toDate }, `Moved to ${inSentence(d.toLabel)}`) }, "Move it"),
+      h("button", { class: "btn sm ghost", onclick: (e) => act(e.currentTarget, () => api("POST", `/api/plan/deferrals/${enc(d.priorityId)}/keep`, {})) }, "Keep"))));
+  }
+
+  function planHistory(P) {
+    const hist = P.plan?.history || [];
+    if (hist.length < 2) return null;
+    const open = !!ui.planHistory;
+    return h("div", { class: "plan-history" },
+      h("button", {
+        class: "link-btn",
+        "aria-expanded": open ? "true" : "false",
+        onclick: () => {
+          ui.planHistory = !open;
+          rerender();
+        },
+      }, icon(open ? "arrowUp" : "arrowDown"), `Plan history · ${plural(hist.length, "revision")}`),
+      open ? h("div", { class: "hist" }, [...hist].reverse().map((r) => h("div", { class: `hist-row s-${r.state}` },
+        h("span", { class: "hist-rev" }, `#${r.rev}`),
+        h("span", { class: "muted small" }, clockOnly(r.at)),
+        h("span", { class: "grow" }, r.changes || r.summary || REV_KIND[r.kind] || r.kind),
+        h("span", { class: "tag" }, `${REV_KIND[r.kind] || r.kind} · ${REV_STATE[r.state] || r.state}`)))) : null);
   }
 
   function dayLine(c) {
@@ -1898,8 +2102,9 @@
   }
 
   async function startDay(btn) {
+    const proposed = !!S.planner?.plan?.proposed;
     const r = await act(btn, () => api("POST", "/api/planner/start", {}));
-    if (r) toast(r.curator === "asked" ? "Day started. The curator is matching agents to your priorities." : "Day started.");
+    if (r) toast(proposed ? "Plan accepted. Have a good day." : r.curator === "asked" ? "Day started. The curator is matching agents to your priorities." : "Day started.");
   }
 
   function prioRow(p, P, rows) {
@@ -1917,6 +2122,7 @@
       ui.editing === p.id ? prioEditor(p) : h("div", { class: "prio-text" },
         h("span", { class: open ? "prio-t editable" : "prio-t", title: open ? "Click to edit" : null, onclick: open ? () => editPrio(p) : null }, p.text),
         p.carried ? h("span", { class: "tag", title: `Carried over from an earlier day${p.slips > 1 ? `, ${p.slips} times` : ""}` }, p.slips > 1 ? `carried ×${p.slips}` : "carried over") : null),
+      p.why && ui.editing !== p.id ? h("div", { class: "prio-why" }, p.why) : null,
       prioLine(p),
       open ? suggestionChips(p) : null,
       open && p.live?.status === "working" && partway(p.live.progressPct) ? h("div", { class: "prio-bar" }, bar(p.live.progressPct, "blue")) : null),
@@ -1983,9 +2189,10 @@
 
   function suggestionChips(p) {
     if (!p.suggestions?.length) return null;
-    const byCurator = p.suggestions.some((s) => s.source === "curator");
+    const by = p.suggestions.some((s) => s.source === "atlas") ? `Suggested by ${atlasName()}`
+      : p.suggestions.some((s) => s.source === "curator") ? "Suggested by the curator" : "Suggested by the hub, from names that match";
     return h("div", { class: "suggs" },
-      h("span", { class: "suggs-l", title: byCurator ? "Suggested by the curator" : "Suggested by the hub, from names that match" }, icon("sparkle"), "Suggested"),
+      h("span", { class: "suggs-l", title: by }, icon("sparkle"), "Suggested"),
       p.suggestions.map((s) => h("span", { class: "sugg", title: s.reason || null },
         s.type === "agent" || s.type === "task" ? avatar({ icon: s.icon, color: s.color }, "xs") : h("span", { class: "sugg-ic" }, icon(s.type === "only_you" ? "user" : "plus")),
         h("span", { class: "sugg-name" }, s.type === "task" ? cut(s.name, 46) : s.name),

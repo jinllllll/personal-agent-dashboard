@@ -9,6 +9,9 @@
 // - No tools, hooks, permission handlers or user-input handlers are registered.
 // - session.send() runs only for an outbox message addressed to this sessionId,
 //   at most once per message id. Nothing is sent in reaction to events.
+// - The hub's scheduled triggers for Atlas (kind "trigger") are sent as automation
+//   turns, source "automation-agent-hub": they carry no human authority and never
+//   count as the user's prompts. No other source can be requested.
 // - Dashboard answers resolve only the exact pending question, form or plan the
 //   user answered, once, through the runtime's own UI methods. Permission
 //   requests are never answered from here. No decisionContext is claimed.
@@ -22,7 +25,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-const VERSION = "0.4.0";
+const VERSION = "0.5.0";
+const TRIGGER_SOURCE = "automation-agent-hub";
 const HOME = process.env.AGENT_HUB_HOME || path.join(os.homedir(), ".agent-hub");
 const FILES = {
   token: path.join(HOME, "token"),
@@ -715,6 +719,12 @@ async function deliver(hub, m) {
       if (typeof m.text !== "string" || !m.text.trim()) throw new Error("empty message");
       const sentMessageId = await session.send({ prompt: m.text, mode: m.mode === "immediate" ? "immediate" : "enqueue" });
       log(`delivered ${m.id} (${m.mode}) as ${sentMessageId}`);
+      await ack(hub, m.id, { phase: "accepted", sentMessageId: typeof sentMessageId === "string" ? sentMessageId : undefined });
+    } else if (m.kind === "trigger") {
+      // Atlas's schedule: always queued behind the current turn, always as an automation.
+      if (typeof m.text !== "string" || !m.text.trim()) throw new Error("empty trigger");
+      const sentMessageId = await session.send({ prompt: m.text, mode: "enqueue", source: TRIGGER_SOURCE });
+      log(`delivered trigger ${m.id} as ${sentMessageId}`);
       await ack(hub, m.id, { phase: "accepted", sentMessageId: typeof sentMessageId === "string" ? sentMessageId : undefined });
     } else if (m.kind === "abort") {
       await session.abort();

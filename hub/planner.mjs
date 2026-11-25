@@ -3,11 +3,17 @@
 // A priority belongs to one day. It's open, done, pushed (to a later day), dropped, or blocked ("can't do", with a
 // reason). Whatever a day leaves open or pushes is offered on the next planned day as a carry-over: keeping one copies
 // it to that day and counts a slip. A priority links to agents or pipeline cards, which give it a live status.
-// Suggested links come from the hub (an agent's name appears in the priority) or the curator, and only become links
-// when the user accepts them.
+// Suggested links come from the hub (an agent's name appears in the priority), the curator or Atlas, and only become
+// links when the user accepts them.
 //
-// The hub never messages a session by itself. The curator's regular pass reads what's due (matches, the diary draft,
-// the weekly review draft) from GET /api/curator/context and writes it back through its own endpoints.
+// Atlas (the planner session) drafts each day's plan as numbered revisions. A draft before the day starts, or one
+// answering the user's directions, is applied at once; one the user didn't ask for after the day started waits for
+// their Apply. What the user changed by hand (wording, "mine", links, order, removals) always wins over a revision, and
+// the latest applied revision can be undone.
+//
+// The hub messages sessions on its own only for Atlas's schedule (see dueTriggers): fixed texts, to the planner
+// session alone, marked as automation turns. Everything else the curator and Atlas read from GET /api/curator/context
+// and write back through their own endpoints.
 import crypto from "node:crypto";
 import { cut } from "./reducer.mjs";
 import { plain } from "./model.mjs";
@@ -19,12 +25,22 @@ export const DEFAULT_SETTINGS = Object.freeze({
   weekly_day: 5,
   weekly_at: "16:00",
   notifications: true,
+  // Atlas's schedule: today's plan draft, and curation passes every `curate_every` minutes within working hours.
+  atlas_triggers: true,
+  atlas_plan_at: "08:00",
+  work_from: "08:00",
+  work_until: "18:00",
+  curate_every: 30,
 });
 // Nudges never fire at night, not even one that was missed while the hub was down.
 export const QUIET_FROM = "21:00";
 export const QUIET_UNTIL = "07:00";
 export const CANT_REASONS = Object.freeze({ blocked: "Blocked", someone_else: "Needs someone else", no_time: "No time" });
 export const WEEKDAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+// Atlas's scheduled jobs, how far ahead of the user's own times they run (minutes), and the user's checks of Atlas
+// (one shell call to the hub; one read-only WorkIQ call, reported back the same way).
+export const TRIGGER_KINDS = ["plan", "midday", "diary", "weekly", "curate", "check", "check_workiq"];
+export const TRIGGER_LEAD_MIN = 30;
 const BLOCKING = new Set(["question", "plan", "permission", "elicitation"]);
 const RANK = { needs: 0, working: 1, review: 2, queued: 3, done: 4, idle: 5 };
 const DAY_MS = 24 * 3600_000;
@@ -33,6 +49,9 @@ const MAX_PER_DAY = 30;
 const MAX_TEXT = 200;
 const MAX_MARKDOWN = 20_000;
 const MAX_GOALS = 5;
+export const MAX_PLAN_ITEMS = 7;
+const MAX_DEFERRALS = 10;
+const MAX_DIRECTION = 2000;
 
 export class PlannerError extends Error {
   constructor(status, message) {
@@ -98,6 +117,18 @@ const inSentence = (label) => (/^(Today|Tomorrow|Yesterday)$/.test(label) ? labe
 const ms = (iso) => Date.parse(iso || "") || 0;
 const iso = (t) => (t ? new Date(t).toISOString() : null);
 const latest = (...xs) => Math.max(0, ...xs.map((x) => (typeof x === "number" ? x : ms(x))));
+/** "HH:MM" moved by some minutes, within the day. */
+export function shiftTime(hhmm, minutes) {
+  const [h, m] = hhmm.split(":").map(Number);
+  const t = Math.max(0, Math.min(24 * 60 - 1, h * 60 + m + minutes));
+  return `${pad(Math.floor(t / 60))}:${pad(t % 60)}`;
+}
+const clockOf = (t) => {
+  const d = new Date(t);
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+};
+/** A title as Atlas and the user would both recognize it, for "the user removed this" checks. */
+const titleKey = (s) => String(s || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
 
 // ---------- settings ----------
 
@@ -107,10 +138,11 @@ export function plannerSettings(saved) {
   if (saved && typeof saved === "object") for (const k of Object.keys(DEFAULT_SETTINGS)) if (k in saved) s[k] = saved[k];
   return s;
 }
+const TIMES = ["plan_at", "checkin_at", "wrapup_at", "weekly_at", "atlas_plan_at", "work_from", "work_until"];
 export function validateSettings(patch, current) {
   if (!patch || typeof patch !== "object" || Array.isArray(patch)) bad("expected an object");
   const next = { ...current };
-  for (const k of ["plan_at", "checkin_at", "wrapup_at", "weekly_at"]) {
+  for (const k of TIMES) {
     if (!(k in patch)) continue;
     if (typeof patch[k] !== "string" || !TIME_RE.test(patch[k])) bad(`${k} must be a time like 09:00`);
     next[k] = patch[k];
@@ -119,13 +151,22 @@ export function validateSettings(patch, current) {
     if (!Number.isInteger(patch.weekly_day) || patch.weekly_day < 0 || patch.weekly_day > 6) bad("weekly_day must be 0 (Sunday) to 6 (Saturday)");
     next.weekly_day = patch.weekly_day;
   }
-  if ("notifications" in patch) {
-    if (typeof patch.notifications !== "boolean") bad("notifications must be true or false");
-    next.notifications = patch.notifications;
+  for (const k of ["notifications", "atlas_triggers"]) {
+    if (!(k in patch)) continue;
+    if (typeof patch[k] !== "boolean") bad(`${k} must be true or false`);
+    next[k] = patch[k];
+  }
+  if ("curate_every" in patch) {
+    if (!Number.isInteger(patch.curate_every) || patch.curate_every < 15 || patch.curate_every > 240) bad("curate_every must be 15 to 240 minutes");
+    next.curate_every = patch.curate_every;
   }
   if (!(next.plan_at < next.checkin_at && next.checkin_at < next.wrapup_at)) bad("the plan prompt, check-in and wrap-up must come in that order");
-  for (const k of ["plan_at", "checkin_at", "wrapup_at", "weekly_at"]) {
-    if (next[k] >= QUIET_FROM || next[k] < QUIET_UNTIL) bad(`${k} falls in quiet hours (${QUIET_FROM} to ${QUIET_UNTIL}), when nudges never fire`);
+  if (!(next.atlas_plan_at <= next.plan_at)) bad("Atlas drafts the plan before the plan prompt, so atlas_plan_at can't be after plan_at");
+  if (!(next.work_from < next.work_until)) bad("work_from must come before work_until");
+  for (const k of TIMES) {
+    if (k === "work_until" ? next[k] > QUIET_FROM : next[k] >= QUIET_FROM || next[k] < QUIET_UNTIL) {
+      bad(`${k} falls in quiet hours (${QUIET_FROM} to ${QUIET_UNTIL}), when the hub stays quiet`);
+    }
   }
   return next;
 }
@@ -167,6 +208,48 @@ export function cleanGoals(value, where = "focus_goals") {
 }
 export const linkKey = (l) => (l.agent_key ? `agent:${l.agent_key}` : `task:${l.task_id}`);
 
+const optText = (value, max, where) => {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== "string") bad(`${where} must be a string`);
+  const s = value.replace(/\s+/g, " ").trim();
+  if (s.length > max) bad(`${where} is longer than ${max} characters`);
+  return s || null;
+};
+
+/**
+ * The optional "your day" block Atlas can add to a plan: a line about the day, meetings, asks waiting on the user (from
+ * email or Teams, through WorkIQ), and notes. It's kept in hub.db only and never logged.
+ */
+export function cleanDayBlock(value, where = "day") {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== "object" || Array.isArray(value)) bad(`${where} must be an object`);
+  const meetings = value.meetings ?? [];
+  const asks = value.asks ?? [];
+  if (!Array.isArray(meetings) || meetings.length > 20) bad(`${where}.meetings must be an array of at most 20`);
+  if (!Array.isArray(asks) || asks.length > 20) bad(`${where}.asks must be an array of at most 20`);
+  const block = {
+    summary: optText(value.summary, 200, `${where}.summary`),
+    meetings: meetings.map((m, i) => {
+      const at = `${where}.meetings[${i}]`;
+      if (!m || typeof m !== "object") bad(`${at} must be an object`);
+      if (typeof m.start !== "string" || !TIME_RE.test(m.start)) bad(`${at}.start must be a time like 09:30`);
+      if (m.end !== undefined && m.end !== null && (typeof m.end !== "string" || !TIME_RE.test(m.end))) bad(`${at}.end must be a time like 10:00`);
+      return { start: m.start, end: m.end || null, title: cleanText(m.title, `${at}.title`) };
+    }).sort((a, b) => a.start.localeCompare(b.start)),
+    asks: asks.map((a, i) => {
+      const at = `${where}.asks[${i}]`;
+      if (!a || typeof a !== "object") bad(`${at} must be an object`);
+      if (!["email", "teams"].includes(a.source)) bad(`${at}.source must be email or teams`);
+      const link = a.link === undefined || a.link === null || a.link === "" ? null
+        : typeof a.link === "string" && a.link.length <= 2000 && /^https:\/\/[^\s<>"']+$/.test(a.link) ? a.link
+        : bad(`${at}.link must be an https URL`);
+      return { source: a.source, from: cleanText(a.from, `${at}.from`), summary: cleanText(a.summary, `${at}.summary`), link };
+    }),
+    notes: optText(value.notes, 1000, `${where}.notes`),
+  };
+  return block.summary || block.meetings.length || block.asks.length || block.notes ? block : null;
+}
+
 const parse = (json, fallback) => {
   try {
     return json ? JSON.parse(json) : fallback;
@@ -180,6 +263,10 @@ function fromRow(r) {
     day: r.day,
     pos: r.pos,
     text: r.text,
+    why: r.why ?? null,
+    origin: r.origin || "you",
+    // What the user set by hand ("text", "mine", "links"): Atlas's revisions leave those alone.
+    userSet: new Set(parse(r.user_json, [])),
     status: r.status,
     mine: !!r.mine,
     links: parse(r.links_json, []),
@@ -196,6 +283,43 @@ function fromRow(r) {
     statusAt: r.status_at ?? null,
     matchedAt: r.matched_at ?? null,
   };
+}
+// Untouched: nobody but Atlas has done anything with it, so a later revision may withdraw it.
+const untouched = (p) => p.status === "open" && !p.userSet.size && !p.links.length;
+
+function planFromRow(r) {
+  return {
+    day: r.day,
+    rev: r.rev,
+    at: r.at,
+    kind: r.kind,
+    state: r.state,
+    summary: r.summary ?? null,
+    items: parse(r.items_json, []),
+    deferrals: parse(r.deferrals_json, []),
+    inReplyTo: r.in_reply_to ?? null,
+    changes: r.changes ?? null,
+    ops: parse(r.ops_json, null),
+  };
+}
+function triggerFromRow(r) {
+  return {
+    key: r.key, kind: r.kind, day: r.day, at: iso(r.at), status: r.status, reason: r.reason ?? null, messageId: r.message_id ?? null,
+    answeredAt: iso(r.answered_at), answer: r.answer ?? null,
+  };
+}
+/** Atlas's proposed owner and links for an item, as suggestions: only the user's click links an agent or starts one. */
+function atlasSuggestions(row, item) {
+  const skip = new Set([...row.links.map(linkKey), ...row.dismissed]);
+  const out = [];
+  const offer = (s) => {
+    if (!skip.has(s.key) && !out.some((o) => o.key === s.key)) out.push({ ...s, reason: null, source: "atlas" });
+  };
+  if (item.owner === "new_agent") offer({ key: "start_agent", type: "start_agent", agent_name: item.newAgentName ?? null });
+  else if (item.owner && item.owner !== "you") offer({ key: `agent:${item.owner}`, type: "agent", agent_key: item.owner });
+  for (const k of item.agentKeys || []) offer({ key: `agent:${k}`, type: "agent", agent_key: k });
+  for (const t of item.taskIds || []) offer({ key: `task:${t}`, type: "task", task_id: t });
+  return out.slice(0, 4);
 }
 
 // ---------- the model, as the planner sees it ----------
@@ -373,6 +497,8 @@ export function priorityView(p, idx) {
     id: p.id,
     day: p.day,
     text: p.text,
+    why: p.why,
+    origin: p.origin,
     status: p.status,
     position: p.pos,
     mine: p.mine,
@@ -459,6 +585,25 @@ export function diaryMarkdown({ day, rows, idx, today }) {
   return out.join("\n");
 }
 
+/** What Atlas weighs when it plans: what needs the user, work in flight, results waiting, today's runs and flags. */
+function inputsFor(idx, today) {
+  const items = idx.model.review?.items || [];
+  const cards = [...idx.tasks.values()].filter((t) => t.cardId === t.id && !t.hidden);
+  const item = (i) => ({ item_id: i.id, agent_key: i.agentKey, task_id: i.taskId, type: i.type, text: cut(plain(i.text || ""), 300), since: i.since ?? null });
+  return {
+    needs_you: items.filter((i) => BLOCKING.has(i.type)).slice(0, 15).map(item),
+    unreviewed: items.filter((i) => !BLOCKING.has(i.type)).slice(0, 15).map(item),
+    in_flight: cards.filter((t) => t.column === "working").slice(0, 20)
+      .map((t) => ({ task_id: t.id, agent_key: t.agentKey, title: t.title, one_liner: t.oneLiner ?? null, progress_pct: t.progressPct ?? null })),
+    queued_runs: cards.filter((t) => t.column === "queued" && t.startsAt && localDate(ms(t.startsAt)) === today).slice(0, 20)
+      .map((t) => ({ task_id: t.id, agent_key: t.agentKey, title: t.title, starts_at: t.startsAt })),
+    flagged: [
+      ...[...idx.agents.values()].filter((a) => a.flagged).map((a) => ({ kind: "agent", agent_key: a.key, name: a.name })),
+      ...cards.filter((t) => t.flagged).map((t) => ({ kind: "task", task_id: t.id, agent_key: t.agentKey, title: t.title })),
+    ].slice(0, 30),
+  };
+}
+
 const tokens = (n) => (n >= 1e9 ? `${(n / 1e9).toFixed(1)}B` : n >= 1e6 ? `${Math.round(n / 1e6)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}K` : String(n));
 
 function effortFor(dates, idx) {
@@ -536,11 +681,12 @@ export function weekSummary({ week, rows, idx, today }) {
 export class Planner {
   /**
    * @param {import("./store.mjs").Store} store  the hub store; the planner keeps its tables in the same hub.db
-   * @param {{ now?: () => number }} [options]
+   * @param {{ now?: () => number, name?: () => string }} [options]  `name` is what the user calls the planner (Atlas)
    */
-  constructor(store, { now = () => Date.now() } = {}) {
+  constructor(store, { now = () => Date.now(), name = () => "Atlas" } = {}) {
     this.store = store;
     this.now = now;
+    this.name = name;
     this.listeners = new Set();
     const db = store.db;
     db.exec(`
@@ -598,7 +744,56 @@ export class Planner {
         read_at INTEGER,
         error TEXT
       );
+      CREATE TABLE IF NOT EXISTS planner_plans (
+        day TEXT NOT NULL,
+        rev INTEGER NOT NULL,
+        at INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        state TEXT NOT NULL,
+        summary TEXT,
+        items_json TEXT NOT NULL,
+        deferrals_json TEXT NOT NULL,
+        in_reply_to TEXT,
+        changes TEXT,
+        ops_json TEXT,
+        PRIMARY KEY (day, rev)
+      );
+      CREATE TABLE IF NOT EXISTS planner_directions (
+        id TEXT PRIMARY KEY,
+        day TEXT NOT NULL,
+        text TEXT NOT NULL,
+        at INTEGER NOT NULL,
+        rev INTEGER NOT NULL,
+        message_id TEXT,
+        applied_rev INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS planner_directions_by_day ON planner_directions(day, at);
+      CREATE TABLE IF NOT EXISTS planner_triggers (
+        key TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        day TEXT NOT NULL,
+        at INTEGER NOT NULL,
+        status TEXT NOT NULL,
+        reason TEXT,
+        message_id TEXT,
+        answered_at INTEGER
+      );
     `);
+    // Columns added with Atlas; ALTER fails harmlessly when they're there already.
+    for (const sql of [
+      "ALTER TABLE planner_priorities ADD COLUMN why TEXT",
+      "ALTER TABLE planner_priorities ADD COLUMN origin TEXT",
+      "ALTER TABLE planner_priorities ADD COLUMN user_json TEXT",
+      "ALTER TABLE planner_days ADD COLUMN day_json TEXT",
+      "ALTER TABLE planner_days ADD COLUMN removed_json TEXT",
+      "ALTER TABLE planner_days ADD COLUMN kept_json TEXT",
+      "ALTER TABLE planner_days ADD COLUMN reordered_at INTEGER",
+      "ALTER TABLE planner_triggers ADD COLUMN answer TEXT",
+    ]) {
+      try {
+        db.exec(sql);
+      } catch {}
+    }
     this.q = {
       byDay: db.prepare("SELECT * FROM planner_priorities WHERE day = ? ORDER BY pos, created_at"),
       range: db.prepare("SELECT * FROM planner_priorities WHERE day >= ? AND day <= ? ORDER BY day, pos, created_at"),
@@ -606,19 +801,23 @@ export class Planner {
       carry: db.prepare(`SELECT * FROM planner_priorities WHERE day < ? AND day >= ? AND carry IS NULL
         AND (status IN ('open', 'blocked') OR (status = 'pushed' AND pushed_to <= ?)) ORDER BY day, pos`),
       put: db.prepare(`INSERT INTO planner_priorities (id, day, pos, text, status, mine, links_json, suggestions_json, dismissed_json,
-          cant_json, pushed_to, carry, carried_from, origin_id, slips, created_at, updated_at, status_at, matched_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          cant_json, pushed_to, carry, carried_from, origin_id, slips, created_at, updated_at, status_at, matched_at, why, origin, user_json)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET day = excluded.day, pos = excluded.pos, text = excluded.text, status = excluded.status,
           mine = excluded.mine, links_json = excluded.links_json, suggestions_json = excluded.suggestions_json,
           dismissed_json = excluded.dismissed_json, cant_json = excluded.cant_json, pushed_to = excluded.pushed_to,
           carry = excluded.carry, carried_from = excluded.carried_from, origin_id = excluded.origin_id, slips = excluded.slips,
-          updated_at = excluded.updated_at, status_at = excluded.status_at, matched_at = excluded.matched_at`),
+          updated_at = excluded.updated_at, status_at = excluded.status_at, matched_at = excluded.matched_at, why = excluded.why,
+          origin = excluded.origin, user_json = excluded.user_json`),
       del: db.prepare("DELETE FROM planner_priorities WHERE id = ?"),
       getDay: db.prepare("SELECT * FROM planner_days WHERE day = ?"),
-      putDay: db.prepare(`INSERT INTO planner_days (day, started_at, finished_at, muted, diary_md, diary_at, draft_md, draft_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      putDay: db.prepare(`INSERT INTO planner_days (day, started_at, finished_at, muted, diary_md, diary_at, draft_md, draft_at,
+          day_json, removed_json, kept_json, reordered_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(day) DO UPDATE SET started_at = excluded.started_at, finished_at = excluded.finished_at, muted = excluded.muted,
-          diary_md = excluded.diary_md, diary_at = excluded.diary_at, draft_md = excluded.draft_md, draft_at = excluded.draft_at`),
+          diary_md = excluded.diary_md, diary_at = excluded.diary_at, draft_md = excluded.draft_md, draft_at = excluded.draft_at,
+          day_json = excluded.day_json, removed_json = excluded.removed_json, kept_json = excluded.kept_json,
+          reordered_at = excluded.reordered_at`),
       getWeek: db.prepare("SELECT * FROM planner_weeks WHERE week = ?"),
       putWeek: db.prepare(`INSERT INTO planner_weeks (week, review_md, review_at, goals_json, draft_md, draft_goals_json, draft_at, accepted_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -630,8 +829,25 @@ export class Planner {
       recentNudges: db.prepare("SELECT * FROM planner_nudges WHERE day = ? AND shown = 1 ORDER BY at DESC LIMIT 20"),
       readNudges: db.prepare("UPDATE planner_nudges SET read_at = ? WHERE day = ? AND shown = 1 AND read_at IS NULL"),
       pruneNudges: db.prepare("DELETE FROM planner_nudges WHERE at < ?"),
+      plans: db.prepare("SELECT * FROM planner_plans WHERE day = ? ORDER BY rev"),
+      plan: db.prepare("SELECT * FROM planner_plans WHERE day = ? AND rev = ?"),
+      addPlan: db.prepare(`INSERT INTO planner_plans (day, rev, at, kind, state, summary, items_json, deferrals_json, in_reply_to, changes, ops_json)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
+      setPlan: db.prepare("UPDATE planner_plans SET state = ?, ops_json = COALESCE(?, ops_json) WHERE day = ? AND rev = ?"),
+      supersede: db.prepare("UPDATE planner_plans SET state = 'superseded' WHERE day = ? AND state = 'pending'"),
+      directions: db.prepare("SELECT * FROM planner_directions WHERE day = ? ORDER BY at"),
+      direction: db.prepare("SELECT * FROM planner_directions WHERE id = ?"),
+      addDirection: db.prepare("INSERT INTO planner_directions (id, day, text, at, rev, message_id) VALUES (?, ?, ?, ?, ?, ?)"),
+      answerDirection: db.prepare("UPDATE planner_directions SET applied_rev = ? WHERE id = ? AND applied_rev IS NULL"),
+      triggerKeys: db.prepare("SELECT key FROM planner_triggers WHERE at >= ?"),
+      addTrigger: db.prepare("INSERT OR IGNORE INTO planner_triggers (key, kind, day, at, status, reason, message_id) VALUES (?, ?, ?, ?, ?, ?, ?)"),
+      recentTriggers: db.prepare("SELECT * FROM planner_triggers ORDER BY at DESC LIMIT ?"),
+      trigger: db.prepare("SELECT * FROM planner_triggers WHERE key = ?"),
+      answerTrigger: db.prepare("UPDATE planner_triggers SET answered_at = ?, answer = ? WHERE key = ? AND answered_at IS NULL"),
+      pruneTriggers: db.prepare("DELETE FROM planner_triggers WHERE at < ?"),
     };
     this.q.pruneNudges.run(this.now() - 60 * DAY_MS);
+    this.q.pruneTriggers.run(this.now() - 30 * DAY_MS);
   }
 
   onChange(fn) {
@@ -674,6 +890,7 @@ export class Planner {
       p.id, p.day, p.pos, p.text, p.status, p.mine ? 1 : 0, JSON.stringify(p.links), JSON.stringify(p.suggestions),
       JSON.stringify(p.dismissed), p.cant ? JSON.stringify(p.cant) : null, p.pushedTo ?? null, p.carry ?? null,
       p.carriedFrom ?? null, p.originId ?? null, p.slips || 0, p.createdAt, p.updatedAt, p.statusAt ?? null, p.matchedAt ?? null,
+      p.why ?? null, p.origin || "you", p.userSet?.size ? JSON.stringify([...p.userSet]) : null,
     );
   }
   /** Saves a priority; `touch` marks it as changed by the user (which also makes it due for matching again). */
@@ -703,10 +920,13 @@ export class Planner {
       day,
       pos: Math.max(0, ...rows.map((r) => r.pos)) + 1,
       text: t,
+      why: extra.why ?? null,
+      origin: extra.origin || "you",
+      userSet: new Set(),
       status: "open",
       mine: !!extra.mine,
       links: extra.links || [],
-      suggestions: [],
+      suggestions: extra.suggestions || [],
       dismissed: extra.dismissed || [],
       cant: null,
       pushedTo: null,
@@ -717,7 +937,7 @@ export class Planner {
       createdAt: now,
       updatedAt: now,
       statusAt: null,
-      matchedAt: null,
+      matchedAt: extra.matchedAt ?? null,
     };
     this._write(p);
     this._changed();
@@ -725,10 +945,14 @@ export class Planner {
   }
   update(id, patch) {
     const p = this.need(id);
-    if ("text" in patch) p.text = cleanText(patch.text);
+    if ("text" in patch) {
+      p.text = cleanText(patch.text);
+      p.userSet.add("text");
+    }
     if ("mine" in patch) {
       if (typeof patch.mine !== "boolean") bad("mine must be true or false");
       p.mine = patch.mine;
+      p.userSet.add("mine");
     }
     if ("done" in patch) {
       if (typeof patch.done !== "boolean") bad("done must be true or false");
@@ -742,12 +966,14 @@ export class Planner {
     if (!p.links.some((l) => linkKey(l) === key)) p.links.push(link.agent_key ? { agent_key: link.agent_key } : { task_id: link.task_id });
     p.suggestions = p.suggestions.filter((s) => s.key !== key);
     p.dismissed = p.dismissed.filter((k) => k !== key);
+    p.userSet.add("links");
     return this._save(p);
   }
   unlink(id, link) {
     const p = this.need(id);
     const key = linkKey(link);
     p.links = p.links.filter((l) => linkKey(l) !== key);
+    p.userSet.add("links");
     return this._save(p);
   }
   /** A suggestion the user turned down, or one that needs nothing more (starting an agent); it isn't suggested again. */
@@ -768,7 +994,10 @@ export class Planner {
   }
   push(id, to) {
     const p = this.need(id);
-    this._status(p, "pushed", { pushedTo: pushTarget(this._base(p), to) });
+    // Tomorrow, next week, or a day (Atlas's deferrals may name one).
+    const target = isDate(to) ? to : pushTarget(this._base(p), to);
+    if (target <= this.today()) bad("push it to a later day");
+    this._status(p, "pushed", { pushedTo: target });
     return this._save(p);
   }
   _base(p) {
@@ -795,9 +1024,19 @@ export class Planner {
     return this._save(p);
   }
   remove(id) {
-    this.need(id);
+    const p = this.need(id);
     this.q.del.run(id);
+    // Atlas must not propose it again today.
+    const info = this.dayInfo(p.day);
+    this._setDay(p.day, { removed: [...info.removed, { id: p.id, key: titleKey(p.text) }].slice(-60) });
     this._changed();
+  }
+  /** A carried-over copy is gone: its original waits as a carry-over again. */
+  _uncarry(fromId) {
+    const o = this.get(fromId);
+    if (!o || o.carry !== "kept") return;
+    o.carry = null;
+    this._write(o);
   }
   reorder(day, ids) {
     if (!Array.isArray(ids) || ids.some((x) => typeof x !== "string")) bad("ids must be an array of priority ids");
@@ -810,7 +1049,8 @@ export class Planner {
       r.pos = i + 1;
       this._write(r);
     });
-    this._changed();
+    // From now on Atlas keeps the user's order.
+    this._setDay(day, { reorderedAt: this.now() });
   }
 
   // ----- carry-overs -----
@@ -819,10 +1059,12 @@ export class Planner {
   carryovers(day) {
     return this.q.carry.all(day, addDays(day, -CARRY_DAYS), day).map(fromRow);
   }
-  keep(id, day) {
+  keep(id, day, { origin = "you", text, why } = {}) {
     const p = this.need(id);
     if (!this.carryovers(day).some((c) => c.id === id)) throw new PlannerError(409, "That item isn't waiting to be carried over.");
-    const copy = this.add(day, p.text, { mine: p.mine, links: p.links, dismissed: p.dismissed, carriedFrom: p.id, originId: p.originId || p.id, slips: p.slips + 1 });
+    const copy = this.add(day, text || p.text, {
+      mine: p.mine, links: p.links, dismissed: p.dismissed, carriedFrom: p.id, originId: p.originId || p.id, slips: p.slips + 1, origin, why,
+    });
     if (p.status === "open") {
       p.status = "pushed";
       p.statusAt = this.now();
@@ -856,13 +1098,24 @@ export class Planner {
       diaryAt: r?.diary_at ?? null,
       draftMd: r?.draft_md ?? null,
       draftAt: r?.draft_at ?? null,
+      // Atlas's "your day" block, what the user removed from its plans, the deferrals they chose to keep, and when
+      // they last reordered (after which Atlas keeps their order).
+      dayBlock: parse(r?.day_json, null),
+      removed: parse(r?.removed_json, []),
+      kept: parse(r?.kept_json, []),
+      reorderedAt: r?.reordered_at ?? null,
     };
   }
   _setDay(day, patch) {
     const d = { ...this.dayInfo(day), ...patch };
-    this.q.putDay.run(day, d.startedAt, d.finishedAt, d.muted ? 1 : 0, d.diaryMd, d.diaryAt, d.draftMd, d.draftAt);
+    this.q.putDay.run(day, d.startedAt, d.finishedAt, d.muted ? 1 : 0, d.diaryMd, d.diaryAt, d.draftMd, d.draftAt,
+      d.dayBlock ? JSON.stringify(d.dayBlock) : null, d.removed.length ? JSON.stringify(d.removed) : null,
+      d.kept.length ? JSON.stringify(d.kept) : null, d.reorderedAt ?? null);
     this._changed();
     return d;
+  }
+  setDayBlock(day, block) {
+    return this._setDay(day, { dayBlock: cleanDayBlock(block) });
   }
   start(day) {
     const d = this.dayInfo(day);
@@ -904,6 +1157,266 @@ export class Planner {
   }
   reopenDay(day) {
     return this._setDay(day, { finishedAt: null });
+  }
+
+  // ----- Atlas's plan -----
+
+  plans(day) {
+    return this.q.plans.all(day).map(planFromRow);
+  }
+  /** The latest applied revision of a day's plan, or 0 when Atlas hasn't drafted one. */
+  currentRevision(day) {
+    let cur = 0;
+    for (const p of this.plans(day)) if (p.state === "applied") cur = p.rev;
+    return cur;
+  }
+  /**
+   * Stores a revision of the day's plan from Atlas (validated by the server). `base` is the revision it was written
+   * against; anything else is a conflict. It's applied at once before the day starts, or when it answers the user's
+   * directions; otherwise it waits for the user's Apply. Older pending revisions are superseded.
+   */
+  saveDraft(day, draft, { base, kind = null, inReplyTo = null } = {}) {
+    if (!isDate(day)) bad("date must be a day like 2026-11-24");
+    const current = this.currentRevision(day);
+    if (base !== current) {
+      throw new PlannerError(409, `The plan for ${day} is at revision ${current}, not ${base}. Read the context again and write against revision ${current}.`);
+    }
+    if (inReplyTo) {
+      const d = this.q.direction.get(inReplyTo);
+      if (!d || d.day !== day) throw new PlannerError(404, "in_reply_to isn't one of that day's directions");
+    }
+    const started = !!this.dayInfo(day).startedAt;
+    const rev = Math.max(0, ...this.plans(day).map((p) => p.rev)) + 1;
+    const apply = !!inReplyTo || !started;
+    const k = inReplyTo ? "reply" : kind === "midday" || started ? "midday" : "draft";
+    this.q.supersede.run(day);
+    const ops = apply ? this._applyItems(day, draft.items, (draft.deferrals || []).map((d) => d.priorityId)) : null;
+    this.q.addPlan.run(day, rev, this.now(), k, apply ? "applied" : "pending", draft.summary ?? null, JSON.stringify(draft.items),
+      JSON.stringify(draft.deferrals || []), inReplyTo, draft.changes ?? null, ops ? JSON.stringify(ops) : null);
+    if (draft.dayBlock !== undefined) this._setDay(day, { dayBlock: draft.dayBlock });
+    if (inReplyTo) this.q.answerDirection.run(rev, inReplyTo);
+    this._changed();
+    return { rev, state: apply ? "applied" : "pending", kind: k };
+  }
+  /** The user applies a revision Atlas offered after the day started. */
+  applyPending(day, rev) {
+    const p = this.q.plan.get(day, rev);
+    if (!p || p.state !== "pending") throw new PlannerError(409, "That revision isn't waiting to be applied.");
+    const ops = this._applyItems(day, parse(p.items_json, []), parse(p.deferrals_json, []).map((d) => d.priorityId));
+    this.q.setPlan.run("applied", JSON.stringify(ops), day, rev);
+    this._changed();
+  }
+  dismissPending(day, rev) {
+    const p = this.q.plan.get(day, rev);
+    if (!p || p.state !== "pending") throw new PlannerError(409, "That revision isn't waiting to be applied.");
+    this.q.setPlan.run("dismissed", null, day, rev);
+    this._changed();
+  }
+  /** Undoes the latest applied revision: the plan goes back to the one before. What the user did since stays. */
+  undo(day, rev) {
+    const latest = this.plans(day).filter((p) => p.state === "applied").pop();
+    if (!latest || latest.rev !== rev) throw new PlannerError(409, "Only the latest change to the plan can be undone.");
+    if (latest.ops) this._revert(day, latest.ops);
+    this.q.setPlan.run("undone", null, day, rev);
+    this._changed();
+  }
+  /** "Keep" on one of Atlas's deferrals: it isn't suggested again today. */
+  keepDeferred(day, priorityId) {
+    const info = this.dayInfo(day);
+    return this._setDay(day, { kept: [...new Set([...info.kept, priorityId])].slice(-60) });
+  }
+
+  /**
+   * Applies Atlas's items to the day's list. Items naming an existing priority update it, ones naming a carry-over carry
+   * it in, the rest are added. What the user changed by hand stays (their wording, "mine", links, order), what they
+   * removed isn't added back, and Atlas's own untouched proposals that it no longer lists are withdrawn, unless it
+   * suggests deferring them (`keep`): those stay until the user moves them. Returns what it did, for undo.
+   */
+  _applyItems(day, items, keep = []) {
+    const now = this.now();
+    const info = this.dayInfo(day);
+    const removedIds = new Set(info.removed.map((x) => x.id));
+    const removedKeys = new Set(info.removed.map((x) => x.key));
+    const rows = this.list(day);
+    const byId = new Map(rows.map((r) => [r.id, r]));
+    const carry = new Set(this.carryovers(day).map((c) => c.id));
+    const ops = { created: [], deleted: [], updated: [], order: rows.map((r) => [r.id, r.pos]) };
+    const order = [];
+    for (const item of items) {
+      if ((item.id && removedIds.has(item.id)) || removedKeys.has(titleKey(item.title))) continue;
+      let row = item.id ? byId.get(item.id) : null;
+      if (row) {
+        ops.updated.push({ id: row.id, text: row.text, why: row.why, mine: row.mine, suggestions: row.suggestions });
+        if (!row.userSet.has("text")) row.text = item.title;
+        row.why = item.why ?? null;
+      } else if (item.id && carry.has(item.id)) {
+        row = this.keep(item.id, day, { origin: "atlas", text: item.title, why: item.why ?? null });
+        carry.delete(item.id);
+        ops.created.push(row.id);
+      } else {
+        if (rows.length + ops.created.length >= MAX_PER_DAY) break;
+        row = this.add(day, item.title, { origin: "atlas", why: item.why ?? null });
+        ops.created.push(row.id);
+      }
+      if (!row.userSet.has("mine") && !row.links.length) row.mine = item.owner === "you";
+      row.suggestions = atlasSuggestions(row, item);
+      row.matchedAt = now;
+      this._write(row);
+      byId.set(row.id, row);
+      order.push(row.id);
+    }
+    const listed = new Set(order);
+    const deferred = new Set(keep);
+    for (const r of rows) {
+      if (listed.has(r.id) || deferred.has(r.id) || r.origin !== "atlas" || !untouched(r)) continue;
+      ops.deleted.push({ ...r, userSet: [...r.userSet] });
+      this.q.del.run(r.id);
+      if (r.carriedFrom) this._uncarry(r.carriedFrom);
+    }
+    if (!info.reorderedAt) {
+      const rest = this.list(day).map((r) => r.id).filter((id) => !listed.has(id));
+      [...order, ...rest].forEach((id, i) => {
+        const r = this.get(id);
+        if (r && r.pos !== i + 1) {
+          r.pos = i + 1;
+          this._write(r);
+        }
+      });
+    }
+    return ops;
+  }
+  _revert(day, ops) {
+    for (const u of ops.updated || []) {
+      const r = this.get(u.id);
+      if (!r) continue;
+      if (!r.userSet.has("text")) r.text = u.text;
+      r.why = u.why;
+      if (!r.userSet.has("mine") && !r.links.length) r.mine = u.mine;
+      r.suggestions = u.suggestions;
+      this._write(r);
+    }
+    for (const id of ops.created || []) {
+      const r = this.get(id);
+      if (!r || !untouched(r)) continue;
+      this.q.del.run(id);
+      if (r.carriedFrom) this._uncarry(r.carriedFrom);
+    }
+    for (const s of ops.deleted || []) {
+      if (this.get(s.id)) continue;
+      this._write({ ...s, userSet: new Set(s.userSet || []) });
+      const o = s.carriedFrom ? this.get(s.carriedFrom) : null;
+      if (o && !o.carry) {
+        o.carry = "kept";
+        this._write(o);
+      }
+    }
+    if (!this.dayInfo(day).reorderedAt) {
+      for (const [id, pos] of ops.order || []) {
+        const r = this.get(id);
+        if (r && r.pos !== pos) {
+          r.pos = pos;
+          this._write(r);
+        }
+      }
+    }
+  }
+
+  // ----- the user's directions to Atlas -----
+
+  addDirection(day, { id, text, messageId }) {
+    this.q.addDirection.run(id, day, text, this.now(), this.currentRevision(day), messageId ?? null);
+    this._changed();
+    return this.directionsView(day).find((d) => d.id === id);
+  }
+  direction(id) {
+    return this.q.direction.get(id) ?? null;
+  }
+  /** Each direction and how far it got: queued, sent (Atlas's sidecar took it), delivered, applied (a revision answered it), failed. */
+  directionsView(day) {
+    return this.q.directions.all(day).map((d) => {
+      const m = d.message_id ? this.store.getMessage(d.message_id) : null;
+      const status = d.applied_rev ? "applied"
+        : !m ? "failed"
+        : m.status === "pending" ? "queued"
+        : ["claimed", "accepted", "unconfirmed"].includes(m.status) ? "sent"
+        : m.status === "delivered" ? "delivered"
+        : "failed";
+      return {
+        id: d.id,
+        text: d.text,
+        at: iso(d.at),
+        revision: d.rev,
+        appliedRevision: d.applied_rev ?? null,
+        status,
+        error: status === "failed" ? m?.error || (m ? `message ${m.status}` : "not sent") : null,
+      };
+    });
+  }
+
+  // ----- Atlas's schedule -----
+
+  recordTrigger(t, status, reason = null, messageId = null) {
+    this.q.addTrigger.run(t.key, t.kind, t.day, this.now(), status, reason, messageId);
+    this._changed();
+  }
+  trigger(key) {
+    const r = this.q.trigger.get(key);
+    return r ? triggerFromRow(r) : null;
+  }
+  /** Atlas reported back on a check (its shell call reached the hub), with what it found, such as a meeting count. */
+  answerTrigger(key, answer = null) {
+    this.q.answerTrigger.run(this.now(), answer, key);
+    this._changed();
+  }
+  triggers(limit = 12) {
+    return this.q.recentTriggers.all(limit).map(triggerFromRow);
+  }
+  /**
+   * Atlas's scheduled jobs that are due now and haven't run: today's plan draft from atlas_plan_at, the midday re-plan
+   * and the diary draft half an hour before the check-in and the wrap-up, the weekly review half an hour before its
+   * time, and a curation pass every curate_every minutes in working hours when anything changed since the last
+   * overlay. Weekdays only (the weekly review keeps its day), never at night. A job whose window passed while the hub
+   * was down comes back as a skip, so nothing is sent late. `skip` entries say why a job won't run; record them.
+   */
+  dueTriggers({ overlayAt = 0, activityAt = 0, prompted = false } = {}) {
+    const now = this.now();
+    const s = this.settings();
+    if (!s.atlas_triggers || inQuietHours(now)) return [];
+    const today = localDate(now);
+    const fired = new Set(this.q.triggerKeys.all(now - 2 * DAY_MS).map((r) => r.key));
+    const out = [];
+    const add = (t) => {
+      if (!fired.has(t.key)) out.push({ day: today, ...t });
+    };
+    const lead = (hhmm) => timeOn(today, shiftTime(hhmm, -TRIGGER_LEAD_MIN));
+    const night = timeOn(today, QUIET_FROM);
+    // A job runs once inside its window, when its condition holds (a reason string means not yet; re-checked later).
+    const job = (kind, from, to, why, key = `${kind}:${today}`) => {
+      if (now < from || fired.has(key)) return;
+      if (now >= to) return add({ key, kind, skip: true, reason: "its time passed" });
+      const reason = why();
+      if (!reason) add({ key, kind });
+    };
+    const info = this.dayInfo(today);
+    const rows = this.list(today);
+    if (!isWeekend(today)) {
+      job("plan", timeOn(today, s.atlas_plan_at), lead(s.checkin_at), () => (info.startedAt ? "the day started" : this.currentRevision(today) ? "already drafted" : null));
+      job("midday", lead(s.checkin_at), timeOn(today, s.checkin_at) + 3600_000, () => (!info.startedAt ? "the day hasn't started"
+        : !rows.some((p) => p.status === "open") ? "nothing open" : this.plans(today).some((p) => p.kind === "midday") ? "already suggested" : null));
+      job("diary", lead(s.wrapup_at), night, () => (info.diaryMd || info.draftAt ? "already written" : !rows.length && !prompted ? "nothing to write about" : null));
+      const from = timeOn(today, s.work_from);
+      const until = timeOn(today, s.work_until);
+      if (now >= from && now < until && activityAt > overlayAt) {
+        const step = s.curate_every * 60_000;
+        add({ key: `curate:${today}:${clockOf(from + Math.floor((now - from) / step) * step)}`, kind: "curate" });
+      }
+    }
+    const week = weekStart(today);
+    if (today === reviewDayOf(week, s.weekly_day)) {
+      const w = this.weekInfo(week);
+      job("weekly", lead(s.weekly_at), night, () => (w.acceptedAt ? "already accepted" : w.draftAt ? "already drafted" : null), `weekly:${week}`);
+    }
+    return out;
   }
 
   // ----- weeks -----
@@ -985,6 +1498,9 @@ export class Planner {
     this.q.addNudge.run(n.key, n.kind, n.day, n.title ?? null, n.body ?? null, n.link ?? null, this.now(), shown ? 1 : 0);
     if (shown) this._changed();
   }
+  hasNudge(key) {
+    return this.q.fired.all(0).some((r) => r.key === key);
+  }
   nudgeError(key, message) {
     this.q.nudgeError.run(String(message).slice(0, 300), key);
   }
@@ -1046,6 +1562,12 @@ export class Planner {
         add(n ? { key, kind, ...n } : { key, kind, skip: true });
       };
       daily("plan", at("plan_at"), at("wrapup_at"), () => {
+        if (info.startedAt) return null;
+        // Atlas drafted the day's plan and it's waiting for the user.
+        if (this.currentRevision(today)) {
+          const n = rows.filter((p) => p.status === "open").length;
+          return { title: "Your plan for today is ready", body: `${this.name()} proposed ${n === 1 ? "1 priority" : `${n} priorities`}. Change anything you like, then accept the plan.`, link: "#/" };
+        }
         if (rows.length) return null;
         const carry = this.carryovers(today).length;
         return { title: "Plan your day", body: `What matters today? Add 3 to 5 priorities and your agents get matched to them.${carry ? ` ${carry} ${carry === 1 ? "item waits" : "items wait"} from earlier.` : ""}`, link: "#/" };
@@ -1080,7 +1602,7 @@ export class Planner {
     if (info.muted) return null;
     const list = [];
     if (!isWeekend(today)) {
-      if (!rows.length) list.push({ kind: "plan", label: "Plan your day", time: s.plan_at });
+      if (!info.startedAt && (!rows.length || this.currentRevision(today))) list.push({ kind: "plan", label: "Plan your day", time: s.plan_at });
       list.push({ kind: "checkin", label: "Check-in", time: s.checkin_at });
       if (!info.finishedAt) list.push({ kind: "wrapup", label: "Wrap-up", time: s.wrapup_at });
     }
@@ -1089,6 +1611,45 @@ export class Planner {
   }
 
   // ----- views -----
+
+  /**
+   * Atlas's plan for a day: the applied revision (its summary and the "your day" block), the deferrals it suggests that
+   * are still open, a revision waiting for the user's Apply, the change that answered their last direction, the
+   * revision history and the directions.
+   */
+  planView(day, info = this.dayInfo(day), rows = this.list(day)) {
+    const plans = this.plans(day);
+    const applied = plans.filter((p) => p.state === "applied");
+    const latest = applied[applied.length - 1] || null;
+    const pending = plans.filter((p) => p.state === "pending").pop() || null;
+    const byId = new Map(rows.map((r) => [r.id, r]));
+    const carry = new Map(this.carryovers(day).map((c) => [c.id, c]));
+    const kept = new Set(info.kept);
+    const seen = new Set();
+    const deferrals = [];
+    for (const d of latest?.deferrals || []) {
+      const p = byId.get(d.priorityId) || carry.get(d.priorityId);
+      if (!p || kept.has(p.id) || seen.has(p.id) || (byId.has(p.id) && !["open", "blocked"].includes(p.status))) continue;
+      seen.add(p.id);
+      const to = isDate(d.to) ? d.to : pushTarget(day, d.to);
+      deferrals.push({ priorityId: p.id, text: p.text, to: d.to, toDate: to, toLabel: dayLabel(day, to), reason: d.reason ?? null, carryover: !byId.has(p.id) });
+    }
+    return {
+      revision: latest?.rev ?? 0,
+      // Atlas's draft, before the user accepted the day.
+      proposed: !info.startedAt && !!latest,
+      // Past the plan draft time with no draft and the day not started (on the hub's clock).
+      planDue: !info.startedAt && !latest && this.now() >= timeOn(day, this.settings().atlas_plan_at),
+      at: iso(latest?.at),
+      summary: [...applied].reverse().find((p) => p.summary)?.summary ?? null,
+      day: info.dayBlock,
+      deferrals,
+      last: latest && latest.kind !== "draft" ? { rev: latest.rev, at: iso(latest.at), kind: latest.kind, changes: latest.changes, inReplyTo: latest.inReplyTo } : null,
+      pending: pending ? { rev: pending.rev, at: iso(pending.at), kind: pending.kind, summary: pending.summary, changes: pending.changes, titles: pending.items.map((i) => i.title) } : null,
+      history: plans.map((p) => ({ rev: p.rev, at: iso(p.at), kind: p.kind, state: p.state, summary: p.summary, changes: p.changes, inReplyTo: p.inReplyTo })),
+      directions: this.directionsView(day),
+    };
+  }
 
   /** One week's numbers and review. Effort only covers what the hub still holds: about the last 7 days. */
   weekView(week, model, idx = indexModel(model)) {
@@ -1168,6 +1729,7 @@ export class Planner {
         next_week: { date: pushTarget(today, "next_week"), label: "Next week" },
       },
       diary: this.diary(today, rows, idx),
+      plan: this.planView(today, info, rows),
       week: this.weekView(week, model, idx),
       // Last week's review, while it's still open: it sets this week's focus goals.
       lastWeek: !lastWeek.acceptedAt && (lastPlanned || lastWeek.draftAt) ? { start: addDays(week, -7), drafted: !!lastWeek.draftAt, planned: lastPlanned } : null,
@@ -1187,22 +1749,30 @@ export class Planner {
     const matches = rows.filter((p) => p.status === "open" && !p.mine && !p.links.length && (!p.matchedAt || p.matchedAt < p.updatedAt)).map((p) => p.id);
     const prompted = [...idx.tasks.values()].some((t) => t.kind === "session" && t.promptedAt && localDate(ms(t.promptedAt)) === today);
     const lastChange = Math.max(0, ...rows.map((p) => Math.max(p.updatedAt, p.statusAt || 0)));
-    // Due from wrap-up time until you write your own; a change after the draft (finishing the day too) asks for a new one.
-    const diary = now >= timeOn(today, s.wrapup_at) && !info.diaryMd
+    // Atlas's jobs run half an hour ahead of the user's own times, so drafts are ready when the nudge comes.
+    const lead = (day, hhmm) => timeOn(day, shiftTime(hhmm, -TRIGGER_LEAD_MIN));
+    // Due from just before wrap-up until you write your own; a change after the draft (finishing the day too) asks
+    // for a new one.
+    const diary = now >= lead(today, s.wrapup_at) && !info.diaryMd
       && (rows.length || (prompted && !isWeekend(today)))
       && (!info.draftAt || info.draftAt < lastChange) ? today : null;
     // This week's review once its time has come. Before that, last week's for a few days if it had priorities but was
     // never drafted (the hub was down on review day, say).
     let weekly = null;
     for (const week of [weekStart(today), addDays(weekStart(today), -7)]) {
-      const at = timeOn(reviewDayOf(week, s.weekly_day), s.weekly_at);
+      const at = lead(reviewDayOf(week, s.weekly_day), s.weekly_at);
       if (now < at) continue;
       const w = this.weekInfo(week);
       const current = week === weekStart(today);
       if (!w.acceptedAt && !w.draftAt && (current || (now - at <= 4 * DAY_MS && this.range(week, addDays(week, 6)).length))) weekly = week;
       break;
     }
-    return { matches, diary, weekly_review: weekly };
+    const plans = this.plans(today);
+    const plan = !info.startedAt && !this.currentRevision(today) && now >= timeOn(today, s.atlas_plan_at) ? today : null;
+    const midday = info.startedAt && !info.finishedAt && now >= lead(today, s.checkin_at) && now < timeOn(today, s.wrapup_at)
+      && rows.some((p) => p.status === "open") && !plans.some((p) => p.kind === "midday") ? today : null;
+    const directions = this.directionsView(today).filter((d) => ["queued", "sent", "delivered"].includes(d.status)).map((d) => d.id);
+    return { matches, plan, midday, directions, diary, weekly_review: weekly };
   }
 
   /** The planner part of GET /api/curator/context: `today`, `due`, and `week` while the weekly review is due. */
@@ -1227,6 +1797,7 @@ export class Planner {
       ...(v ? { live_status: v.live?.status ?? null } : {}),
     });
     const diary = this.diary(today, rows, idx);
+    const plan = this.planView(today, info, rows);
     const out = {
       today: {
         date: today,
@@ -1236,6 +1807,10 @@ export class Planner {
         muted: info.muted,
         priorities: rows.map((p, i) => ({
           ...compact(p, views[i]),
+          why: p.why,
+          origin: p.origin,
+          // What the user set by hand; a revision must leave these alone (the hub enforces it).
+          user_set: [...p.userSet],
           position: i + 1,
           suggestions: p.suggestions.map(({ key, ...rest }) => rest),
           dismissed: p.dismissed,
@@ -1243,7 +1818,21 @@ export class Planner {
           updated_at: iso(p.updatedAt),
           matched_at: iso(p.matchedAt),
         })),
-        carryovers: this.carryovers(today).map((c) => ({ id: c.id, text: c.text, from_date: c.day, slips: c.slips })),
+        carryovers: this.carryovers(today).map((c) => ({
+          id: c.id, text: c.text, from_date: c.day, status: c.status, pushed_to: c.pushedTo, cant: c.cant, slips: c.slips,
+        })),
+        removed: info.removed.map((r) => r.id),
+        plan: {
+          revision: plan.revision,
+          accepted: !!info.startedAt,
+          summary: plan.summary,
+          deferrals: plan.deferrals.map((d) => ({ priority_id: d.priorityId, to: d.to, reason: d.reason })),
+          pending_revision: plan.pending?.rev ?? null,
+          history: plan.history.map((h) => ({ revision: h.rev, at: h.at, kind: h.kind, state: h.state, changes: h.changes, in_reply_to: h.inReplyTo })),
+        },
+        directions: plan.directions.map((d) => ({ id: d.id, text: d.text, at: d.at, status: d.status, revision: d.revision, applied_revision: d.appliedRevision })),
+        day: info.dayBlock,
+        inputs: inputsFor(idx, today),
         diary: { source: diary.source, markdown: diary.markdown, drafted_at: diary.draftedAt, edited_at: diary.editedAt, finished_at: diary.finishedAt },
         focus_goals: this.focusFor(today),
       },

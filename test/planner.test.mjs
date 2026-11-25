@@ -248,3 +248,134 @@ test("the hub's own suggestions: an agent by its name, a lone session by its tit
     assert.deepEqual(mine.suggestions, [], "nothing to suggest for your own work");
   });
 });
+
+// ---------- Atlas (0.5) ----------
+
+const item = (title, extra = {}) => ({ id: null, title, why: null, owner: null, agentKeys: [], taskIds: [], newAgentName: null, ...extra });
+
+test("Atlas's morning draft is applied at once; the user's wording, removals and order survive its next revision", () => {
+  withPlanner(({ planner, set }) => {
+    set(24, 8, 0);
+    const r1 = planner.saveDraft(day(24), { summary: "A writing day", items: [item("Write the Q1 doc", { why: "Due Friday", owner: "you" }), item("Ship billing", { owner: "a1" }), item("Read the digest")] }, { base: 0 });
+    assert.deepEqual([r1.rev, r1.state, r1.kind], [1, "applied", "draft"]);
+    let rows = planner.list(day(24));
+    assert.deepEqual(rows.map((r) => [r.text, r.origin, r.mine, r.why]), [["Write the Q1 doc", "atlas", true, "Due Friday"], ["Ship billing", "atlas", false, null], ["Read the digest", "atlas", false, null]]);
+    assert.deepEqual(rows[1].suggestions.map((s) => [s.key, s.source]), [["agent:a1", "atlas"]], "an agent is only suggested: linking takes the user's click");
+    assert.equal(planner.due(EMPTY).plan, null, "drafted");
+
+    set(24, 8, 30);
+    const [doc, billing, digest] = rows;
+    planner.update(doc.id, { text: "Write the Q1 planning doc" });
+    planner.remove(digest.id);
+    planner.add(day(24), "Call the bank");
+    assert.throws(() => planner.saveDraft(day(24), { items: [] }, { base: 0 }), /at revision 1/, "a draft against an old revision is a conflict");
+    planner.saveDraft(day(24), {
+      changes: "Billing first",
+      items: [item("Ship billing", { id: billing.id }), item("Write the Q1 doc (outline only)", { id: doc.id }), item("Read the digest"), item("Prep the 1:1")],
+    }, { base: 1 });
+    rows = planner.list(day(24));
+    assert.deepEqual(rows.map((r) => r.text), ["Ship billing", "Write the Q1 planning doc", "Prep the 1:1", "Call the bank"],
+      "Atlas's order, the user's wording, no digest (the user removed it), and the user's own item kept");
+    assert.equal(planner.planView(day(24)).proposed, true);
+  });
+});
+
+test("a revision answering the user's direction applies at once and can be undone; one Atlas offers unasked after the day started waits", () => {
+  withPlanner(({ planner, set }) => {
+    set(24, 8, 0);
+    planner.saveDraft(day(24), { items: [item("A"), item("B")] }, { base: 0 });
+    set(24, 9, 0);
+    planner.start(day(24));
+    planner.addDirection(day(24), { id: "d1", text: "Drop B, add C" });
+    set(24, 9, 5);
+    const r2 = planner.saveDraft(day(24), { changes: "Swapped B for C", items: [item("A", { id: planner.list(day(24))[0].id }), item("C")] }, { base: 1, inReplyTo: "d1" });
+    assert.deepEqual([r2.state, r2.kind], ["applied", "reply"]);
+    assert.deepEqual(planner.list(day(24)).map((r) => r.text), ["A", "C"]);
+    assert.deepEqual(planner.directionsView(day(24)).map((d) => [d.id, d.status, d.appliedRevision]), [["d1", "applied", 2]]);
+    assert.deepEqual(planner.planView(day(24)).last, { rev: 2, at: new Date(at(24, 9, 5)).toISOString(), kind: "reply", changes: "Swapped B for C", inReplyTo: "d1" });
+
+    planner.undo(day(24), 2);
+    assert.deepEqual(planner.list(day(24)).map((r) => r.text), ["A", "B"], "back to revision 1");
+    assert.equal(planner.currentRevision(day(24)), 1);
+
+    set(24, 13, 30);
+    const r3 = planner.saveDraft(day(24), { changes: "Afternoon: C instead of B", items: [item("C")] }, { base: 1, kind: "midday" });
+    assert.deepEqual([r3.state, planner.list(day(24)).map((r) => r.text)], ["pending", ["A", "B"]], "nothing changes until the user applies it");
+    planner.applyPending(day(24), r3.rev);
+    assert.deepEqual(planner.list(day(24)).map((r) => r.text), ["C"]);
+  });
+});
+
+test("a draft can carry an earlier day's item in; undoing it puts the item back with the carry-overs", () => {
+  withPlanner(({ planner, set }) => {
+    set(23, 10, 0);
+    const old = planner.add(day(23), "Q1 doc");
+    set(24, 8, 0);
+    planner.saveDraft(day(24), { items: [item("Q1 doc, second try", { id: old.id })] }, { base: 0 });
+    const [copy] = planner.list(day(24));
+    assert.deepEqual([copy.text, copy.slips, copy.carriedFrom], ["Q1 doc, second try", 1, old.id]);
+    assert.deepEqual(planner.carryovers(day(24)), []);
+    planner.undo(day(24), 1);
+    assert.deepEqual([planner.list(day(24)).length, planner.carryovers(day(24)).map((c) => c.id)], [0, [old.id]]);
+  });
+});
+
+test("Atlas's schedule: weekday jobs in their windows, curation only after changes, nothing at night, and a passed window is skipped", () => {
+  withPlanner(({ planner, set }) => {
+    const due = (ctx = {}) => planner.dueTriggers(ctx).map((t) => (t.skip ? `skip ${t.key}` : t.key));
+    const record = (ctx = {}) => {
+      for (const t of planner.dueTriggers(ctx)) planner.recordTrigger(t, t.skip ? "skipped" : "sent");
+    };
+    set(24, 7, 30);
+    assert.deepEqual(due(), []);
+    set(24, 8, 0);
+    assert.deepEqual(due(), ["plan:2026-11-24"]);
+    record();
+    assert.deepEqual(due(), [], "once");
+    assert.deepEqual(due({ overlayAt: 1, activityAt: 2 }), ["curate:2026-11-24:08:00"], "sessions changed since the overlay");
+    assert.deepEqual(due({ overlayAt: 2, activityAt: 1 }), [], "nothing changed");
+    set(24, 8, 45);
+    record({ overlayAt: 1, activityAt: 2 });
+    assert.deepEqual(due({ overlayAt: 1, activityAt: 2 }), [], "one curation per slot");
+    set(24, 9, 0);
+    assert.deepEqual(due({ overlayAt: 1, activityAt: 2 }), ["curate:2026-11-24:09:00"]);
+
+    planner.add(day(24), "Open item");
+    planner.start(day(24));
+    set(24, 13, 30);
+    assert.deepEqual(due(), ["midday:2026-11-24"], "half an hour before the check-in");
+    set(24, 17, 0);
+    assert.deepEqual(due(), ["skip midday:2026-11-24", "diary:2026-11-24"], "the midday window passed; the diary is due before the wrap-up");
+    set(24, 21, 30);
+    assert.deepEqual(due(), [], "never at night");
+    set(28, 10, 0);
+    assert.deepEqual(due({ overlayAt: 1, activityAt: 2 }), [], "weekend");
+    set(27, 15, 30);
+    assert.ok(due().includes("weekly:2026-11-23"), "the weekly review half an hour before its time");
+    planner.setSettings({ atlas_triggers: false });
+    assert.deepEqual(due(), [], "turned off");
+  });
+});
+
+test("the 9:00 nudge says the plan is ready when Atlas drafted one", () => {
+  withPlanner(({ planner, set }) => {
+    set(24, 8, 0);
+    planner.saveDraft(day(24), { items: [item("A"), item("B")] }, { base: 0 });
+    set(24, 9, 1);
+    const n = planner.dueNudges(EMPTY).find((x) => x.kind === "plan");
+    assert.deepEqual([n.title, n.body], ["Your plan for today is ready", "Atlas proposed 2 priorities. Change anything you like, then accept the plan."]);
+  });
+});
+
+test("an item Atlas suggests deferring stays on the list until the user moves it", () => {
+  withPlanner(({ planner, set }) => {
+    set(24, 8, 0);
+    planner.saveDraft(day(24), { items: [item("A"), item("B")] }, { base: 0 });
+    const [a, b] = planner.list(day(24));
+    planner.saveDraft(day(24), { changes: "B can wait", items: [item("A", { id: a.id })], deferrals: [{ priorityId: b.id, to: "tomorrow", reason: "Busy day" }] }, { base: 1 });
+    assert.deepEqual(planner.list(day(24)).map((r) => r.text), ["A", "B"]);
+    assert.deepEqual(planner.planView(day(24)).deferrals.map((d) => [d.text, d.toDate, d.reason]), [["B", day(25), "Busy day"]]);
+    planner.push(b.id, day(25));
+    assert.deepEqual(planner.planView(day(24)).deferrals, [], "handled once it's moved");
+  });
+});

@@ -11,7 +11,7 @@ import { emptyAppInfo, readAppDb, groupFor } from "./appdb.mjs";
 import { Tailer, scanPrompts } from "./tail.mjs";
 import { STATE_PRIORITY, cut } from "./reducer.mjs";
 import { buildModel, taskDetail, answerBlock, promptedAt, AGENT_ICONS, AGENT_COLORS, plain, ms } from "./model.mjs";
-import { Planner, PlannerError, CANT_REASONS, isDate, weekStart } from "./planner.mjs";
+import { Planner, PlannerError, CANT_REASONS, MAX_PLAN_ITEMS, cleanDayBlock, isDate, weekStart } from "./planner.mjs";
 import { windowsToast } from "./notify.mjs";
 
 const PUBLIC_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), "public");
@@ -36,6 +36,45 @@ export const CURATOR_REFRESH_TEXT = "Refresh the Agent Hub agents and tasks (req
 // New or reworded priorities are matched once the user stops typing for this long.
 const MATCH_DELAY_MS = 30_000;
 const NUDGE_INTERVAL_MS = 20_000;
+// Sidecars from 0.5 deliver Atlas's scheduled triggers as automation turns (source "automation-agent-hub"), which carry
+// no human authority and don't count as the user's prompts. Older sidecars can't, so they never get triggers.
+const TRIGGER_SIDECAR = "0.5.0";
+
+/** Whether a sidecar version string is at least `min` (major.minor.patch). */
+export function versionAtLeast(version, min) {
+  const a = String(version || "").split(".").map((x) => parseInt(x, 10) || 0);
+  const b = min.split(".").map(Number);
+  for (let i = 0; i < 3; i++) if ((a[i] || 0) !== b[i]) return (a[i] || 0) > b[i];
+  return true;
+}
+
+/**
+ * The fixed text of each of Atlas's scheduled jobs. Nothing from the user or a session goes in: only the job, the day
+ * and, for the check, the hub's port and the check's id.
+ */
+export function triggerText(t, port) {
+  const tag = `[Agent Hub schedule: ${t.kind}, ${t.day}]`;
+  switch (t.kind) {
+    case "plan": return `${tag} Draft today's plan: read GET /api/curator/context, then write PUT /api/plan/draft (see due.plan).`;
+    case "midday": return `${tag} Midday re-plan: if the afternoon needs changes, write a midday revision with PUT /api/plan/draft (see due.midday).`;
+    case "diary": return `${tag} Draft today's work diary with PUT /api/curator/diary-draft (see due.diary).`;
+    case "weekly": return `${tag} Draft this week's review with PUT /api/curator/weekly-review-draft (see due.weekly_review).`;
+    case "curate": return `${tag} Curation pass: sessions changed since your last overlay. Refresh it with PUT /api/curator/overlay and handle anything else in due.`;
+    case "check":
+    case "check_workiq": {
+      const id = t.key.slice("check:".length);
+      const report = (body) => `$t = Get-Content (Join-Path $env:USERPROFILE '.agent-hub\\token'); Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:${port}/api/atlas/check/${id}' `
+        + `-Headers @{ Authorization = "Bearer $t" } -ContentType 'application/json' -Body '${body}'`;
+      if (t.kind === "check") {
+        return `${tag} Agent Hub automation check. Run this PowerShell command once, then reply with one line saying what it printed: ${report("{}")}`;
+      }
+      return `${tag} Agent Hub automation check (WorkIQ). Make one read-only WorkIQ call that lists my meetings for today, and nothing else. `
+        + `Then run this PowerShell command once, with N replaced by how many meetings came back (or -1 if the WorkIQ call didn't run), and reply with one line: `
+        + report('{"meetings": N}');
+    }
+    default: throw new Error(`unknown trigger ${t.kind}`);
+  }
+}
 
 const SECURITY_HEADERS = {
   "X-Content-Type-Options": "nosniff",
@@ -342,7 +381,8 @@ export async function startHub(options = {}) {
   };
 
   // Daily priorities, the diary and the weekly review. `clock` only moves the planner's time (tests, screenshots).
-  const planner = new Planner(store, { now: options.clock ?? Date.now });
+  const clock = options.clock ?? Date.now;
+  const planner = new Planner(store, { now: clock, name: () => store.getSetting("orchestrator_name") || "Atlas" });
   planner.onChange(touchModel);
   // Shows a desktop notification for a nudge: main() passes the Windows toast; tests and other hosts have none.
   const notify = options.notify ?? null;
@@ -357,10 +397,13 @@ export async function startHub(options = {}) {
   }
   const horizonMs = () => Math.max(VIEW_HORIZON_DAYS, cutoffDays()) * DAY_MS;
   const curatorSessionId = () => store.getSetting("curator_session_id");
+  // Atlas, who plans the day: its own session, or the curator's until one is chosen.
+  const plannerSessionId = () => store.getSetting("planner_session_id") || curatorSessionId();
   const orchestratorSessionId = () => store.getSetting("orchestrator_session_id");
   const orchestratorName = () => store.getSetting("orchestrator_name") || "Atlas";
   const settingsView = () => ({
     curator_session_id: curatorSessionId(),
+    planner_session_id: store.getSetting("planner_session_id"),
     orchestrator_session_id: orchestratorSessionId(),
     orchestrator_name: orchestratorName(),
     item_cutoff_days: cutoffDays(),
@@ -672,6 +715,30 @@ export async function startHub(options = {}) {
         .sort((a, b) => ms(b.lastEventAt) - ms(a.lastEventAt)),
       model: rest,
       planner: planner.view(model),
+      atlas: atlasView(),
+    };
+  }
+
+  /** Atlas as the dashboard sees it: its session, whether it can take scheduled triggers, and how they went. */
+  function atlasView() {
+    const id = plannerSessionId();
+    const sidecar = id ? store.sessions.get(id)?.sidecar : null;
+    const triggers = planner.triggers(12).map((t) => {
+      const m = t.messageId ? store.getMessage(t.messageId) : null;
+      // A job sent over half an hour ago and still unanswered no longer reads as "in progress".
+      return { ...t, messageStatus: m?.status ?? null, stale: !!m && Date.now() - m.createdAt > 30 * 60_000 };
+    });
+    return {
+      sessionId: id ?? null,
+      chosen: !!store.getSetting("planner_session_id"),
+      name: orchestratorName(),
+      title: id ? titleOf(id) : null,
+      live: id ? sessionLive(id) : false,
+      sidecarVersion: sidecar?.version ?? null,
+      canTrigger: versionAtLeast(sidecar?.version, TRIGGER_SIDECAR),
+      triggers,
+      check: triggers.find((t) => t.kind === "check") ?? null,
+      checkWorkiq: triggers.find((t) => t.kind === "check_workiq") ?? null,
     };
   }
 
@@ -715,6 +782,7 @@ export async function startHub(options = {}) {
         overlay_received_at: ov?.received_at ?? null,
       },
       orchestrator_session_id: orchestratorSessionId(),
+      planner_session_id: plannerSessionId() ?? null,
       allowed: { icons: AGENT_ICONS, colors: AGENT_COLORS, note_action_types: NOTE_ACTIONS, suggestion_types: SUGGESTION_TYPES, cant_reasons: Object.keys(CANT_REASONS) },
       // The user's day: today's priorities, what's due from the curator now, and the week while its review is due.
       ...planner.context(model),
@@ -1271,7 +1339,7 @@ export async function startHub(options = {}) {
       }
       if (action === "suggestion") return done(acceptSuggestion(id, body));
       if (action === "push") {
-        if (!["tomorrow", "next_week"].includes(body.to)) fail("to must be tomorrow or next_week");
+        if (!["tomorrow", "next_week"].includes(body.to) && !isDate(body.to)) fail("to must be tomorrow, next_week or a later day like 2026-11-30");
         return done({ pushed_to: planner.push(id, body.to).pushedTo });
       }
       if (action === "cant") return done({ status: planner.cantDo(id, body.reason, body.note, body.then ?? "flag").status });
@@ -1308,6 +1376,225 @@ export async function startHub(options = {}) {
     } finally {
       nudging = false;
     }
+  }
+
+  // ---------- Atlas: the day's plan, directions and the schedule ----------
+
+  const oneLine = (value, max, where, required = false) => {
+    if (value === undefined || value === null || value === "") return required ? fail(`${where} is required`) : null;
+    if (typeof value !== "string") fail(`${where} must be a string`);
+    const s = value.replace(/\s+/g, " ").trim();
+    if (!s && required) fail(`${where} is required`);
+    if (s.length > max) fail(`${where} is longer than ${max} characters`);
+    return s || null;
+  };
+  const ids = (value, where, re) => {
+    if (value === undefined || value === null) return [];
+    if (!Array.isArray(value) || value.length > 8 || value.some((x) => typeof x !== "string" || !re.test(x))) fail(`${where} must be an array of at most 8 ids`);
+    return value;
+  };
+
+  /** Atlas writes a revision of the day's plan. Everything is checked before anything is saved. */
+  async function putPlanDraft(req, res) {
+    const body = await readJson(req, 200_000);
+    const day = body.date ?? planner.today();
+    if (!isDate(day)) fail("date must be a day like 2026-11-24");
+    if (day < planner.today()) fail("date can't be in the past");
+    if (!Number.isInteger(body.revision) || body.revision < 0) fail("revision must be the plan revision you read (0 when there's none yet)");
+    if (body.kind !== undefined && body.kind !== null && !["draft", "midday"].includes(body.kind)) fail("kind must be draft or midday");
+    const inReplyTo = body.in_reply_to ?? null;
+    if (inReplyTo !== null && (typeof inReplyTo !== "string" || !MESSAGE_ID_RE.test(inReplyTo))) fail("in_reply_to must be a direction id");
+    const changes = oneLine(body.changes, 200, "changes", !!inReplyTo || body.revision > 0);
+    const summary = oneLine(body.summary, 200, "summary");
+    if (!Array.isArray(body.priorities) || body.priorities.length > MAX_PLAN_ITEMS) fail(`priorities must be an array of at most ${MAX_PLAN_ITEMS}`);
+    if (body.deferrals !== undefined && (!Array.isArray(body.deferrals) || body.deferrals.length > 10)) fail("deferrals must be an array of at most 10");
+    const { model } = current();
+    const agents = new Set(model.agents.map((a) => a.key));
+    const tasks = new Set(model.tasks.filter((t) => t.kind === "session" || t.kind === "project").map((t) => t.id));
+    const carry = new Set(planner.carryovers(day).map((c) => c.id));
+    const mine = new Set(planner.list(day).map((r) => r.id));
+    const unknown = { agents: new Set(), tasks: new Set(), priorities: new Set() };
+    const known = (id) => mine.has(id) || carry.has(id);
+    const items = body.priorities.map((it, i) => {
+      const at = `priorities[${i}]`;
+      if (!it || typeof it !== "object" || Array.isArray(it)) fail(`${at} must be an object`);
+      let id = it.id ?? null;
+      if (id !== null && (typeof id !== "string" || !MESSAGE_ID_RE.test(id))) fail(`${at}.id must be a priority id from the context`);
+      if (id && !known(id)) {
+        unknown.priorities.add(id);
+        id = null;
+      }
+      let owner = it.owner ?? null;
+      if (owner !== null && (typeof owner !== "string" || !AGENT_KEY_RE.test(owner))) fail(`${at}.owner must be "you", "new_agent" or an agent key`);
+      if (owner && owner !== "you" && owner !== "new_agent" && !agents.has(owner)) {
+        unknown.agents.add(owner);
+        owner = null;
+      }
+      const keep = (list, set, seen) => list.filter((x) => set.has(x) || (seen.add(x), false));
+      return {
+        id,
+        title: oneLine(it.title, 200, `${at}.title`, true),
+        why: oneLine(it.why, 200, `${at}.why`),
+        owner,
+        agentKeys: keep(ids(it.agent_keys, `${at}.agent_keys`, AGENT_KEY_RE), agents, unknown.agents),
+        taskIds: keep(ids(it.task_ids, `${at}.task_ids`, TASK_ID_RE), tasks, unknown.tasks),
+        newAgentName: oneLine(it.new_agent_name, 60, `${at}.new_agent_name`),
+      };
+    });
+    const deferrals = (body.deferrals || []).map((d, i) => {
+      const at = `deferrals[${i}]`;
+      if (!d || typeof d !== "object") fail(`${at} must be an object`);
+      if (typeof d.priority_id !== "string" || !MESSAGE_ID_RE.test(d.priority_id)) fail(`${at}.priority_id must be a priority id from the context`);
+      if (!["tomorrow", "next_week"].includes(d.to) && !(isDate(d.to) && d.to > day)) fail(`${at}.to must be tomorrow, next_week or a later day`);
+      return { priorityId: d.priority_id, to: d.to, reason: oneLine(d.reason, 160, `${at}.reason`) };
+    }).filter((d) => known(d.priorityId) || (unknown.priorities.add(d.priorityId), false));
+    const dayBlock = body.day === undefined ? undefined : cleanDayBlock(body.day);
+    const saved = planner.saveDraft(day, { summary, items, deferrals, changes, dayBlock }, { base: body.revision, kind: body.kind ?? null, inReplyTo });
+    log(`[agent-hub] plan revision ${saved.rev} for ${day} (${saved.kind}, ${saved.state})`);
+    return sendJson(res, 200, {
+      ok: true,
+      date: day,
+      revision: saved.rev,
+      state: saved.state,
+      kind: saved.kind,
+      unknown_agent_keys: [...unknown.agents],
+      unknown_task_ids: [...unknown.tasks],
+      unknown_priority_ids: [...unknown.priorities],
+    });
+  }
+
+  const killSwitchOn = () => fs.existsSync(path.join(home, "disabled"));
+
+  /**
+   * Sends one of Atlas's scheduled jobs, or a check, to the planner session as an automation turn: fixed text, one at
+   * a time, only through a 0.5+ sidecar, never while the kill switch is on. When Atlas isn't running the job is missed,
+   * not queued. Every outcome is logged and recorded.
+   */
+  function sendTrigger(t) {
+    const id = plannerSessionId();
+    const name = orchestratorName();
+    const settle = (status, reason = null, messageId = null) => {
+      planner.recordTrigger(t, status, reason, messageId);
+      log(`[agent-hub] Atlas ${t.kind} (${t.key}): ${status}${reason ? `, ${reason}` : ""}`);
+      return { status, reason, messageId };
+    };
+    if (!id) return settle("skipped", "no planner session is set");
+    if (killSwitchOn()) return settle("skipped", "the kill switch is on");
+    if (!sessionLive(id)) return settle("missed", `${name} isn't running`);
+    if (!versionAtLeast(store.sessions.get(id)?.sidecar?.version, TRIGGER_SIDECAR)) {
+      return settle("missed", `${name}'s Agent Hub sidecar is older than ${TRIGGER_SIDECAR}, so it can't mark the message as an automation; reload its extensions`);
+    }
+    const message = store.createMessage(id, "trigger", triggerText(t, port), "enqueue");
+    return settle("sent", null, message.id);
+  }
+
+  /** At plan time with Atlas offline: one notification a day to open it (and the nudge in the bell). */
+  async function atlasOffline(day) {
+    const name = orchestratorName();
+    const n = { key: `atlas-offline:${day}`, kind: "atlas", day, title: `Open ${name} to plan your day`, body: `${name} isn't running, so it couldn't draft today's plan. Open it in Copilot, or plan here yourself.`, link: "#/" };
+    if (planner.hasNudge(n.key)) return;
+    planner.recordNudge(n, true);
+    if (!notify || !planner.settings().notifications) return;
+    try {
+      await notify({ title: n.title, body: n.body, link: `${baseUrl()}/${n.link}`, tag: n.key });
+    } catch (err) {
+      planner.nudgeError(n.key, err?.message || err);
+    }
+  }
+
+  let atlasBusy = false;
+  /** Runs Atlas's schedule: at most one job per tick, and only once Atlas has seen the last one through. */
+  async function tickAtlas() {
+    if (atlasBusy || closed) return null;
+    atlasBusy = true;
+    try {
+      const id = plannerSessionId();
+      if (id && store.openTrigger(id)) return null;
+      const { model } = current();
+      const ov = overlay();
+      // Curation is due when sessions other than Atlas's (and the curator's) changed after its last overlay.
+      const own = new Set([id, curatorSessionId()].filter(Boolean));
+      const activityAt = Math.max(0, ...views().filter((v) => !own.has(v.id)).map((v) => ms(v.lastEventAt)));
+      const prompted = model.tasks.some((t) => t.kind === "session" && t.promptedAt && new Date(t.promptedAt).toDateString() === new Date(clock()).toDateString());
+      const due = planner.dueTriggers({ overlayAt: ms(ov?.received_at), activityAt, prompted });
+      for (const t of due.filter((x) => x.skip)) planner.recordTrigger(t, "skipped", t.reason);
+      const next = due.find((x) => !x.skip);
+      if (!next) return null;
+      const result = sendTrigger(next);
+      if (next.kind === "plan" && result.status === "missed") await atlasOffline(next.day);
+      return { ...next, ...result };
+    } finally {
+      atlasBusy = false;
+    }
+  }
+
+  async function planRoute(req, res, p) {
+    const done = (extra = {}, status = 200) => sendJson(res, status, { ok: true, ...extra });
+    const method = req.method;
+    let m;
+    if (method === "PUT" && p === "/api/plan/draft") return putPlanDraft(req, res);
+    if (method === "PUT" && p === "/api/plan/day") {
+      const body = await readJson(req, 50_000);
+      const day = plannerDay(body.date);
+      planner.setDayBlock(day, body.day ?? null);
+      return done({ date: day });
+    }
+    if (method === "POST" && p === "/api/plan/directions") {
+      const body = await readJson(req, 16_000);
+      const text = typeof body.text === "string" ? body.text.replace(/\r\n?/g, "\n").trim() : "";
+      if (!text) fail("text is required");
+      if (text.length > 2000) fail("text is longer than 2000 characters");
+      const id = plannerSessionId();
+      if (!id) throw new HttpError(409, "No planner session is set. Choose Atlas's session in Settings.");
+      const day = planner.today();
+      const directionId = crypto.randomUUID();
+      const rev = planner.currentRevision(day);
+      // The user's own words, sent as a normal message from them; the header tells Atlas what to write back.
+      const header = `Plan directions from the Agent Hub dashboard (direction ${directionId}, for revision ${rev} of the plan for ${day}). `
+        + `Revise the plan with PUT /api/plan/draft, with in_reply_to set to this direction and a one-line changes summary:`;
+      const message = queuePrompt(id, `${header}\n\n${text}`);
+      const direction = planner.addDirection(day, { id: directionId, text, messageId: message.id });
+      return done({ direction, live: sessionLive(id) }, 201);
+    }
+    if (method === "POST" && (m = p.match(/^\/api\/plan\/revisions\/(\d{1,6})\/(apply|dismiss|undo)$/))) {
+      const body = await readJson(req, 1000);
+      const day = plannerDay(body.date);
+      const rev = Number(m[1]);
+      if (m[2] === "apply") planner.applyPending(day, rev);
+      else if (m[2] === "dismiss") planner.dismissPending(day, rev);
+      else planner.undo(day, rev);
+      return done({ revision: planner.currentRevision(day) });
+    }
+    if (method === "POST" && (m = p.match(/^\/api\/plan\/deferrals\/([^/]+)\/keep$/))) {
+      const body = await readJson(req, 1000);
+      planner.keepDeferred(plannerDay(body.date), idParam(m[1], MESSAGE_ID_RE));
+      return done();
+    }
+    // The dashboard's "Check Atlas": one fixed automation turn whose shell call reports back below. The WorkIQ variant
+    // first makes one read-only WorkIQ call, to learn whether MCP reads run in an automation turn too.
+    if (method === "POST" && p === "/api/atlas/check") {
+      const body = await readJson(req, 1000);
+      const variant = body.kind ?? "hub";
+      if (!["hub", "workiq"].includes(variant)) fail("kind must be hub or workiq");
+      const t = { key: `check:${crypto.randomUUID()}`, kind: variant === "workiq" ? "check_workiq" : "check", day: planner.today() };
+      const id = plannerSessionId();
+      if (id && store.openTrigger(id)) throw new HttpError(409, `${orchestratorName()} hasn't picked up its last scheduled message yet. Try again in a moment.`);
+      const result = sendTrigger(t);
+      if (result.status !== "sent") throw new HttpError(409, `Not sent: ${result.reason}.`, { check: { key: t.key, ...result } });
+      return done({ check: { key: t.key, kind: t.kind, ...result } }, 201);
+    }
+    if (method === "POST" && (m = p.match(/^\/api\/atlas\/check\/([^/]+)$/))) {
+      const body = await readJson(req, 1000);
+      const key = `check:${idParam(m[1], MESSAGE_ID_RE)}`;
+      if (!planner.trigger(key)) throw new HttpError(404, "unknown check");
+      // Only a count comes back (never what the meetings are), so nothing private lands in the hub's log or state.
+      const meetings = body.meetings;
+      if (meetings !== undefined && (!Number.isInteger(meetings) || meetings < -1 || meetings > 1000)) fail("meetings must be a whole number (-1 when WorkIQ didn't run)");
+      planner.answerTrigger(key, meetings === undefined ? "ok" : meetings < 0 ? "WorkIQ didn't run" : `${meetings} meeting${meetings === 1 ? "" : "s"} today`);
+      log(`[agent-hub] Atlas answered ${key}`);
+      return done({ answered: true });
+    }
+    throw new HttpError(404, "not found");
   }
 
   // ---------- routes ----------
@@ -1574,7 +1861,7 @@ export async function startHub(options = {}) {
     if (req.method === "GET" && p === "/api/settings") return sendJson(res, 200, settingsView());
     if (req.method === "PUT" && p === "/api/settings") {
       const body = await readJson(req, 4000);
-      for (const field of ["curator_session_id", "orchestrator_session_id"]) {
+      for (const field of ["curator_session_id", "planner_session_id", "orchestrator_session_id"]) {
         if (!(field in body)) continue;
         const v = body[field];
         if (v !== null && (typeof v !== "string" || !SESSION_ID_RE.test(v))) fail(`${field} must be a session id, or null to clear it`);
@@ -1638,6 +1925,7 @@ export async function startHub(options = {}) {
     }
 
     if (p === "/api/planner" || p.startsWith("/api/planner/")) return plannerRoute(req, res, p, url);
+    if (p.startsWith("/api/plan/") || p.startsWith("/api/atlas/")) return planRoute(req, res, p);
     throw new HttpError(404, "not found");
   }
 
@@ -1687,6 +1975,7 @@ export async function startHub(options = {}) {
   if (nudgeEvery > 0) {
     timers.push(setInterval(() => {
       tickNudges().catch((err) => log("[agent-hub] nudges failed:", err?.message || err));
+      tickAtlas().catch((err) => log("[agent-hub] Atlas's schedule failed:", err?.message || err));
     }, nudgeEvery));
   }
   setImmediate(guard("tail", tailTick));
@@ -1711,7 +2000,7 @@ export async function startHub(options = {}) {
     store.close();
   }
 
-  return { port, token, url: `http://127.0.0.1:${port}`, store, server, close, state: () => current().payload, scanPrompts: scanAllPrompts, planner, tickNudges };
+  return { port, token, url: `http://127.0.0.1:${port}`, store, server, close, state: () => current().payload, scanPrompts: scanAllPrompts, planner, tickNudges, tickAtlas };
 }
 
 function extensionInstallDir() {

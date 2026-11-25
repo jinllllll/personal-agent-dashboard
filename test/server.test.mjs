@@ -503,7 +503,7 @@ test("Refresh queues one normal message to the curator session, only once it is 
     const bad = await request(port, { method: "PUT", path: "/api/settings", headers: bearer, body: { item_cutoff_days: 500 } });
     assert.equal(bad.status, 400);
     const set = await request(port, { method: "PUT", path: "/api/settings", headers: bearer, body: { curator_session_id: "cur-1", item_cutoff_days: 2 } });
-    assert.deepEqual(set.json, { curator_session_id: "cur-1", orchestrator_session_id: null, orchestrator_name: "Atlas", item_cutoff_days: 2 });
+    assert.deepEqual(set.json, { curator_session_id: "cur-1", planner_session_id: null, orchestrator_session_id: null, orchestrator_name: "Atlas", item_cutoff_days: 2 });
 
     const first = await request(port, { method: "POST", path: "/api/curator/refresh", headers: browser, body: {} });
     assert.equal(first.status, 201);
@@ -609,4 +609,122 @@ test("giving a priority to an agent sends the task and links the priority to who
     const p = (await request(port, { path: "/api/planner", headers: bearer })).json.priorities[0];
     assert.deepEqual(p.links.map((l) => l.agentKey), ["other"]);
   }, { clock: () => nov(24, 10) });
+});
+
+test("Atlas's plan: drafts are checked and applied, directions reach Atlas as the user's own words, and its reply can be undone", async () => {
+  await withHub(async ({ port, bearer, browser, state }) => {
+    await ingest(port, bearer, "s1", [e("user.message", { content: "hello" })]);
+    await request(port, { method: "PUT", path: "/api/settings", headers: bearer, body: { curator_session_id: "cur-1" } });
+    const draft = (body) => request(port, { method: "PUT", path: "/api/plan/draft", headers: bearer, body });
+    assert.equal((await draft({ revision: 0, priorities: [{ title: " " }] })).status, 400);
+    const r1 = await draft({
+      revision: 0,
+      summary: "A focused day",
+      priorities: [{ title: "Ship the export", why: "Due today", owner: "other" }, { title: "Inbox zero", owner: "you" }, { title: "Ghost work", owner: "ghost" }],
+      day: { meetings: [{ start: "10:00", title: "Standup" }] },
+    });
+    assert.deepEqual([r1.status, r1.json.revision, r1.json.state, r1.json.unknown_agent_keys], [200, 1, "applied", ["ghost"]]);
+    assert.equal((await draft({ revision: 0, priorities: [] })).status, 409, "written against an old revision");
+    let pl = (await state()).planner;
+    assert.deepEqual([pl.plan.proposed, pl.plan.summary, pl.plan.day.meetings[0].title], [true, "A focused day", "Standup"]);
+    assert.deepEqual(pl.priorities.map((p) => [p.text, p.origin, p.owner.kind, p.links.length, p.suggestions.map((s) => s.key)]),
+      [["Ship the export", "atlas", "none", 0, ["agent:other"]], ["Inbox zero", "atlas", "you", 0, []], ["Ghost work", "atlas", "none", 0, []]],
+      "Atlas's owner is a suggestion: only the user links");
+
+    const sent = await request(port, { method: "POST", path: "/api/plan/directions", headers: browser, body: { text: "Move inbox zero to the afternoon" } });
+    assert.equal(sent.status, 201);
+    const polled = await request(port, { path: "/api/outbox/cur-1?wait=0", headers: bearer });
+    const msg = polled.json.messages.at(-1);
+    assert.equal(msg.kind, "prompt", "the user's own words: a normal message, no automation source");
+    assert.ok(msg.text.startsWith(`Plan directions from the Agent Hub dashboard (direction ${sent.json.direction.id}, for revision 1 of the plan for 2026-11-24).`));
+    assert.ok(msg.text.endsWith("\n\nMove inbox zero to the afternoon"));
+    const ids = pl.priorities.map((p) => p.id);
+    const r2 = await draft({ revision: 1, in_reply_to: sent.json.direction.id, changes: "Inbox zero after lunch", priorities: [{ id: ids[0], title: "Ship the export" }, { id: ids[1], title: "Inbox zero (after lunch)" }] });
+    assert.deepEqual([r2.json.revision, r2.json.state, r2.json.kind], [2, "applied", "reply"]);
+    pl = (await state()).planner;
+    assert.deepEqual([pl.plan.directions[0].status, pl.plan.last.changes, pl.priorities.map((p) => p.text)], ["applied", "Inbox zero after lunch", ["Ship the export", "Inbox zero (after lunch)"]]);
+    assert.equal((await request(port, { method: "POST", path: "/api/plan/revisions/2/undo", headers: browser, body: {} })).status, 200);
+    assert.deepEqual((await state()).planner.priorities.map((p) => p.text), ["Ship the export", "Inbox zero", "Ghost work"]);
+    const ctx = (await request(port, { path: "/api/curator/context", headers: bearer })).json;
+    assert.deepEqual([ctx.planner_session_id, ctx.today.plan.revision, ctx.today.day.meetings.length, ctx.due.plan, ctx.today.directions[0].status], ["cur-1", 1, 1, null, "applied"]);
+  }, { clock: () => nov(24, 8, 30) });
+});
+
+test("Atlas's schedule goes only to a running planner with a 0.5 sidecar, one automation turn at a time, and never counts as the user's prompt", async () => {
+  const clock = { now: nov(24, 8, 0) };
+  const notes = [];
+  await withHub(async ({ hub, home, port, bearer, browser, state }) => {
+    const tick = () => hub.tickAtlas();
+    await request(port, { method: "PUT", path: "/api/settings", headers: bearer, body: { planner_session_id: "atlas-1" } });
+    let r = await tick();
+    assert.deepEqual([r.kind, r.status], ["plan", "missed"], "not running: missed, not queued");
+    assert.deepEqual(notes.map((n) => n.title), ["Open Atlas to plan your day"]);
+
+    await ingest(port, bearer, "atlas-1", [e("session.start", {})], "0.4.0");
+    await ingest(port, bearer, "s2", [e("assistant.turn_start", {})]);
+    clock.now = nov(24, 8, 30);
+    r = await tick();
+    assert.deepEqual([r.key, r.status], ["curate:2026-11-24:08:30", "missed"]);
+    assert.match(r.reason, /older than 0\.5\.0/, "an old sidecar can't mark automation turns");
+
+    await ingest(port, bearer, "atlas-1", [], "0.5.0");
+    clock.now = nov(24, 9, 0);
+    r = await tick();
+    assert.deepEqual([r.key, r.status], ["curate:2026-11-24:09:00", "sent"]);
+    clock.now = nov(24, 9, 30);
+    assert.equal(await tick(), null, "one at a time: the last one isn't through yet");
+    const polled = await request(port, { path: "/api/outbox/atlas-1?wait=0&pid=42", headers: bearer });
+    const [trigger] = polled.json.messages;
+    assert.deepEqual([trigger.kind, trigger.mode], ["trigger", "enqueue"]);
+    assert.ok(trigger.text.startsWith("[Agent Hub schedule: curate, 2026-11-24] Curation pass"));
+    await request(port, { method: "POST", path: `/api/outbox/${trigger.id}/ack`, headers: bearer, body: { phase: "accepted", sentMessageId: "um-1" } });
+    await ingest(port, bearer, "atlas-1", [e("user.message", { content: trigger.text, messageId: "um-1", source: "automation-agent-hub" })], "0.5.0");
+
+    // "Check Atlas": its shell call reports back to the hub.
+    const check = await request(port, { method: "POST", path: "/api/atlas/check", headers: browser, body: {} });
+    assert.equal(check.status, 201);
+    const checkMsg = (await request(port, { path: "/api/outbox/atlas-1?wait=0&pid=42", headers: bearer })).json.messages[0];
+    const id = check.json.check.key.slice("check:".length);
+    assert.ok(checkMsg.text.includes(`'http://127.0.0.1:${port}/api/atlas/check/${id}'`));
+    assert.ok(checkMsg.text.includes("Get-Content (Join-Path $env:USERPROFILE '.agent-hub\\token')"));
+    assert.ok(!checkMsg.text.includes(hub.token));
+    assert.equal((await request(port, { method: "POST", path: `/api/atlas/check/${id}`, headers: bearer, body: {} })).status, 200);
+    let atlas = (await state()).atlas;
+    assert.ok(atlas.check.answeredAt);
+    await request(port, { method: "POST", path: `/api/outbox/${checkMsg.id}/ack`, headers: bearer, body: { phase: "delivered" } });
+
+    fs.writeFileSync(path.join(home, "disabled"), "");
+    clock.now = nov(24, 10, 0);
+    r = await tick();
+    assert.deepEqual([r.status, r.reason], ["skipped", "the kill switch is on"]);
+    fs.rmSync(path.join(home, "disabled"));
+
+    const st = await state();
+    assert.equal(st.model.tasks.find((t) => t.id === "atlas-1").promptedAt, null, "automation turns aren't the user's prompts");
+    atlas = st.atlas;
+    assert.deepEqual([atlas.sessionId, atlas.live, atlas.canTrigger], ["atlas-1", true, true]);
+  }, { clock: () => clock.now, notify: async (n) => notes.push(n) });
+});
+
+test("the day block takes meetings and asks (email or Teams, https links only), and the WorkIQ check reports back only a count", async () => {
+  await withHub(async ({ port, bearer, browser, state }) => {
+    const put = (day) => request(port, { method: "PUT", path: "/api/plan/day", headers: bearer, body: { day } });
+    assert.equal((await put({ asks: [{ source: "slack", from: "A", summary: "B" }] })).status, 400);
+    assert.equal((await put({ asks: [{ source: "email", from: "A", summary: "B", link: "javascript:alert(1)" }] })).status, 400);
+    const ok = await put({ meetings: [{ start: "09:30", end: "10:00", title: "Standup" }], asks: [{ source: "teams", from: "Robin Sample", summary: "Can you review the rollout plan?", link: "https://teams.microsoft.com/l/message/1" }] });
+    assert.equal(ok.status, 200);
+    const d = (await state()).planner.plan.day;
+    assert.deepEqual([d.meetings[0].title, d.asks[0].from, d.asks[0].source, d.asks[0].link], ["Standup", "Robin Sample", "teams", "https://teams.microsoft.com/l/message/1"]);
+
+    await request(port, { method: "PUT", path: "/api/settings", headers: bearer, body: { planner_session_id: "atlas-2" } });
+    await ingest(port, bearer, "atlas-2", [e("session.start", {})], "0.5.0");
+    const check = await request(port, { method: "POST", path: "/api/atlas/check", headers: browser, body: { kind: "workiq" } });
+    assert.equal(check.status, 201);
+    const msg = (await request(port, { path: "/api/outbox/atlas-2?wait=0&pid=42", headers: bearer })).json.messages[0];
+    assert.ok(msg.text.includes("Agent Hub automation check (WorkIQ). Make one read-only WorkIQ call"));
+    const id = check.json.check.key.slice("check:".length);
+    assert.equal((await request(port, { method: "POST", path: `/api/atlas/check/${id}`, headers: bearer, body: { meetings: "lots" } })).status, 400);
+    assert.equal((await request(port, { method: "POST", path: `/api/atlas/check/${id}`, headers: bearer, body: { meetings: 3 } })).status, 200);
+    assert.equal((await state()).atlas.checkWorkiq.answer, "3 meetings today");
+  }, { clock: () => nov(24, 9, 0) });
 });
