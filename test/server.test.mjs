@@ -515,3 +515,98 @@ test("Refresh queues one normal message to the curator session, only once it is 
     assert.match(polled.json.messages[0].text, /Refresh the Agent Hub agents and tasks/);
   });
 });
+
+// ---------- planner (0.5) ----------
+
+// November 2026: the 24th is a Tuesday, the 27th a Friday.
+const nov = (d, hh, mm = 0) => new Date(2026, 10, d, hh, mm).getTime();
+
+test("planner: starting the day asks the curator once; its suggestions are checked, and only the user's click links them", async () => {
+  await withHub(async ({ port, bearer, browser }) => {
+    const call = (method, p, body) => request(port, { method, path: p, headers: browser, body });
+    await ingest(port, bearer, "s1", [e("user.message", { content: "hello" })]);
+    await request(port, { method: "PUT", path: "/api/settings", headers: bearer, body: { curator_session_id: "cur-1" } });
+    const added = await call("POST", "/api/planner/priorities", { text: "  Ship   the export  " });
+    assert.deepEqual([added.status, added.json.curator], [201, null], "the day hasn't started, so nobody is asked yet");
+    assert.equal((await call("POST", "/api/planner/start", {})).json.curator, "asked");
+    const polled = await request(port, { path: "/api/outbox/cur-1?wait=0", headers: bearer });
+    assert.deepEqual(polled.json.messages.map((m) => m.text), ["Refresh the Agent Hub agents and tasks (requested from the dashboard)."]);
+
+    const id = added.json.id;
+    const put = (matches) => request(port, { method: "PUT", path: "/api/curator/priority-matches", headers: bearer, body: { matches } });
+    assert.equal((await put([{ priority_id: id, suggestions: [{ type: "agent", agent_key: "other" }, { type: "boss" }] }])).status, 400);
+    assert.equal((await call("GET", "/api/planner")).json.priorities[0].suggestions.length, 0, "a rejected batch saves nothing");
+    const ok = await put([{ priority_id: id, suggestions: [{ type: "agent", agent_key: "other", reason: "It ran the export" }, { type: "agent", agent_key: "ghost" }] }, { priority_id: "nope", suggestions: [] }]);
+    assert.deepEqual([ok.json.updated, ok.json.unknown_agent_keys, ok.json.unknown_priority_ids], [1, ["ghost"], ["nope"]]);
+    let p = (await call("GET", "/api/planner")).json.priorities[0];
+    assert.deepEqual([p.text, p.links.length, p.suggestions.map((s) => [s.key, s.source, s.reason])], ["Ship the export", 0, [["agent:other", "curator", "It ran the export"]]]);
+
+    const accepted = await call("POST", `/api/planner/priorities/${id}/suggestion`, { key: "agent:other", accept: true });
+    assert.equal(accepted.json.linked, "agent:other");
+    p = (await call("GET", "/api/planner")).json.priorities[0];
+    assert.deepEqual([p.links.map((l) => l.agentKey), p.owner.kind, p.suggestions], [["other"], "agent", []]);
+    const ctx = (await request(port, { path: "/api/curator/context", headers: bearer })).json;
+    assert.deepEqual([ctx.today.priorities[0].links, ctx.due.matches], [[{ agent_key: "other" }], []]);
+  }, { clock: () => nov(24, 9, 30) });
+});
+
+test("planner: the curator's diary and weekly drafts are checked, and the context says what's due", async () => {
+  await withHub(async ({ port, bearer, state }) => {
+    const put = (p, body) => request(port, { method: "PUT", path: p, headers: bearer, body });
+    let ctx = (await request(port, { path: "/api/curator/context", headers: bearer })).json;
+    assert.deepEqual([ctx.today.date, ctx.due.weekly_review, ctx.week?.start], ["2026-11-27", "2026-11-23", "2026-11-23"]);
+    assert.equal((await put("/api/curator/diary-draft", { date: "2026-11-28", markdown: "x" })).status, 400, "not a future day");
+    assert.equal((await put("/api/curator/diary-draft", { date: "2026-11-27", markdown: "" })).status, 400, "not empty");
+    assert.equal((await put("/api/curator/diary-draft", { date: "2026-11-27", markdown: "### Today\nGood." })).status, 200);
+    assert.equal((await put("/api/curator/weekly-review-draft", { week: "2026-11-24", markdown: "x" })).status, 400, "weeks start on Monday");
+    assert.equal((await put("/api/curator/weekly-review-draft", { week: "2026-11-23", markdown: "A good week.", focus_goals: "ship" })).status, 400);
+    assert.equal((await put("/api/curator/weekly-review-draft", { week: "2026-11-23", markdown: "A good week.", focus_goals: ["Ship v2", " "] })).status, 200);
+    ctx = (await request(port, { path: "/api/curator/context", headers: bearer })).json;
+    assert.equal(ctx.due.weekly_review, null);
+    const pl = (await state()).planner;
+    assert.deepEqual([pl.diary.source, pl.week.review.source, pl.week.review.markdown, pl.week.review.goals], ["curator", "curator", "A good week.", ["Ship v2"]]);
+  }, { clock: () => nov(27, 16, 30) });
+});
+
+test("nudges go to the desktop notifier with a dashboard link and never the token; they stay in the bell when notifications are off", async () => {
+  const notes = [];
+  const clock = { now: nov(24, 9, 30) };
+  await withHub(async ({ hub, port, browser, state }) => {
+    assert.equal((await hub.tickNudges()).key, "plan:2026-11-24");
+    assert.deepEqual([notes.length, notes[0].title, notes[0].link], [1, "Plan your day", `http://127.0.0.1:${port}/#/`]);
+    assert.equal((await hub.tickNudges()), null, "once");
+    assert.equal((await request(port, { method: "POST", path: "/api/planner/notify-test", headers: browser, body: {} })).status, 200);
+    assert.equal(notes[1].tag, "test");
+
+    await request(port, { method: "PUT", path: "/api/planner/settings", headers: browser, body: { notifications: false } });
+    await request(port, { method: "POST", path: "/api/planner/priorities", headers: browser, body: { text: "Untouched" } });
+    clock.now = nov(24, 14, 5);
+    assert.equal((await hub.tickNudges()).kind, "checkin");
+    assert.equal(notes.length, 2, "notifications are off");
+    const bell = (await state()).planner.nudges;
+    assert.deepEqual([bell.recent.map((n) => n.kind), bell.unread], [["checkin", "plan"], 2]);
+    await request(port, { method: "POST", path: "/api/planner/nudges/read", headers: browser, body: {} });
+    assert.equal((await state()).planner.nudges.unread, 0);
+    assert.ok(!JSON.stringify(notes).includes(hub.token));
+    assert.equal((await request(port, { method: "PUT", path: "/api/planner/settings", headers: browser, body: { checkin_at: "22:00" } })).status, 400, "not in quiet hours");
+  }, { clock: () => clock.now, notify: async (n) => notes.push(n) });
+  await withHub(async ({ port, browser }) => {
+    assert.equal((await request(port, { method: "POST", path: "/api/planner/notify-test", headers: browser, body: {} })).status, 409, "no notifier here");
+  });
+});
+
+test("giving a priority to an agent sends the task and links the priority to whoever takes it", async () => {
+  await withHub(async ({ port, bearer, browser }) => {
+    await request(port, { method: "PUT", path: "/api/settings", headers: bearer, body: { orchestrator_session_id: "orch-1" } });
+    await ingest(port, bearer, "orch-1", [e("user.message", { content: "hi" })]);
+    const id = (await request(port, { method: "POST", path: "/api/planner/priorities", headers: browser, body: { text: "Fix the export" } })).json.id;
+    const missing = await request(port, { method: "POST", path: "/api/tasks", headers: browser, body: { text: "Fix the export", priority_id: "a1b2c3d4-0000-4000-8000-000000000000" } });
+    assert.equal(missing.status, 404);
+    const sent = await request(port, { method: "POST", path: "/api/tasks", headers: browser, body: { text: "Fix the export", priority_id: id } });
+    assert.deepEqual([sent.status, sent.json.target.sessionId, sent.json.linked_agent_key], [201, "orch-1", "other"]);
+    const polled = await request(port, { path: "/api/outbox/orch-1?wait=0", headers: bearer });
+    assert.equal(polled.json.messages.length, 1, "the unknown priority sent nothing");
+    const p = (await request(port, { path: "/api/planner", headers: bearer })).json.priorities[0];
+    assert.deepEqual(p.links.map((l) => l.agentKey), ["other"]);
+  }, { clock: () => nov(24, 10) });
+});

@@ -11,6 +11,8 @@ import { emptyAppInfo, readAppDb, groupFor } from "./appdb.mjs";
 import { Tailer, scanPrompts } from "./tail.mjs";
 import { STATE_PRIORITY, cut } from "./reducer.mjs";
 import { buildModel, taskDetail, answerBlock, promptedAt, AGENT_ICONS, AGENT_COLORS, plain, ms } from "./model.mjs";
+import { Planner, PlannerError, CANT_REASONS, isDate, weekStart } from "./planner.mjs";
+import { windowsToast } from "./notify.mjs";
 
 const PUBLIC_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), "public");
 const COOKIE = "agent_hub";
@@ -29,7 +31,11 @@ const MAX_MESSAGE_CHARS = 8000;
 const LOST_GRACE_MS = 10_000;
 const WAITING_TOOLS = { ask_user: "question", exit_plan_mode: "plan" };
 const NOTE_ACTIONS = ["message", "open_task", "open_url", "dismiss"];
+const SUGGESTION_TYPES = ["agent", "task", "start_agent", "only_you"];
 export const CURATOR_REFRESH_TEXT = "Refresh the Agent Hub agents and tasks (requested from the dashboard).";
+// New or reworded priorities are matched once the user stops typing for this long.
+const MATCH_DELAY_MS = 30_000;
+const NUDGE_INTERVAL_MS = 20_000;
 
 const SECURITY_HEADERS = {
   "X-Content-Type-Options": "nosniff",
@@ -334,6 +340,12 @@ export async function startHub(options = {}) {
   const touchModel = () => {
     modelDirty = true;
   };
+
+  // Daily priorities, the diary and the weekly review. `clock` only moves the planner's time (tests, screenshots).
+  const planner = new Planner(store, { now: options.clock ?? Date.now });
+  planner.onChange(touchModel);
+  // Shows a desktop notification for a nudge: main() passes the Windows toast; tests and other hosts have none.
+  const notify = options.notify ?? null;
 
   // ---------- settings ----------
 
@@ -659,6 +671,7 @@ export async function startHub(options = {}) {
         .map((v) => ({ id: v.id, title: v.title, state: v.state, live: v.live, lastEventAt: v.lastEventAt }))
         .sort((a, b) => ms(b.lastEventAt) - ms(a.lastEventAt)),
       model: rest,
+      planner: planner.view(model),
     };
   }
 
@@ -702,7 +715,9 @@ export async function startHub(options = {}) {
         overlay_received_at: ov?.received_at ?? null,
       },
       orchestrator_session_id: orchestratorSessionId(),
-      allowed: { icons: AGENT_ICONS, colors: AGENT_COLORS, note_action_types: NOTE_ACTIONS },
+      allowed: { icons: AGENT_ICONS, colors: AGENT_COLORS, note_action_types: NOTE_ACTIONS, suggestion_types: SUGGESTION_TYPES, cant_reasons: Object.keys(CANT_REASONS) },
+      // The user's day: today's priorities, what's due from the curator now, and the week while its review is due.
+      ...planner.context(model),
       agents: model.agents.map((a) => ({
         key: a.key,
         kind: a.kind,
@@ -1020,6 +1035,281 @@ export async function startHub(options = {}) {
     res.on("close", () => sseClients.delete(res));
   }
 
+  // ---------- planner (daily priorities, diary, weekly review) ----------
+
+  /** Asks the curator for a pass. Only ever because of something the user did; the hub never messages sessions on its own. */
+  function refreshCurator() {
+    const id = curatorSessionId();
+    if (!id) throw new HttpError(409, "No curator session is configured. Set curator_session_id in Settings.");
+    const existing = store.openPrompt(id, CURATOR_REFRESH_TEXT, 15 * 60_000);
+    if (existing) return { deduplicated: true, message: existing };
+    return { deduplicated: false, message: queuePrompt(id, CURATOR_REFRESH_TEXT) };
+  }
+
+  // Starting the day, or adding or rewording a priority after that, asks the curator to match priorities to agents: at
+  // once on start, otherwise when the user has paused for a moment, and only while a priority still waits for a match.
+  let matchTimer = null;
+  function askForMatches(delayMs) {
+    if (!curatorSessionId()) return null;
+    clearTimeout(matchTimer);
+    matchTimer = null;
+    const run = () => {
+      matchTimer = null;
+      if (closed || !planner.due(current().model).matches.length) return false;
+      refreshCurator();
+      return true;
+    };
+    if (!delayMs) return run() ? "asked" : null;
+    matchTimer = setTimeout(guard("curator-matches", run), delayMs);
+    matchTimer.unref?.();
+    return "soon";
+  }
+
+  function plannerDay(value) {
+    if (value === undefined || value === null) return planner.today();
+    if (!isDate(value)) fail("date must be a day like 2026-11-24");
+    return value;
+  }
+  function plannerWeek(value) {
+    if (value === undefined || value === null || value === "") return weekStart(planner.today());
+    if (!isDate(value) || weekStart(value) !== value) fail("week must be the Monday it starts on, like 2026-11-23");
+    return value;
+  }
+  /** A priority's link to an agent or a pipeline card; checked against the model unless it's being removed. */
+  function linkTarget(body, mustExist = true) {
+    if (typeof body.agent_key === "string") {
+      if (!AGENT_KEY_RE.test(body.agent_key)) fail("agent_key is not a valid agent key");
+      if (mustExist && !current().model.agents.some((a) => a.key === body.agent_key)) throw new HttpError(404, "unknown agent");
+      return { agent_key: body.agent_key };
+    }
+    if (typeof body.task_id === "string") {
+      if (!TASK_ID_RE.test(body.task_id)) fail("task_id is not a valid task id");
+      const t = mustExist ? current().model.tasks.find((x) => x.id === body.task_id) : null;
+      if (mustExist && (!t || !["session", "project"].includes(t.kind))) throw new HttpError(404, "unknown task");
+      return { task_id: body.task_id };
+    }
+    return fail("agent_key or task_id is required");
+  }
+
+  function acceptSuggestion(id, body) {
+    const key = typeof body.key === "string" && body.key.length <= 260 ? body.key : fail("key is required");
+    if (typeof body.accept !== "boolean") fail("accept must be true or false");
+    // Starting an agent goes through New task, which links whoever takes the task; then the chip has done its job.
+    if (!body.accept || key === "start_agent") {
+      planner.dismiss(id, key);
+      return { linked: null };
+    }
+    if (key === "only_you") {
+      planner.update(id, { mine: true });
+      planner.dismiss(id, key);
+      return { mine: true };
+    }
+    const m = /^(agent|task):(.+)$/.exec(key);
+    if (!m) fail("key must be agent:<key>, task:<id>, start_agent or only_you");
+    planner.link(id, linkTarget(m[1] === "agent" ? { agent_key: m[2] } : { task_id: m[2] }));
+    return { linked: key };
+  }
+
+  /** The curator's link suggestions for today's priorities. Each listed priority's suggestions replace its earlier ones. */
+  async function putPriorityMatches(req, res) {
+    const body = await readJson(req, 200_000);
+    const date = body.date ?? planner.today();
+    if (!isDate(date)) fail("date must be a day like 2026-11-24");
+    if (!Array.isArray(body.matches) || body.matches.length > 50) fail("matches must be an array of at most 50 entries");
+    const { model } = current();
+    const agents = new Set(model.agents.map((a) => a.key));
+    const tasks = new Set(model.tasks.filter((t) => t.kind === "session" || t.kind === "project").map((t) => t.id));
+    const unknown = { priorities: [], agents: new Set(), tasks: new Set() };
+    const updates = [];
+    // Everything is checked before anything is saved.
+    body.matches.forEach((entry, i) => {
+      const at = `matches[${i}]`;
+      if (!entry || typeof entry !== "object" || typeof entry.priority_id !== "string") fail(`${at}.priority_id is required`);
+      if (!Array.isArray(entry.suggestions) || entry.suggestions.length > 4) fail(`${at}.suggestions must be an array of at most 4`);
+      const list = [];
+      entry.suggestions.forEach((s, j) => {
+        const where = `${at}.suggestions[${j}]`;
+        if (!s || typeof s !== "object") fail(`${where} must be an object`);
+        if (!SUGGESTION_TYPES.includes(s.type)) fail(`${where}.type must be one of ${SUGGESTION_TYPES.join(", ")}`);
+        const reason = optString(s.reason, 160, `${where}.reason`);
+        if (s.type === "agent") {
+          if (typeof s.agent_key !== "string") fail(`${where}.agent_key is required`);
+          if (agents.has(s.agent_key)) list.push({ key: `agent:${s.agent_key}`, type: "agent", agent_key: s.agent_key, reason, source: "curator" });
+          else unknown.agents.add(s.agent_key);
+        } else if (s.type === "task") {
+          if (typeof s.task_id !== "string") fail(`${where}.task_id is required`);
+          if (tasks.has(s.task_id)) list.push({ key: `task:${s.task_id}`, type: "task", task_id: s.task_id, reason, source: "curator" });
+          else unknown.tasks.add(s.task_id);
+        } else if (s.type === "start_agent") {
+          list.push({ key: "start_agent", type: "start_agent", agent_name: optString(s.agent_name, 60, `${where}.agent_name`), reason, source: "curator" });
+        } else {
+          list.push({ key: "only_you", type: "only_you", reason, source: "curator" });
+        }
+      });
+      const pr = planner.get(entry.priority_id);
+      if (!pr || pr.day !== date) unknown.priorities.push(entry.priority_id);
+      else updates.push([pr.id, list]);
+    });
+    for (const [id, list] of updates) planner.setSuggestions(id, list);
+    return sendJson(res, 200, {
+      ok: true,
+      date,
+      updated: updates.length,
+      unknown_priority_ids: unknown.priorities,
+      unknown_agent_keys: [...unknown.agents],
+      unknown_task_ids: [...unknown.tasks],
+    });
+  }
+
+  async function plannerRoute(req, res, p, url) {
+    const done = (extra = {}, status = 200) => sendJson(res, status, { ok: true, ...extra });
+    const method = req.method;
+    let m;
+    if (method === "GET" && p === "/api/planner") return sendJson(res, 200, planner.view(current().model));
+    if (method === "GET" && p === "/api/planner/week") return sendJson(res, 200, planner.weekView(plannerWeek(url.searchParams.get("week")), current().model));
+    if (method === "GET" && p === "/api/planner/settings") return sendJson(res, 200, planner.settings());
+    if (method === "PUT" && p === "/api/planner/settings") return sendJson(res, 200, planner.setSettings(await readJson(req, 2000)));
+    if (method === "POST" && p === "/api/planner/priorities") {
+      const body = await readJson(req, 4000);
+      const day = plannerDay(body.date);
+      if (body.mine !== undefined && typeof body.mine !== "boolean") fail("mine must be true or false");
+      const links = body.agent_key !== undefined || body.task_id !== undefined ? [linkTarget(body)] : [];
+      const pr = planner.add(day, body.text, { mine: body.mine === true, links });
+      const curator = planner.dayInfo(day).startedAt && !links.length && !pr.mine ? askForMatches(MATCH_DELAY_MS) : null;
+      return done({ id: pr.id, curator }, 201);
+    }
+    if (method === "POST" && p === "/api/planner/reorder") {
+      const body = await readJson(req, 10_000);
+      planner.reorder(plannerDay(body.date), body.ids);
+      return done();
+    }
+    if (method === "POST" && p === "/api/planner/start") {
+      const body = await readJson(req, 1000);
+      planner.start(plannerDay(body.date));
+      return done({ curator: askForMatches(0) });
+    }
+    if (method === "POST" && p === "/api/planner/mute") {
+      const body = await readJson(req, 1000);
+      planner.setMuted(plannerDay(body.date), body.muted);
+      return done({ muted: body.muted });
+    }
+    if (method === "PUT" && p === "/api/planner/diary") {
+      const body = await readJson(req, 100_000);
+      planner.saveDiary(plannerDay(body.date), body.markdown);
+      return done();
+    }
+    if (method === "POST" && p === "/api/planner/finish") {
+      const body = await readJson(req, 20_000);
+      const day = plannerDay(body.date);
+      if (body.markdown !== undefined) planner.saveDiary(day, body.markdown);
+      return done({ moved: planner.finish(day, body.decisions ?? []) });
+    }
+    if (method === "POST" && p === "/api/planner/reopen-day") {
+      const body = await readJson(req, 1000);
+      planner.reopenDay(plannerDay(body.date));
+      return done();
+    }
+    if (method === "PUT" && p === "/api/planner/review") {
+      const body = await readJson(req, 100_000);
+      if (body.markdown === undefined && body.focus_goals === undefined) fail("markdown or focus_goals is required");
+      planner.saveReview(plannerWeek(body.week), { markdown: body.markdown, goals: body.focus_goals });
+      return done();
+    }
+    if (method === "POST" && p === "/api/planner/review/accept") {
+      const body = await readJson(req, 100_000);
+      const week = plannerWeek(body.week);
+      // Accepting keeps what's shown (your edits, else the curator's or the hub's draft) unless the request says otherwise.
+      const shown = planner.weekView(week, current().model).review;
+      planner.acceptReview(week, { markdown: body.markdown ?? shown.markdown, goals: body.focus_goals ?? shown.goals });
+      return done();
+    }
+    if (method === "POST" && p === "/api/planner/review/reopen") {
+      const body = await readJson(req, 1000);
+      planner.reopenReview(plannerWeek(body.week));
+      return done();
+    }
+    if (method === "POST" && p === "/api/planner/nudges/read") {
+      await readJson(req, 1000);
+      planner.markNudgesRead(planner.today());
+      return done();
+    }
+    if (method === "POST" && p === "/api/planner/notify-test") {
+      await readJson(req, 1000);
+      if (!notify) throw new HttpError(409, "Desktop notifications aren't available here: they need Windows.");
+      try {
+        await notify({ title: "Agent Hub notifications work", body: "Nudges about your priorities show up like this. Click one to open the dashboard.", link: `${baseUrl()}/#/`, tag: "test" });
+      } catch (err) {
+        throw new HttpError(502, `The notification couldn't be shown (${err?.message || err}).`);
+      }
+      return done();
+    }
+    if ((m = p.match(/^\/api\/planner\/priorities\/([^/]+)(?:\/([a-z]+))?$/))) {
+      const id = idParam(m[1], MESSAGE_ID_RE);
+      const action = m[2];
+      if (!action && method === "PATCH") {
+        const body = await readJson(req, 4000);
+        const before = planner.need(id);
+        const pr = planner.update(id, body);
+        const reworded = pr.text !== before.text && pr.status === "open" && !pr.mine && !pr.links.length && planner.dayInfo(pr.day).startedAt;
+        return done({ curator: reworded ? askForMatches(MATCH_DELAY_MS) : null });
+      }
+      if (!action && method === "DELETE") {
+        await readJson(req, 1000);
+        planner.remove(id);
+        return done();
+      }
+      if (method !== "POST" || !action) throw new HttpError(405, "method not allowed");
+      const body = await readJson(req, 4000);
+      if (action === "link") {
+        const link = linkTarget(body);
+        planner.link(id, link);
+        return done({ link });
+      }
+      if (action === "unlink") {
+        planner.unlink(id, linkTarget(body, false));
+        return done();
+      }
+      if (action === "suggestion") return done(acceptSuggestion(id, body));
+      if (action === "push") {
+        if (!["tomorrow", "next_week"].includes(body.to)) fail("to must be tomorrow or next_week");
+        return done({ pushed_to: planner.push(id, body.to).pushedTo });
+      }
+      if (action === "cant") return done({ status: planner.cantDo(id, body.reason, body.note, body.then ?? "flag").status });
+      if (action === "drop") return done({ status: planner.drop(id).status });
+      if (action === "reopen") return done({ status: planner.reopen(id).status });
+      if (action === "keep") return done({ id: planner.keep(id, plannerDay(body.date)).id }, 201);
+      if (action === "discard") return done({ status: planner.discard(id, plannerDay(body.date)).status });
+    }
+    throw new HttpError(404, "not found");
+  }
+
+  const baseUrl = () => `http://127.0.0.1:${port}`;
+  let nudging = false;
+  /** Sends the next nudge that's due, at most one per tick, and returns it. Links never carry the token. */
+  async function tickNudges() {
+    if (nudging || closed) return null;
+    nudging = true;
+    try {
+      const due = planner.dueNudges(current().model);
+      for (const n of due) if (n.skip) planner.recordNudge(n, false);
+      const next = due.find((n) => !n.skip);
+      if (!next) return null;
+      // Recorded before it's shown, so a nudge that fails to show never repeats.
+      planner.recordNudge(next, true);
+      if (notify && planner.settings().notifications) {
+        try {
+          await notify({ title: next.title, body: next.body, link: `${baseUrl()}/${next.link}`, tag: next.key });
+        } catch (err) {
+          planner.nudgeError(next.key, err?.message || err);
+          log("[agent-hub] notification failed:", err?.message || err);
+        }
+      }
+      return next;
+    } finally {
+      nudging = false;
+    }
+  }
+
   // ---------- routes ----------
 
   async function handle(req, res) {
@@ -1146,6 +1436,9 @@ export async function startHub(options = {}) {
       if (!text) fail("text is required");
       const repo = optString(body.repo, 200, "repo");
       const key = body.agent_key ?? null;
+      // Given for one of the user's priorities ("Give to an agent"): the priority gets linked to whoever takes it.
+      const priority = body.priority_id === undefined || body.priority_id === null ? null
+        : typeof body.priority_id === "string" ? planner.need(body.priority_id) : fail("priority_id must be a string");
       let target;
       let prompt;
       if (!key || key === "orchestrator") {
@@ -1160,7 +1453,16 @@ export async function startHub(options = {}) {
         prompt = `New task from the Agent Hub dashboard${repo ? ` (repository: ${repo})` : ""}:\n\n${text}`;
       }
       const message = queuePrompt(target, prompt);
-      return sendJson(res, 201, { ok: true, message, target: { sessionId: target, title: titleOf(target), live: sessionLive(target) } });
+      let linked = null;
+      if (priority) {
+        const { model } = current();
+        const agent = key && key !== "orchestrator" ? model.agents.find((a) => a.key === key) : model.agents.find((a) => a.sessionIds.includes(target));
+        if (agent) {
+          planner.link(priority.id, { agent_key: agent.key });
+          linked = agent.key;
+        }
+      }
+      return sendJson(res, 201, { ok: true, message, target: { sessionId: target, title: titleOf(target), live: sessionLive(target) }, linked_agent_key: linked });
     }
     if (req.method === "GET" && (m = p.match(/^\/api\/tasks\/([^/]+)$/))) {
       const task = findTask(idParam(m[1], TASK_ID_RE));
@@ -1315,19 +1617,33 @@ export async function startHub(options = {}) {
     }
     if (req.method === "POST" && p === "/api/curator/refresh") {
       await readJson(req, 1000);
-      const id = curatorSessionId();
-      if (!id) throw new HttpError(409, "No curator session is configured. Set curator_session_id in Settings.");
-      // Only ever sent because the user pressed Refresh; the hub never messages sessions on its own.
-      const existing = store.openPrompt(id, CURATOR_REFRESH_TEXT, 15 * 60_000);
-      if (existing) return sendJson(res, 200, { ok: true, deduplicated: true, message: existing });
-      return sendJson(res, 201, { ok: true, deduplicated: false, message: queuePrompt(id, CURATOR_REFRESH_TEXT) });
+      const result = refreshCurator();
+      return sendJson(res, result.deduplicated ? 200 : 201, { ok: true, ...result });
     }
+    if (req.method === "PUT" && p === "/api/curator/priority-matches") return putPriorityMatches(req, res);
+    if (req.method === "PUT" && p === "/api/curator/diary-draft") {
+      const body = await readJson(req, 100_000);
+      if (!isDate(body.date)) fail("date must be a day like 2026-11-24");
+      if (body.date > planner.today()) fail("date can't be in the future");
+      planner.saveDiaryDraft(body.date, body.markdown);
+      return sendJson(res, 200, { ok: true, date: body.date });
+    }
+    if (req.method === "PUT" && p === "/api/curator/weekly-review-draft") {
+      const body = await readJson(req, 100_000);
+      if (!isDate(body.week) || weekStart(body.week) !== body.week) fail("week must be the Monday it starts on, like 2026-11-23");
+      if (body.week > planner.today()) fail("week can't be in the future");
+      if (body.focus_goals !== undefined && !Array.isArray(body.focus_goals)) fail("focus_goals must be an array of strings");
+      planner.saveReviewDraft(body.week, { markdown: body.markdown, goals: body.focus_goals });
+      return sendJson(res, 200, { ok: true, week: body.week });
+    }
+
+    if (p === "/api/planner" || p.startsWith("/api/planner/")) return plannerRoute(req, res, p, url);
     throw new HttpError(404, "not found");
   }
 
   onRequest = (req, res) => {
     handle(req, res).catch((err) => {
-      const status = err instanceof HttpError ? err.status : 500;
+      const status = err instanceof HttpError || err instanceof PlannerError ? err.status : 500;
       if (status === 500) log("[agent-hub] request failed:", err);
       if (!res.headersSent) sendJson(res, status, { error: status === 500 ? "internal error" : err.message, ...(err.extra || {}) });
       else res.end();
@@ -1367,6 +1683,12 @@ export async function startHub(options = {}) {
       for (const res of sseClients) res.write(": ping\n\n");
     }, 15_000),
   ];
+  const nudgeEvery = options.nudgeIntervalMs ?? NUDGE_INTERVAL_MS;
+  if (nudgeEvery > 0) {
+    timers.push(setInterval(() => {
+      tickNudges().catch((err) => log("[agent-hub] nudges failed:", err?.message || err));
+    }, nudgeEvery));
+  }
   setImmediate(guard("tail", tailTick));
 
   let closed = false;
@@ -1375,6 +1697,7 @@ export async function startHub(options = {}) {
     closed = true;
     scanStopped = true;
     for (const t of timers) clearInterval(t);
+    clearTimeout(matchTimer);
     for (const res of sseClients) res.end();
     sseClients.clear();
     await new Promise((resolve) => {
@@ -1388,7 +1711,7 @@ export async function startHub(options = {}) {
     store.close();
   }
 
-  return { port, token, url: `http://127.0.0.1:${port}`, store, server, close, state: () => current().payload, scanPrompts: scanAllPrompts };
+  return { port, token, url: `http://127.0.0.1:${port}`, store, server, close, state: () => current().payload, scanPrompts: scanAllPrompts, planner, tickNudges };
 }
 
 function extensionInstallDir() {
@@ -1408,7 +1731,7 @@ async function main() {
   }
   let hub;
   try {
-    hub = await startHub();
+    hub = await startHub({ notify: process.platform === "win32" ? windowsToast : null });
   } catch (err) {
     if (err?.code === "EADDRINUSE") {
       console.error(`Port ${process.env.AGENT_HUB_PORT || DEFAULT_PORT} is in use. Is the hub already running? Set AGENT_HUB_PORT to use another port.`);

@@ -126,6 +126,17 @@
     database: "M5 6c0-1.7 3.1-3 7-3s7 1.3 7 3-3.1 3-7 3-7-1.3-7-3zM5 6v12c0 1.7 3.1 3 7 3s7-1.3 7-3V6M5 12c0 1.7 3.1 3 7 3s7-1.3 7-3",
     repeat: "M17 2.5l3 3-3 3M4 11.5v-2a4 4 0 0 1 4-4h12M7 21.5l-3-3 3-3M20 12.5v2a4 4 0 0 1-4 4H4",
     globe: `${C(12, 12, 9)}M3 12h18M12 3c2.5 2.5 3.8 5.5 3.8 9s-1.3 6.5-3.8 9M12 3C9.5 5.5 8.2 8.5 8.2 12s1.3 6.5 3.8 9`,
+    sun: `${C(12, 12, 4)}M12 2.5v2M12 19.5v2M5.3 5.3l1.4 1.4M17.3 17.3l1.4 1.4M2.5 12h2M19.5 12h2M5.3 18.7l1.4-1.4M17.3 6.7l1.4-1.4`,
+    grip: { fill: true, d: `${C(9, 6, 1.5)}${C(15, 6, 1.5)}${C(9, 12, 1.5)}${C(15, 12, 1.5)}${C(9, 18, 1.5)}${C(15, 18, 1.5)}` },
+    more: { fill: true, d: `${C(5.5, 12, 1.7)}${C(12, 12, 1.7)}${C(18.5, 12, 1.7)}` },
+    ban: `${C(12, 12, 9)}M5.6 5.6l12.8 12.8`,
+    bellOff: "M8.2 6.4A6 6 0 0 1 18 11.5v4M6 11.5v5l-1.5 2h13M10 20.5a2 2 0 0 0 4 0M3.5 3.5l17 17",
+    link: "M10 14a4.5 4.5 0 0 0 6.4 0l3-3a4.5 4.5 0 0 0-6.4-6.4l-1.2 1.2M14 10a4.5 4.5 0 0 0-6.4 0l-3 3a4.5 4.5 0 0 0 6.4 6.4l1.2-1.2",
+    arrowUp: "M12 19V5M6 11l6-6 6 6",
+    arrowDown: "M12 5v14M6 13l6 6 6-6",
+    trash: "M4 7h16M9.5 7V4.5h5V7M6.5 7l1 13h9l1-13M10 11v5M14 11v5",
+    target: `${C(12, 12, 9)}${C(12, 12, 5)}${C(12, 12, 1.2)}`,
+    inbox: "M4 13.5h4.5l1.5 2.5h4l1.5-2.5H20M4 13.5 6.5 5h11l2.5 8.5V19H4z",
   };
   const SVG_NS = "http://www.w3.org/2000/svg";
   function icon(name, cls) {
@@ -380,10 +391,14 @@
     picked: new Map(), // agent key -> selected task id
     expanded: new Set(),
     feedAll: false, // activity feed: highlights only, or every tool call
+    editing: null, // the priority whose text is being edited
+    diaryEdit: false,
+    reviewEdit: null, // the week whose review text is being edited
   };
+  const drag = { id: null }; // the priority being dragged
   const drafts = new Map(); // text typed into inputs, kept across re-renders
   const sent = new Map(); // review item id -> time an answer was posted from this page
-  const cache = { task: new Map(), activity: new Map() };
+  const cache = { task: new Map(), activity: new Map(), week: new Map() };
   const overlays = []; // close functions, topmost last
 
   const orchName = () => S?.settings?.orchestrator_name || S?.orchestrator?.name || "Atlas";
@@ -547,7 +562,8 @@
 
   /** True while a re-render would disturb the user (mid-click, an open select, a text selection). */
   function busy() {
-    if (pointer.down) return true;
+    // A re-render mid-drag would drop the row being dragged.
+    if (pointer.down || drag.id) return true;
     const a = document.activeElement;
     if (a && a.tagName === "SELECT" && app.contains(a)) return true;
     const sel = document.getSelection();
@@ -585,7 +601,7 @@
     lastPage = pageKey;
     let page;
     try {
-      page = (PAGES[ui.route.page] || PAGES.overview)();
+      page = (PAGES[ui.route.page] || PAGES.today)();
     } catch (err) {
       console.error(err);
       page = emptyCard("This page hit a snag", String(err?.message || err));
@@ -638,10 +654,14 @@
       parts = [];
     }
     const q = new URLSearchParams(query);
+    // Today is the landing page; the team overview moved to #/team in 0.5.
+    if (!parts.length) return { page: "today" };
+    if (parts[0] === "team") return { page: "overview" };
+    if (parts[0] === "week") return { page: "week", key: parts[1] || null };
     if (parts[0] === "agent" && parts[1]) return { page: "agent", key: parts[1], task: q.get("task") };
     if (parts[0] === "review") return { page: "review", item: parts[1] || null };
     if (["schedule", "usage", "settings"].includes(parts[0])) return { page: parts[0] };
-    return { page: "overview" };
+    return { page: "today" };
   }
   function go(hash) {
     if (location.hash === hash) {
@@ -716,18 +736,23 @@
   function rail() {
     const page = ui.route.page;
     const c = S.model.counts;
+    const P = S.planner;
     const badge = c.needs ? h("span", { class: "badge t-purple", title: `${c.needs} need you` }, c.needs)
       : c.review ? h("span", { class: "badge t-orange", title: `${c.review} to review` }, c.review) : null;
-    const item = (id, ic, label, extra) => h("a", {
-      class: `rail-item${page === id || (id === "overview" && page === "agent") ? " on" : ""}`,
-      href: id === "overview" ? "#/" : `#/${id}`,
+    // Today asks for attention when it's time to plan or wrap up, a nudge is unread, or a priority's agent needs you.
+    const todayDot = P && (P.attention || P.nudges.unread || P.counts.needs)
+      ? h("i", { class: `rail-dot ${P.counts.needs ? "t-purple" : "t-orange"}` }) : null;
+    const item = (id, ic, label, extra, href = `#/${id}`, on = page === id) => h("a", {
+      class: `rail-item${on ? " on" : ""}`,
+      href,
       title: label,
       "aria-label": label,
     }, icon(ic), extra);
     return h("nav", { class: "rail" },
       h("a", { class: "logo", href: "#/", title: "Agent Hub" }, icon("logo")),
       h("div", { class: "rail-items" },
-        item("overview", "grid", "Your AI team"),
+        item("today", "sun", "Today", todayDot, "#/", page === "today" || page === "week"),
+        item("team", "grid", "Your AI team", null, "#/team", page === "overview" || page === "agent"),
         item("review", "review", "Review queue", badge),
         item("schedule", "calendar", "Schedule"),
         item("usage", "usage", "Usage"),
@@ -740,28 +765,33 @@
     const home = h("a", { href: "#/" }, "Agent Hub");
     const sep = h("span", { class: "sep" }, "›");
     switch (ui.route.page) {
+      case "today": return [[home, sep, h("span", {}, S.planner ? longDate(S.planner.date) : "Today")], greeting()];
+      case "week": return [[home, sep, h("a", { href: "#/" }, "Today"), h("span", { class: "sep" }, "›"), h("span", {}, "Week")], "Weekly review"];
       case "agent": {
         const a = D.agents.get(ui.route.key);
-        return [[home, sep, h("span", {}, a ? (a.kind === "project" ? "Project" : a.kind === "automation" ? "Automation" : a.kind === "workflow" ? "Workflow" : "Agent") : "Agent")], a?.name || "Agent"];
+        return [[home, sep, h("a", { href: "#/team" }, "Team"), h("span", { class: "sep" }, "›"),
+          h("span", {}, a ? (a.kind === "project" ? "Project" : a.kind === "automation" ? "Automation" : a.kind === "workflow" ? "Workflow" : "Agent") : "Agent")], a?.name || "Agent"];
       }
       case "review": return [[home, sep, h("span", {}, "Review")], "Review queue"];
       case "schedule": return [[home, sep, h("span", {}, "Schedule")], "Schedule"];
       case "usage": return [[home, sep, h("span", {}, "Usage")], "Usage"];
       case "settings": return [[home, sep, h("span", {}, "Settings")], "Settings"];
-      default: return [[home, h("span", {}, `· ${plural(visible, "agent")}`)], "Your AI team"];
+      default: return [[home, sep, h("span", {}, `Team · ${plural(visible, "agent")}`)], "Your AI team"];
     }
   }
 
   function header() {
     const [crumbs, title] = titles();
     const needs = S.model.counts.needs;
+    const nudges = S.planner?.nudges?.unread || 0;
+    const label = needs ? `${needs} need you` : nudges ? `${plural(nudges, "new nudge")}` : "Nothing needs you";
     return h("header", { class: "head" },
       h("div", { class: "head-l" }, h("div", { class: "crumbs" }, crumbs), h("h1", { class: "title" }, title)),
       h("div", { class: "head-r" },
         h("button", { class: "ask", onclick: () => openPalette() }, icon("sparkle", "spark"),
           h("span", { class: "ask-text" }, `Ask ${orchName()} anything…`), h("kbd", {}, IS_MAC ? "⌘K" : "Ctrl K")),
-        h("button", { class: "icon-btn bell", title: needs ? `${needs} need you` : "Nothing needs you", "aria-label": "Needs you", onclick: toggleBell },
-          icon("bell"), needs ? h("i", { class: "bell-dot" }) : null)));
+        h("button", { class: "icon-btn bell", title: label, "aria-label": `Needs you and nudges: ${label}`, onclick: toggleBell },
+          icon("bell"), needs || nudges ? h("i", { class: "bell-dot" }) : null)));
   }
 
   function banners() {
@@ -951,7 +981,7 @@
     const a = key ? D.agents.get(key) : null;
     if (!a) {
       return emptyCard("This agent isn't in view", "It may be hidden, or it hasn't done anything for a while.",
-        h("a", { class: "btn soft", href: "#/" }, icon("back"), "Back to your team"));
+        h("a", { class: "btn soft", href: "#/team" }, icon("back"), "Back to your team"));
     }
     // A Project's own card isn't a task here: its sessions are, so you can drill into each one.
     const tasks = S.model.tasks
@@ -965,7 +995,7 @@
   function profile(a, t) {
     return h("section", { class: "card col prof", "data-scroll": `prof:${a.key}` },
       h("div", { class: "prof-top" },
-        h("button", { class: "round-btn", title: "Back", "aria-label": "Back", onclick: () => (history.length > 1 ? history.back() : go("#/")) }, icon("back")),
+        h("button", { class: "round-btn", title: "Back", "aria-label": "Back", onclick: () => (history.length > 1 ? history.back() : go("#/team")) }, icon("back")),
         h("div", { class: "row gap" }, flagAgent(a, "round-btn flag-round"), statusPill(a.status))),
       avatar(a, "xl"),
       h("h2", { class: "prof-name" }, a.name),
@@ -1700,6 +1730,7 @@
             disabled: !st.curator_session_id,
             onclick: (e) => act(e.currentTarget, () => api("POST", "/api/curator/refresh", {}), (r) => (r.deduplicated ? "A refresh is already queued" : "Refresh requested")),
           }, icon("refresh"), "Refresh now"))),
+      plannerSettingsCard(),
       h("section", { class: "card pad" },
         h("h2", { class: "panel-title" }, "View"),
         h("div", { class: "form two" },
@@ -1738,7 +1769,787 @@
           row("Copilot app data", S.hub.appDb?.ok ? "Readable (read-only)" : `Unavailable${S.hub.appDb?.error ? `: ${cut(S.hub.appDb.error, 80)}` : ""}`))));
   }
 
-  const PAGES = { overview: pageOverview, agent: pageAgent, review: pageReview, schedule: pageSchedule, usage: pageUsage, settings: pageSettings };
+  function plannerSettingsCard() {
+    const P = S.planner;
+    if (!P) return null;
+    const s = P.settings;
+    const FIELDS = ["plan_at", "checkin_at", "wrapup_at", "weekly_day", "weekly_at", "notifications"];
+    const val = (k) => (drafts.has(`plan:${k}`) ? drafts.get(`plan:${k}`) : s[k]);
+    const time = (k) => draftInput("input", `plan:${k}`, { class: "input", type: "time", step: "300", value: s[k] });
+    const field = (label, ...kids) => h("label", { class: "ffield" }, h("span", { class: "flabel" }, label), ...kids);
+    const day = h("select", {
+      class: "input",
+      "data-k": "plan:weekly_day",
+      onchange: (e) => {
+        drafts.set("plan:weekly_day", Number(e.target.value));
+        e.target.blur();
+      },
+    }, WEEKDAY_NAMES.map((name, i) => h("option", { value: String(i), selected: Number(val("weekly_day")) === i }, name)));
+    const notif = h("input", { type: "checkbox", checked: !!val("notifications"), onchange: (e) => drafts.set("plan:notifications", e.target.checked) });
+    const save = async (btn) => {
+      const body = Object.fromEntries(FIELDS.map((k) => [k, val(k)]));
+      body.weekly_day = Number(body.weekly_day);
+      body.notifications = notif.checked;
+      if (await act(btn, () => api("PUT", "/api/planner/settings", body), "Planning times saved")) {
+        for (const k of FIELDS) drafts.delete(`plan:${k}`);
+        rerender();
+      }
+    };
+    return h("section", { class: "card pad" },
+      h("h2", { class: "panel-title" }, "Daily planning"),
+      h("p", { class: "sub" }, `When the hub nudges you about your priorities. Nothing fires between ${hhmm(P.nudges.quiet.from)} and ${hhmm(P.nudges.quiet.until)}, and there are no daily nudges on weekends. A nudge missed while the hub was down comes once when it's back, on the same day.`),
+      h("div", { class: "form two" },
+        field("Plan your day (only if nothing is planned)", time("plan_at")),
+        field("Check-in (priorities nobody has touched)", time("checkin_at")),
+        field("Wrap-up and diary", time("wrapup_at")),
+        field("Weekly review", h("div", { class: "row gap-s nowrap" }, day, time("weekly_at")))),
+      h("label", { class: "check" }, notif, h("span", {}, "Show nudges as Windows notifications too (they always show in the bell)")),
+      h("p", { class: "muted small" }, "Clicking a notification opens the dashboard in your default browser. If that browser isn't signed in to the hub yet, run ",
+        h("code", {}, "npm run url"), " once and open the link it prints there. Notifications never contain your token."),
+      h("div", { class: "row gap" },
+        h("button", { class: "btn primary", onclick: (e) => save(e.currentTarget) }, "Save"),
+        h("button", { class: "btn soft", onclick: (e) => act(e.currentTarget, () => api("POST", "/api/planner/notify-test", {}), "Test notification sent: look at the corner of your screen") }, icon("bell"), "Send a test notification")));
+  }
+
+  // ---------- page: today (priorities, diary, nudges) ----------
+
+  const CANT = [["blocked", "Blocked"], ["someone_else", "Needs someone else"], ["no_time", "No time"]];
+  const NUDGE_ICON = { plan: ["sun", "orange"], checkin: ["clock", "blue"], wrapup: ["moon", "indigo"], weekly: ["calendar", "green"], need: ["help", "purple"] };
+  const PRIO_ORDER = { open: 0, done: 1, blocked: 2, pushed: 3, dropped: 4 };
+  const LINK_STATUS = { review: "has a result for you", queued: "queued", done: "done", idle: "idle" };
+  const WEEKDAY_NAMES = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+  const prioUrl = (id, action) => `/api/planner/priorities/${enc(id)}${action ? `/${action}` : ""}`;
+  const prioPost = (btn, id, action, body, ok) => act(btn, () => api("POST", prioUrl(id, action), body || {}), ok);
+  const inSentence = (label) => (/^(Today|Tomorrow|Yesterday)$/.test(label) ? label.toLowerCase() : label);
+  const onDay = (label) => (/^(Today|Yesterday)$/.test(label) ? label.toLowerCase() : `on ${label}`);
+  const oneLine = (s, n) => cut(String(s || "").replace(/\s+/g, " ").trim(), n);
+  function hhmm(t) {
+    const [hr, mi] = String(t || "0:0").split(":").map(Number);
+    return new Date(2000, 0, 1, hr, mi).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  }
+  function dateOf(key) {
+    const [y, m, d] = String(key).split("-").map(Number);
+    return new Date(y, m - 1, d);
+  }
+  const longDate = (key) => dateOf(key).toLocaleDateString([], { weekday: "long", month: "long", day: "numeric" });
+  const shortDate = (key) => dateOf(key).toLocaleDateString([], { month: "short", day: "numeric" });
+  function greeting() {
+    const hr = new Date().getHours();
+    const daypart = S.planner?.daypart || (hr < 12 ? "morning" : hr < 18 ? "afternoon" : "evening");
+    const first = String(S.hub.user?.name || "").trim().split(/\s+/)[0];
+    return first ? `Good ${daypart}, ${first}` : `Good ${daypart}`;
+  }
+
+  function pageToday() {
+    const P = S.planner;
+    if (!P) return emptyCard("Daily planning needs a newer hub", "Restart the hub to get Agent Hub 0.5.");
+    return h("div", { class: "today" },
+      h("div", { class: "today-main" }, planCard(P), P.phase === "plan" ? null : diaryCard(P)),
+      h("div", { class: "today-side" }, teamCard(), weekCard(P), nudgeCard(P)));
+  }
+
+  function planCard(P) {
+    const planning = P.phase === "plan";
+    const rows = [...P.priorities].sort((a, b) => PRIO_ORDER[a.status] - PRIO_ORDER[b.status] || a.position - b.position);
+    const c = P.counts;
+    return h("section", { class: `card plan${planning ? " planning" : ""}` },
+      planning
+        ? h("div", { class: "plan-intro" },
+          h("div", { class: "plan-date" }, icon("sun"), longDate(P.date)),
+          h("h2", { class: "plan-q" }, "What matters today?"),
+          h("p", { class: "plan-sub" }, "Add 3 to 5 priorities. The curator matches your agents to them, and you get a nudge when something stalls."))
+        : h("div", { class: "plan-head" },
+          h("div", { class: "grow" }, h("h2", { class: "panel-title" }, "Today's priorities"), h("div", { class: "sub" }, dayLine(c))),
+          P.phase === "day" ? h("button", { class: "btn sm soft", onclick: () => openFinishDay(P) }, icon("moon"), "Finish day") : null),
+      !planning && c.total ? h("div", { class: "plan-bar" }, bar((c.done / c.total) * 100, "green")) : null,
+      P.focusGoals.length ? h("div", { class: "focus" }, h("span", { class: "focus-l" }, icon("target"), "This week's focus"), P.focusGoals.map((g) => h("span", { class: "goal" }, g))) : null,
+      phaseCallout(P),
+      rows.length ? h("div", { class: "prios" }, rows.map((p) => prioRow(p, P, rows))) : null,
+      P.phase === "finished" ? null : addBox(P),
+      planning && P.priorities.length > 5 ? h("div", { class: "muted small plan-hint" }, "That's more than 5. A short list is easier to finish: push the rest to tomorrow from their ⋯ menu.") : null,
+      P.carryovers.length ? carryBox(P) : null,
+      planning ? h("div", { class: "plan-foot" },
+        h("span", { class: "muted small grow" }, P.priorities.length
+          ? "Starting your day asks the curator to match agents to these. Nothing is sent to your agents."
+          : "Your list is saved as you type. Start the day when it looks right."),
+        h("button", { class: "btn primary", disabled: !P.priorities.length, onclick: (e) => startDay(e.currentTarget) }, "Start my day", icon("forward"))) : null);
+  }
+
+  function dayLine(c) {
+    if (!c.total) return "Nothing planned yet. Add what matters below.";
+    const parts = [`${c.done} of ${c.total} done`];
+    if (c.working) parts.push(`${c.working} being worked on`);
+    if (c.needs) parts.push(`${c.needs} need${c.needs === 1 ? "s" : ""} you`);
+    return parts.join(" · ");
+  }
+
+  function phaseCallout(P) {
+    if (P.phase === "wrapup") {
+      return h("div", { class: "callout t-indigo" }, icon("moon"),
+        h("div", { class: "grow" }, h("b", {}, "Time to wrap up. "), "Tick off what's done and look over the diary, then finish the day: what's left moves to tomorrow or next week, or gets dropped."),
+        h("button", { class: "btn sm primary", onclick: () => openFinishDay(P) }, "Finish day"));
+    }
+    if (P.phase === "finished") {
+      return h("div", { class: "callout t-green" }, icon("check"),
+        h("div", { class: "grow" }, h("b", {}, `Day finished at ${clockOnly(P.finishedAt)}. `), "What you moved on is waiting in that day's plan."),
+        h("button", { class: "btn sm soft", onclick: (e) => act(e.currentTarget, () => api("POST", "/api/planner/reopen-day", {}), "Day reopened") }, icon("undo"), "Reopen"));
+    }
+    return null;
+  }
+
+  async function startDay(btn) {
+    const r = await act(btn, () => api("POST", "/api/planner/start", {}));
+    if (r) toast(r.curator === "asked" ? "Day started. The curator is matching agents to your priorities." : "Day started.");
+  }
+
+  function prioRow(p, P, rows) {
+    const open = p.status === "open";
+    return h("div", {
+      class: `prio s-${p.status}`,
+      "data-id": p.id,
+      ondragover: (e) => dragOver(e, p.id),
+      ondragleave: (e) => e.currentTarget.classList.remove("drop-before", "drop-after"),
+      ondrop: (e) => dropOn(e, p.id, rows),
+    },
+    h("span", { class: "prio-grip", title: "Drag to reorder", draggable: "true", ondragstart: (e) => dragStart(e, p.id), ondragend: dragEnd }, icon("grip")),
+    prioCheck(p),
+    h("div", { class: "prio-main" },
+      ui.editing === p.id ? prioEditor(p) : h("div", { class: "prio-text" },
+        h("span", { class: open ? "prio-t editable" : "prio-t", title: open ? "Click to edit" : null, onclick: open ? () => editPrio(p) : null }, p.text),
+        p.carried ? h("span", { class: "tag", title: `Carried over from an earlier day${p.slips > 1 ? `, ${p.slips} times` : ""}` }, p.slips > 1 ? `carried ×${p.slips}` : "carried over") : null),
+      prioLine(p),
+      open ? suggestionChips(p) : null,
+      open && p.live?.status === "working" && partway(p.live.progressPct) ? h("div", { class: "prio-bar" }, bar(p.live.progressPct, "blue")) : null),
+    h("div", { class: "prio-right" }, ownerChip(p), prioPill(p),
+      h("button", { class: "more-btn", title: "More", "aria-label": `More for “${cut(p.text, 40)}”`, "aria-haspopup": "menu", onclick: (e) => openMenu(e.currentTarget, prioMenu(p, P, rows)) }, icon("more"))));
+  }
+
+  function prioCheck(p) {
+    if (p.status === "open" || p.status === "done") {
+      const done = p.status === "done";
+      return h("button", {
+        class: `pcheck${done ? " on" : ""}`,
+        title: done ? "Mark as not done" : "Mark as done",
+        "aria-label": done ? `Mark “${cut(p.text, 40)}” as not done` : `Mark “${cut(p.text, 40)}” as done`,
+        "aria-pressed": done ? "true" : "false",
+        onclick: (e) => act(e.currentTarget, () => api("PATCH", prioUrl(p.id), { done: !done })),
+      }, icon("check"));
+    }
+    return h("span", { class: `pcheck ghost s-${p.status}`, "aria-hidden": "true" }, icon({ pushed: "forward", dropped: "close", blocked: "ban" }[p.status]));
+  }
+
+  function prioLine(p) {
+    const why = p.cant ? `${p.cant.label}${p.cant.note ? `: ${p.cant.note}` : ""}` : "";
+    if (p.status === "pushed") return h("div", { class: "prio-line" }, p.cant ? `Couldn't do it today (${why}). ` : "", `Moved to ${inSentence(p.pushedLabel)}.`);
+    if (p.status === "dropped") return h("div", { class: "prio-line" }, "Dropped.");
+    if (p.status === "blocked") return h("div", { class: "prio-line t-red" }, `Can't do: ${why || "blocked"}`);
+    return p.links.length ? h("div", { class: "prio-links" }, p.links.map(linkChip)) : null;
+  }
+
+  // A percentage says something only while it's under way; 100% while still working reads as a glitch.
+  const partway = (pct) => pct > 0 && pct < 100;
+
+  function linkChip(l) {
+    if (l.missing) return h("span", { class: "lchip missing", title: "It's no longer in view" }, icon("alert"), l.name);
+    const need = l.needs?.[0];
+    const href = need ? reviewHref(need.itemId) : agentHref(l.agentKey, l.kind === "task" ? l.taskId : null);
+    const label = need ? `needs you: ${oneLine(need.text, 70)}`
+      : l.status === "working" ? `working${partway(l.progressPct) ? ` · ${l.progressPct}%` : ""}${l.line ? ` · ${oneLine(l.line, 60)}` : ""}`
+      : LINK_STATUS[l.status] || l.status || "";
+    return h("a", { class: `lchip t-${need ? "purple" : TONE[l.status] || "grey"}`, href, title: l.kind === "task" && l.agentName ? `${l.agentName}: ${l.name}` : l.name },
+      avatar({ icon: l.icon, color: l.color, name: l.name }, "xs"),
+      h("span", { class: "lchip-name" }, l.kind === "task" ? cut(l.name, 44) : l.name),
+      label ? h("span", { class: "lchip-st" }, label) : null);
+  }
+
+  function ownerChip(p) {
+    const o = p.owner;
+    if (o.kind === "you") return h("span", { class: "owner you", title: "You're doing this yourself" }, h("span", { class: "owner-me" }, initials()), "You");
+    if (o.kind === "agent") {
+      return h("span", { class: "owner", title: o.more ? `${o.name} and ${plural(o.more, "more link")}` : o.name },
+        avatar(o, "xs"), h("span", { class: "owner-name" }, o.name), o.more ? h("span", { class: "muted" }, `+${o.more}`) : null);
+    }
+    if (p.status !== "open") return null;
+    return h("button", { class: "owner none", title: "Link an agent or a task", onclick: () => openLinkPicker(p) }, icon("plus"), "Assign");
+  }
+
+  function prioPill(p) {
+    if (p.status === "done") return pill("green", "Done");
+    if (p.status === "pushed") return pill("grey", `→ ${p.pushedLabel}`);
+    if (p.status === "dropped") return pill("grey", "Dropped");
+    if (p.status === "blocked") return pill("red", "Can't do");
+    return p.live ? statusPill(p.live.status) : null;
+  }
+
+  function suggestionChips(p) {
+    if (!p.suggestions?.length) return null;
+    const byCurator = p.suggestions.some((s) => s.source === "curator");
+    return h("div", { class: "suggs" },
+      h("span", { class: "suggs-l", title: byCurator ? "Suggested by the curator" : "Suggested by the hub, from names that match" }, icon("sparkle"), "Suggested"),
+      p.suggestions.map((s) => h("span", { class: "sugg", title: s.reason || null },
+        s.type === "agent" || s.type === "task" ? avatar({ icon: s.icon, color: s.color }, "xs") : h("span", { class: "sugg-ic" }, icon(s.type === "only_you" ? "user" : "plus")),
+        h("span", { class: "sugg-name" }, s.type === "task" ? cut(s.name, 46) : s.name),
+        s.reason ? h("span", { class: "sugg-why" }, oneLine(s.reason, 70)) : null,
+        h("button", {
+          class: "sugg-yes",
+          title: s.type === "start_agent" ? "Give it to an agent" : s.type === "only_you" ? "Yes, it's mine" : "Link it",
+          "aria-label": `Accept: ${s.name}`,
+          onclick: (e) => acceptSuggestion(e.currentTarget, p, s),
+        }, icon("check")),
+        h("button", { class: "sugg-no", title: "Not this", "aria-label": `Dismiss: ${s.name}`, onclick: (e) => prioPost(e.currentTarget, p.id, "suggestion", { key: s.key, accept: false }) }, icon("close")))));
+  }
+
+  function acceptSuggestion(btn, p, s) {
+    if (s.type === "start_agent") {
+      // Starting an agent is a new task; sending it links the priority, and then the suggestion has done its job.
+      return openNewTask(null, { text: p.text, priorityId: p.id, onSent: () => api("POST", prioUrl(p.id, "suggestion"), { key: s.key, accept: true }).catch(() => {}) });
+    }
+    return prioPost(btn, p.id, "suggestion", { key: s.key, accept: true }, s.type === "only_you" ? "Marked as yours" : `Linked to ${cut(s.name, 40)}`);
+  }
+
+  function editPrio(p) {
+    ui.editing = p.id;
+    drafts.set(`prio:${p.id}`, p.text);
+    rerender();
+    app.querySelector(`[data-k="${CSS.escape(`prio:${p.id}`)}"]`)?.focus();
+  }
+  function prioEditor(p) {
+    const k = `prio:${p.id}`;
+    const input = draftInput("input", k, { class: "input prio-input", maxlength: "200", "aria-label": "Priority" });
+    const stop = () => {
+      ui.editing = null;
+      drafts.delete(k);
+      rerender();
+    };
+    const save = async () => {
+      const text = input.value.trim();
+      if (!text || text === p.text) return stop();
+      if (await act(null, () => api("PATCH", prioUrl(p.id), { text }))) stop();
+    };
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.isComposing) {
+        e.preventDefault();
+        save();
+      } else if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        stop();
+      }
+    });
+    // A re-render swaps the input for a fresh one and refocuses that, so only a real blur saves.
+    input.addEventListener("blur", () => setTimeout(() => {
+      if (ui.editing === p.id && document.activeElement?.dataset?.k !== k) save();
+    }, 0));
+    return input;
+  }
+
+  function prioMenu(p, P, rows) {
+    const i = rows.findIndex((r) => r.id === p.id);
+    const moves = [
+      i > 0 ? { ic: "arrowUp", label: "Move up", run: () => moveBy(rows, i, -1) } : null,
+      i < rows.length - 1 ? { ic: "arrowDown", label: "Move down", run: () => moveBy(rows, i, 1) } : null,
+    ];
+    const del = { ic: "trash", label: "Delete", danger: true, run: () => act(null, () => api("DELETE", prioUrl(p.id), {}), "Deleted") };
+    if (p.status !== "open") return [{ ic: "undo", label: "Back to open", run: () => prioPost(null, p.id, "reopen") }, "-", ...moves, "-", del];
+    const tomorrow = inSentence(P.push.tomorrow.label);
+    const sameDay = P.push.tomorrow.date === P.push.next_week.date;
+    return [
+      { ic: "link", label: "Link an agent or task…", run: () => openLinkPicker(p) },
+      { ic: "send", label: "Give it to an agent…", run: () => openNewTask(p.owner.kind === "agent" ? p.owner.agentKey : null, { text: p.text, priorityId: p.id }) },
+      { ic: "user", label: p.mine ? "Not mine after all" : "I'll do it myself", run: () => act(null, () => api("PATCH", prioUrl(p.id), { mine: !p.mine })) },
+      "-",
+      { ic: "forward", label: `Push to ${tomorrow}`, run: () => prioPost(null, p.id, "push", { to: "tomorrow" }, `Moved to ${tomorrow}`) },
+      sameDay ? null : { ic: "calendar", label: "Push to next week", run: () => prioPost(null, p.id, "push", { to: "next_week" }, "Moved to next week") },
+      { ic: "ban", label: "Can't do it…", run: () => openCantDo(p, P) },
+      { ic: "close", label: "Drop it", run: () => prioPost(null, p.id, "drop", {}, "Dropped") },
+      "-",
+      ...moves,
+      del,
+    ];
+  }
+
+  // ---------- reordering ----------
+
+  const reorder = (ids) => act(null, () => api("POST", "/api/planner/reorder", { ids }));
+  function moveBy(rows, i, delta) {
+    const ids = rows.map((r) => r.id);
+    [ids[i], ids[i + delta]] = [ids[i + delta], ids[i]];
+    reorder(ids);
+  }
+  function dragStart(e, id) {
+    drag.id = id;
+    e.dataTransfer.effectAllowed = "move";
+    e.dataTransfer.setData("text/plain", id);
+    const row = e.currentTarget.closest(".prio");
+    if (row) {
+      e.dataTransfer.setDragImage(row, 24, 20);
+      setTimeout(() => row.classList.add("dragging"), 0);
+    }
+  }
+  function dragEnd() {
+    drag.id = null;
+    for (const el of app.querySelectorAll(".prio.dragging, .prio.drop-before, .prio.drop-after")) el.classList.remove("dragging", "drop-before", "drop-after");
+    scheduleRender();
+  }
+  function dragOver(e, id) {
+    if (!drag.id || drag.id === id) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "move";
+    const r = e.currentTarget.getBoundingClientRect();
+    const after = e.clientY > r.top + r.height / 2;
+    e.currentTarget.classList.toggle("drop-after", after);
+    e.currentTarget.classList.toggle("drop-before", !after);
+  }
+  function dropOn(e, id, rows) {
+    e.preventDefault();
+    const from = drag.id;
+    const after = e.currentTarget.classList.contains("drop-after");
+    dragEnd();
+    if (!from || from === id) return;
+    const ids = rows.map((r) => r.id).filter((x) => x !== from);
+    ids.splice(ids.indexOf(id) + (after ? 1 : 0), 0, from);
+    reorder(ids);
+  }
+
+  function addBox(P) {
+    const k = "prio:new";
+    const input = draftInput("input", k, {
+      class: "addbox-input",
+      maxlength: "200",
+      placeholder: P.priorities.length ? "Add another priority" : "Type your first priority and press Enter",
+      "aria-label": "Add a priority",
+    });
+    let adding = false;
+    const add = async () => {
+      const text = input.value.trim();
+      if (!text || adding) return;
+      adding = true;
+      const r = await act(null, () => api("POST", "/api/planner/priorities", { text }));
+      adding = false;
+      if (!r) return;
+      drafts.delete(k);
+      input.value = "";
+      if (r.curator === "soon") toast("Added. The curator matches it to an agent in a moment.");
+    };
+    input.addEventListener("keydown", onEnter(add));
+    return h("label", { class: "addbox" }, icon("plus"), input, h("kbd", {}, "Enter"));
+  }
+
+  function carryBox(P) {
+    const keepAll = async (btn) => {
+      btn.disabled = true;
+      for (const c of P.carryovers) {
+        try {
+          await api("POST", prioUrl(c.id, "keep"), {});
+        } catch (err) {
+          toast(err.message, "error");
+          break;
+        }
+      }
+      btn.disabled = false;
+    };
+    const why = (c) => {
+      const when = onDay(c.fromLabel);
+      const base = c.reason === "pushed" ? `${c.cant ? `Couldn't do it (${c.cant.toLowerCase()}), pushed` : "Pushed"} ${when}`
+        : c.reason === "blocked" ? `Couldn't do it ${when} (${(c.cant || "blocked").toLowerCase()})`
+        : `Left open ${when}`;
+      return c.slips ? `${base} · carried over ${plural(c.slips, "time")} before` : base;
+    };
+    return h("div", { class: "carry" },
+      h("div", { class: "carry-head" }, icon("inbox"), h("b", { class: "grow" }, `Waiting from earlier · ${P.carryovers.length}`),
+        P.carryovers.length > 1 ? h("button", { class: "btn sm soft", onclick: (e) => keepAll(e.currentTarget) }, "Keep all") : null),
+      P.carryovers.map((c) => h("div", { class: "carry-row" },
+        h("div", { class: "grow" }, h("div", { class: "carry-text" }, c.text), h("div", { class: "sub" }, why(c))),
+        h("button", { class: "btn sm soft", onclick: (e) => prioPost(e.currentTarget, c.id, "keep", {}, "Added to today") }, icon("plus"), "Keep"),
+        h("button", { class: "btn sm ghost", onclick: (e) => prioPost(e.currentTarget, c.id, "discard", {}, "Dropped") }, "Drop"))));
+  }
+
+  function diaryCard(P) {
+    const d = P.diary;
+    const late = P.phase === "wrapup" || P.phase === "finished";
+    const k = `diary:${P.date}`;
+    const src = d.source === "you" ? `Your edit · ${clockOnly(d.editedAt)}`
+      : d.source === "curator" ? `Drafted by the curator · ${clockOnly(d.draftedAt)}`
+      : late ? "Drafted by the hub from today's activity" : `Fills in as the day goes; the curator drafts it after ${hhmm(P.settings.wrapup_at)}`;
+    const useDraft = (btn) => act(btn, () => api("PUT", "/api/planner/diary", { markdown: null }), "Back to the draft");
+    const editing = ui.diaryEdit === P.date;
+    let body;
+    if (editing) {
+      const ta = draftInput("textarea", k, { class: "input diary-input", rows: "14", "aria-label": "Diary" });
+      const stop = () => {
+        ui.diaryEdit = false;
+        drafts.delete(k);
+        rerender();
+      };
+      body = h("div", {}, ta, h("div", { class: "row gap mt" },
+        h("span", { class: "muted small grow" }, "Markdown works: ### headings, - lists, **bold**."),
+        h("button", { class: "btn ghost", onclick: stop }, "Cancel"),
+        h("button", {
+          class: "btn primary",
+          onclick: async (e) => {
+            if (await act(e.currentTarget, () => api("PUT", "/api/planner/diary", { markdown: ta.value }), "Diary saved")) stop();
+          },
+        }, "Save")));
+    } else {
+      body = md(d.markdown, "md diary-md");
+    }
+    return h("section", { class: "card pad diary" },
+      h("div", { class: "panel-head" },
+        h("div", {}, h("h2", { class: "panel-title" }, late ? "Work diary" : "Today so far"), h("div", { class: "sub" }, src)),
+        editing ? null : h("div", { class: "row gap-s" },
+          d.source === "you" ? h("button", { class: "btn sm ghost", title: "Drop your edit and show the draft again", onclick: (e) => useDraft(e.currentTarget) }, icon("undo"), "Use the draft") : null,
+          h("button", {
+            class: "btn sm soft",
+            onclick: () => {
+              ui.diaryEdit = P.date;
+              drafts.set(k, d.markdown);
+              rerender();
+            },
+          }, icon("edit"), "Edit"))),
+      d.curatorNewer && !editing ? h("div", { class: "callout t-blue" }, icon("sparkle"),
+        h("div", { class: "grow" }, "The curator drafted a newer diary after your edit."),
+        h("button", { class: "btn sm soft", onclick: (e) => useDraft(e.currentTarget) }, "Use it")) : null,
+      body);
+  }
+
+  function teamCard() {
+    const c = S.model.counts;
+    const busyAgents = S.model.agents.filter((a) => a.visible && (a.status === "needs" || a.status === "working"));
+    const cell = (n, label, tone, href) => h("a", { class: `tstat t-${tone}`, href }, h("b", {}, n), h("span", {}, label));
+    return h("section", { class: "card pad team-card" },
+      h("div", { class: "panel-head" }, h("h2", { class: "panel-title" }, "Your AI team"), h("a", { class: "btn sm soft", href: "#/team" }, "Open", icon("forward"))),
+      h("div", { class: "tstats" },
+        cell(c.working, "working", "blue", "#/team"),
+        cell(c.needs, c.needs === 1 ? "needs you" : "need you", "purple", "#/review"),
+        cell(c.review, "to review", "orange", "#/review")),
+      busyAgents.length ? h("div", { class: "team-avs" }, busyAgents.slice(0, 9).map((a) => h("a", { href: agentHref(a.key), title: `${a.name}: ${STATUS_LABEL[a.status]}` }, avatar(a, "sm")))) : null);
+  }
+
+  function weekStrip(w) {
+    return h("div", { class: "wstrip" }, w.days.map((d) => h("div", { class: `wday${d.today ? " today" : ""}`, title: d.planned ? `${d.done} of ${d.planned} done` : "Nothing planned" },
+      h("div", { class: "wday-l" }, d.label),
+      h("div", { class: "wday-dots" }, d.planned ? Array.from({ length: Math.min(d.planned, 6) }, (_, i) => h("i", { class: i < d.done ? "on" : null })) : h("i", { class: "none" })),
+      h("div", { class: "wday-n" }, d.planned ? `${d.done}/${d.planned}` : "–"))));
+  }
+
+  function weekCard(P) {
+    const w = P.week;
+    const r = w.review;
+    const when = `${WEEKDAY_NAMES[dateOf(w.reviewDay).getDay()]} at ${hhmm(P.settings.weekly_at)}`;
+    return h("section", { class: "card pad week-card" },
+      h("div", { class: "panel-head" },
+        h("div", {}, h("h2", { class: "panel-title" }, "This week"), h("div", { class: "sub" }, w.stats.planned ? `${w.stats.done} of ${w.stats.planned} priorities done` : "Nothing planned yet")),
+        h("a", { class: "btn sm soft", href: "#/week" }, w.ready && !r.acceptedAt ? "Review" : "Open")),
+      weekStrip(w),
+      r.acceptedAt ? h("div", { class: "callout t-green" }, icon("check"), h("div", { class: "grow" }, "Weekly review done. Next week's focus is set."))
+        : w.ready ? h("a", { class: "callout t-green callout-link", href: "#/week" }, icon("calendar"),
+          h("div", { class: "grow" }, h("b", {}, "Your weekly review is ready. "), "Look back, then set next week's focus."), icon("forward"))
+        : h("div", { class: "muted small mt" }, `Weekly review: ${when}`),
+      P.lastWeek ? h("a", { class: "callout t-orange callout-link", href: `#/week/${P.lastWeek.start}` }, icon("clock"),
+        h("div", { class: "grow" }, "Last week's review is still open. Finish it to set this week's focus."), icon("forward")) : null);
+  }
+
+  function nudgeItem(n) {
+    const [ic, tone] = NUDGE_ICON[n.kind] || ["bell", "slate"];
+    return h("a", { class: `nudge${n.read ? "" : " unread"}`, href: n.link || "#/" },
+      h("span", { class: `fic t-${tone}` }, icon(ic)),
+      h("div", { class: "rq-body" }, h("div", { class: "nudge-title" }, n.title), h("div", { class: "nudge-body" }, n.body)),
+      h("span", { class: "rq-age" }, clockOnly(n.at)));
+  }
+
+  function nudgeCard(P) {
+    const n = P.nudges;
+    const s = P.settings;
+    const next = P.muted ? "Muted for the rest of today"
+      : n.next ? `Next: ${n.next.label.toLowerCase()} at ${hhmm(n.next.time)}`
+      : P.weekend ? "No daily nudges on weekends" : "No more scheduled today";
+    return h("section", { class: "card pad nudge-card" },
+      h("div", { class: "panel-head" },
+        h("div", {}, h("h2", { class: "panel-title" }, "Nudges"), h("div", { class: "sub" }, next)),
+        h("button", {
+          class: `btn sm ${P.muted ? "primary" : "soft"}`,
+          onclick: (e) => act(e.currentTarget, () => api("POST", "/api/planner/mute", { muted: !P.muted }), P.muted ? "Nudges are back on" : "Muted for today"),
+        }, icon(P.muted ? "bell" : "bellOff"), P.muted ? "Unmute" : "Mute today")),
+      n.recent.length ? h("div", { class: "nudges" }, n.recent.slice(0, 4).map(nudgeItem))
+        : h("p", { class: "muted small" }, `Plan at ${hhmm(s.plan_at)}, check-in at ${hhmm(s.checkin_at)}, wrap-up at ${hhmm(s.wrapup_at)}, and a nudge whenever a linked agent needs you.`),
+      h("div", { class: "muted small mt" }, s.notifications ? "As Windows notifications and in the bell. " : "Windows notifications are off, so they show in the bell. ",
+        h("a", { href: "#/settings" }, "Change times")));
+  }
+
+  // ---------- priority dialogs ----------
+
+  function openLinkPicker(p) {
+    const linked = new Set(p.links.map((l) => l.key));
+    let q = "";
+    const list = h("div", { class: "pick-list" });
+    const search = h("input", {
+      class: "input",
+      placeholder: "Search agents and tasks",
+      "aria-label": "Search agents and tasks",
+      oninput: () => {
+        q = search.value.trim().toLowerCase();
+        paint();
+      },
+    });
+    const row = (key, av, title, sub, status, body) => {
+      const on = linked.has(key);
+      return h("button", {
+        class: `pick-row${on ? " on" : ""}`,
+        onclick: async (e) => {
+          const r = await act(e.currentTarget, () => api("POST", prioUrl(p.id, on ? "unlink" : "link"), body), on ? "Unlinked" : `Linked to ${cut(title, 40)}`);
+          if (!r) return;
+          if (on) linked.delete(key);
+          else linked.add(key);
+          paint();
+        },
+      }, av, h("div", { class: "rq-body" }, h("div", { class: "rq-title" }, title), sub ? h("div", { class: "rq-sub" }, oneLine(sub, 90)) : null),
+      on ? pill("green", "Linked") : status ? statusPill(status) : null);
+    };
+    const paint = () => {
+      const match = (...xs) => !q || xs.some((x) => String(x || "").toLowerCase().includes(q));
+      const agents = S.model.agents.filter((a) => a.visible && a.kind !== "other" && match(a.name, a.description));
+      const cards = S.model.tasks
+        .filter((t) => t.cardId === t.id && !t.hidden && (t.kind === "session" || t.kind === "project") && D.agents.get(t.agentKey)?.visible && match(t.title, D.agents.get(t.agentKey)?.name))
+        .sort((a, b) => COLUMN_ORDER[a.column] - COLUMN_ORDER[b.column] || ms(b.lastEventAt) - ms(a.lastEventAt))
+        .slice(0, 40);
+      list.replaceChildren(
+        h("div", { class: "pal-group" }, "Agents"),
+        ...(agents.length ? agents.map((a) => row(`agent:${a.key}`, avatar(a, "sm"), a.name, a.nowLine || a.description, a.status, { agent_key: a.key }))
+          : [h("div", { class: "pal-empty" }, "No agent matches.")]),
+        h("div", { class: "pal-group" }, "Tasks on the pipeline"),
+        ...(cards.length ? cards.map((t) => row(`task:${t.id}`, avatar(D.agents.get(t.agentKey), "sm"), t.title, D.agents.get(t.agentKey)?.name, t.column, { task_id: t.id }))
+          : [h("div", { class: "pal-empty" }, "No task matches.")]));
+    };
+    const close = modal(`Link “${cut(p.text, 44)}”`, h("div", { class: "form" }, search, list),
+      [h("span", { class: "muted small grow" }, "The priority then shows its agent's live status."), h("button", { class: "btn primary", onclick: () => close() }, "Done")]);
+    paint();
+    search.focus();
+  }
+
+  function openCantDo(p, P) {
+    let reason = "blocked";
+    let then = "tomorrow";
+    const sameDay = P.push.tomorrow.date === P.push.next_week.date;
+    const reasons = h("div", { class: "choices" });
+    const whens = h("div", { class: "choices" });
+    const choice = (on, label, pick) => h("button", { class: `choice${on ? " on" : ""}`, onclick: pick }, label);
+    const paint = () => {
+      reasons.replaceChildren(...CANT.map(([id, label]) => choice(reason === id, label, () => {
+        reason = id;
+        paint();
+      })));
+      const opts = [["tomorrow", `Push to ${inSentence(P.push.tomorrow.label)}`], ...(sameDay ? [] : [["next_week", "Push to next week"]]), ["flag", "Keep it here, flagged"]];
+      whens.replaceChildren(...opts.map(([id, label]) => choice(then === id, label, () => {
+        then = id;
+        paint();
+      })));
+    };
+    const note = h("input", { class: "input", maxlength: "200", placeholder: "Optional: what's in the way, or who it needs" });
+    const save = async (btn) => {
+      const ok = await prioPost(btn, p.id, "cant", { reason, note: note.value.trim() || null, then }, then === "flag" ? "Flagged as can't do" : "Flagged and moved on");
+      if (ok) close();
+    };
+    note.addEventListener("keydown", onEnter(() => save(null)));
+    const close = modal("Can't do it today", h("div", { class: "form" },
+      h("div", { class: "cant-text" }, p.text),
+      h("div", { class: "ffield" }, h("span", { class: "flabel" }, "What's stopping it?"), reasons),
+      h("label", { class: "ffield" }, h("span", { class: "flabel" }, "Note"), note),
+      h("div", { class: "ffield" }, h("span", { class: "flabel" }, "Then"), whens),
+      h("p", { class: "muted small" }, "The reason goes into today's diary and the weekly review.")),
+    [h("span", { class: "grow" }), h("button", { class: "btn ghost", onclick: () => close() }, "Cancel"),
+      h("button", { class: "btn primary", onclick: (e) => save(e.currentTarget) }, icon("ban"), "Flag it")]);
+    paint();
+    note.focus();
+  }
+
+  function openFinishDay(P) {
+    const items = P.priorities.filter((p) => p.status === "open" || p.status === "blocked").sort((a, b) => a.position - b.position);
+    const choice = new Map(items.map((p) => [p.id, "tomorrow"]));
+    const sameDay = P.push.tomorrow.date === P.push.next_week.date;
+    const opts = [["tomorrow", P.push.tomorrow.label], ...(sameDay ? [] : [["next_week", "Next week"]]), ["drop", "Drop"]];
+    const list = h("div", { class: "finish-list" });
+    const paint = () => list.replaceChildren(...items.map((p) => h("div", { class: "finish-row" },
+      h("div", { class: "grow" }, h("div", { class: "finish-text" }, p.text),
+        p.status === "blocked" ? h("div", { class: "sub" }, `Can't do: ${p.cant?.label || "blocked"}`) : p.live ? h("div", { class: "sub" }, `${p.owner.name}: ${STATUS_LABEL[p.live.status] || p.live.status}`) : null),
+      h("div", { class: "seg mini", role: "group", "aria-label": `Where “${cut(p.text, 30)}” goes` }, opts.map(([id, label]) => h("button", {
+        class: choice.get(p.id) === id ? "on" : null,
+        "aria-pressed": choice.get(p.id) === id ? "true" : "false",
+        onclick: () => {
+          choice.set(p.id, id);
+          paint();
+        },
+      }, label))))));
+    paint();
+    const done = P.priorities.filter((p) => p.status === "done").length;
+    const finish = async (btn) => {
+      const r = await act(btn, () => api("POST", "/api/planner/finish", { decisions: [...choice].map(([id, to]) => ({ id, to })) }));
+      if (!r) return;
+      close();
+      const m = r.moved || {};
+      const parts = [m.tomorrow ? `${m.tomorrow} to ${inSentence(P.push.tomorrow.label)}` : null, m.next_week ? `${m.next_week} to next week` : null, m.drop ? `${m.drop} dropped` : null].filter(Boolean);
+      toast(parts.length ? `Day finished: ${parts.join(", ")}.` : "Day finished. Everything's done.");
+    };
+    const close = modal("Finish your day", h("div", { class: "form" },
+      h("p", { class: "muted" }, `${done} of ${P.priorities.length} done today.${items.length ? " Where should the rest go?" : " Nothing is left open."}`),
+      items.length ? list : null,
+      h("p", { class: "muted small" }, "Moved items wait as carry-overs in that day's plan. You can still edit the diary.")),
+    [h("span", { class: "grow" }), h("button", { class: "btn ghost", onclick: () => close() }, "Cancel"),
+      h("button", { class: "btn primary", onclick: (e) => finish(e.currentTarget) }, icon("moon"), "Finish day")]);
+  }
+
+  /** A small menu under `anchor`. Items are { ic, label, run, danger } or "-" for a separator. */
+  function openMenu(anchor, items) {
+    const list = [];
+    for (const it of items) {
+      if (!it) continue;
+      if (it === "-" && (!list.length || list[list.length - 1] === "-")) continue;
+      list.push(it);
+    }
+    while (list[list.length - 1] === "-") list.pop();
+    const close = () => {
+      layer.remove();
+      popOverlay(close);
+      anchor.focus?.();
+    };
+    const menu = h("div", { class: "menu", role: "menu" }, list.map((it) => (it === "-" ? h("div", { class: "menu-sep", role: "separator" }) : h("button", {
+      class: `menu-item${it.danger ? " danger" : ""}`,
+      role: "menuitem",
+      onclick: () => {
+        close();
+        it.run();
+      },
+    }, icon(it.ic), it.label))));
+    menu.addEventListener("keydown", (e) => {
+      if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+      e.preventDefault();
+      const btns = [...menu.querySelectorAll(".menu-item")];
+      const i = btns.indexOf(document.activeElement);
+      btns[(i + (e.key === "ArrowDown" ? 1 : -1) + btns.length) % btns.length]?.focus();
+    });
+    const layer = h("div", {
+      class: "layer",
+      onmousedown: (e) => {
+        if (e.target === layer) close();
+      },
+    }, menu);
+    document.body.append(layer);
+    pushOverlay(close);
+    const r = anchor.getBoundingClientRect();
+    const mw = menu.offsetWidth;
+    const mh = menu.offsetHeight;
+    const left = Math.max(8, Math.min(r.right - mw, window.innerWidth - mw - 8));
+    const top = r.bottom + 6 + mh > window.innerHeight - 8 ? Math.max(8, r.top - mh - 6) : r.bottom + 6;
+    menu.style.setProperty("left", `${left}px`);
+    menu.style.setProperty("top", `${top}px`);
+    menu.querySelector(".menu-item")?.focus();
+  }
+
+  // ---------- page: weekly review ----------
+
+  function pageWeek() {
+    const P = S.planner;
+    if (!P) return emptyCard("Weekly reviews need a newer hub", "Restart the hub to get Agent Hub 0.5.");
+    const key = ui.route.key && ui.route.key !== P.week.start ? ui.route.key : null;
+    const c = key ? ensure(cache.week, key, `/api/planner/week?week=${enc(key)}`, 5000) : null;
+    const w = key ? c.data : P.week;
+    if (!w) {
+      return c?.error ? emptyCard("Couldn't load that week", c.error.message, h("a", { class: "btn soft", href: "#/week" }, "This week"))
+        : emptyCard("Loading the week…", "");
+    }
+    const r = w.review;
+    const k = `review:${w.start}`;
+    const editing = ui.reviewEdit === w.start;
+    const ta = editing ? draftInput("textarea", k, { class: "input diary-input", rows: "10", "aria-label": "Review" }) : null;
+    const goals = [0, 1, 2].map((i) => draftInput("input", `goal:${w.start}:${i}`, { class: "input", maxlength: "160", value: r.goals[i] || "", placeholder: `Focus goal ${i + 1}`, "aria-label": `Focus goal ${i + 1}` }));
+    const clear = () => {
+      ui.reviewEdit = null;
+      drafts.delete(k);
+      for (let i = 0; i < 3; i++) drafts.delete(`goal:${w.start}:${i}`);
+      if (key) cache.week.delete(key);
+      rerender();
+    };
+    const body = () => {
+      const b = { week: w.start, focus_goals: goals.map((g) => g.value.trim()).filter(Boolean) };
+      if (editing) b.markdown = ta.value;
+      return b;
+    };
+    const save = async (btn) => {
+      if (await act(btn, () => api("PUT", "/api/planner/review", body()), "Review saved")) clear();
+    };
+    const accept = async (btn) => {
+      if (await act(btn, () => api("POST", "/api/planner/review/accept", body()), "Review accepted. Next week's focus is set.")) clear();
+    };
+    const reopen = async (btn) => {
+      if (await act(btn, () => api("POST", "/api/planner/review/reopen", { week: w.start }), "Review reopened")) clear();
+    };
+    const src = r.source === "you" ? `Your edit · ${timeLabel(r.editedAt)}` : r.source === "curator" ? `Drafted by the curator · ${timeLabel(r.draftedAt)}` : "Drafted by the hub from this week's data";
+    const tile = (n, label, tone) => h("div", { class: "rtile" }, h("div", { class: "rnum" }, n), h("div", { class: "rlabel" }, h("i", { class: `pdot t-${tone}` }), label));
+    const nextHref = w.next ? (w.next === P.week.start ? "#/week" : `#/week/${w.next}`) : null;
+    const status = r.acceptedAt ? pill("green", "Accepted") : w.ready || !w.current ? pill("orange", "To review") : pill("grey", "In progress");
+    return h("div", { class: "narrow week-page" },
+      h("section", { class: "card pad" },
+        h("div", { class: "wk-head" },
+          h("a", { class: "round-btn", href: `#/week/${w.previous}`, title: "Previous week", "aria-label": "Previous week" }, icon("back")),
+          h("div", { class: "grow" },
+            h("h2", { class: "col-title" }, `Week of ${shortDate(w.start)}`),
+            h("div", { class: "sub" }, `${shortDate(w.start)} to ${shortDate(w.end)} · ${w.current
+              ? (w.ready ? "the review is ready" : `review ${WEEKDAY_NAMES[dateOf(w.reviewDay).getDay()]} at ${hhmm(P.settings.weekly_at)}`)
+              : "an earlier week"}`)),
+          status,
+          nextHref ? h("a", { class: "round-btn", href: nextHref, title: "Next week", "aria-label": "Next week" }, icon("forward"))
+            : h("span", { class: "round-btn disabled", "aria-hidden": "true" }, icon("forward"))),
+        h("div", { class: "rtiles mt" },
+          tile(w.stats.planned, "Planned", "slate"),
+          tile(w.stats.done, `Done · ${w.stats.pct}%`, "green"),
+          tile(w.stats.slipped, "Slipped twice or more", "orange"),
+          tile(w.stats.blocked, "Couldn't do", "red")),
+        h("div", { class: "wk-days" }, w.days.map((d) => h("div", { class: `wk-day${d.today ? " today" : ""}` },
+          h("div", { class: "wk-day-l" }, d.label),
+          h("div", { class: "wk-day-n" }, d.planned ? `${d.done}/${d.planned}` : "–"),
+          bar(d.planned ? (d.done / d.planned) * 100 : 0, "green"))))),
+      h("section", { class: "card pad" },
+        h("div", { class: "panel-head" },
+          h("div", {}, h("h2", { class: "panel-title" }, "Looking back"), h("div", { class: "sub" }, src)),
+          editing ? null : h("button", {
+            class: "btn sm soft",
+            onclick: () => {
+              ui.reviewEdit = w.start;
+              drafts.set(k, r.markdown);
+              rerender();
+            },
+          }, icon("edit"), "Edit")),
+        r.curatorNewer && !editing ? h("div", { class: "callout t-blue" }, icon("sparkle"), h("div", { class: "grow" }, "The curator drafted a newer review after your edit.")) : null,
+        editing ? ta : md(r.markdown, "md diary-md"),
+        w.slipped.length ? h("div", { class: "list" }, h("div", { class: "label" }, "Slipped twice or more"),
+          w.slipped.map((s) => h("div", { class: "slip-row" }, icon("repeat"), h("span", { class: "grow" }, s.text), h("span", { class: "tag" }, `${plural(s.slips, "slip")}`), s.status === "done" ? pill("green", "Done") : null))) : null,
+        w.blocked.length ? h("div", { class: "list" }, h("div", { class: "label" }, "Couldn't do"),
+          w.blocked.map((b) => h("div", { class: "slip-row" }, icon("ban"), h("span", { class: "grow" }, b.text, b.note ? h("span", { class: "muted" }, ` · ${b.note}`) : null),
+            b.days > 1 ? h("span", { class: "tag" }, `${b.days} days`) : null, h("span", { class: "tag" }, b.reason)))) : null),
+      h("section", { class: "card pad" },
+        h("h2", { class: "panel-title" }, w.current ? "Focus for next week" : "Focus for the week after"),
+        h("p", { class: "sub" }, `${r.goalsSource === "you" ? "Your goals." : r.goalsSource === "curator" ? "Proposed by the curator; edit them freely." : "Proposed from what's still open; edit them freely."} Accepted goals show on each morning's plan and steer the matching.`),
+        h("div", { class: "goals" }, goals.map((g, i) => h("div", { class: "goal-row" }, h("span", { class: "goal-n" }, i + 1), g))),
+        h("div", { class: "row gap" },
+          r.acceptedAt
+            ? [h("span", { class: "muted small grow" }, `Accepted ${timeLabel(r.acceptedAt)}.`),
+              h("button", { class: "btn soft", onclick: (e) => save(e.currentTarget) }, "Save changes"),
+              h("button", { class: "btn ghost", onclick: (e) => reopen(e.currentTarget) }, icon("undo"), "Reopen")]
+            : [h("span", { class: "grow" }),
+              editing ? h("button", { class: "btn ghost", onclick: clear }, "Cancel") : null,
+              h("button", { class: "btn soft", onclick: (e) => save(e.currentTarget) }, "Save draft"),
+              h("button", { class: "btn primary", onclick: (e) => accept(e.currentTarget) }, icon("check"), "Accept and set the focus")])),
+      h("section", { class: "card pad" },
+        h("h2", { class: "panel-title" }, "Where agent effort went"),
+        h("p", { class: "sub" }, "Tasks with activity this week, pull requests in their results, and tokens. The hub keeps about 7 days of this."),
+        w.effort.length ? h("div", { class: "list" },
+          h("div", { class: "effort-row head" }, h("span", {}, "Agent"), h("span", {}, "Tasks"), h("span", {}, "PRs"), h("span", {}, "Tokens")),
+          w.effort.map((e) => h("a", { class: "effort-row", href: agentHref(e.agentKey) },
+            h("span", { class: "achip" }, avatar(e, "xs"), h("span", { class: "achip-name" }, e.name)),
+            h("span", {}, e.tasks), h("span", {}, e.prs || "–"), h("span", {}, e.tokens ? fmtNum(e.tokens) : "–"))))
+          : h("p", { class: "muted" }, "No agent activity recorded for this week.")));
+  }
+
+  const PAGES = { today: pageToday, week: pageWeek, overview: pageOverview, agent: pageAgent, review: pageReview, schedule: pageSchedule, usage: pageUsage, settings: pageSettings };
 
   // ---------- overlays ----------
 
@@ -1769,11 +2580,11 @@
     return close;
   }
 
-  function openNewTask(presetKey) {
+  function openNewTask(presetKey, opts = {}) {
     const orch = S.settings.orchestrator_session_id;
     const agents = S.model.agents.filter((a) => a.targetSessionId && (a.visible || a.key === presetKey));
     let key = presetKey && agents.some((a) => a.key === presetKey) ? presetKey : orch ? "orchestrator" : agents[0]?.key || "orchestrator";
-    const text = h("textarea", { class: "input", rows: "4", placeholder: "What should be done? For example: “Check yesterday's Kusto errors and open an issue for the top one.”" });
+    const text = h("textarea", { class: "input", rows: "4", value: opts.text || "", placeholder: "What should be done? For example: “Check yesterday's Kusto errors and open an issue for the top one.”" });
     const select = h("select", {
       class: "input",
       onchange: () => {
@@ -1802,16 +2613,20 @@
     };
     const submit = async (btn) => {
       const body = { text: text.value.trim(), agent_key: key, repo: repo.value.trim() || null };
+      // Given from a priority: the hub links the priority to whoever takes the task.
+      if (opts.priorityId) body.priority_id = opts.priorityId;
       if (!body.text) return toast("Describe the task first.", "error");
       const res = await act(btn, () => api("POST", "/api/tasks", body));
       if (!res) return;
       close();
-      toast(res.target?.live ? `Task sent to ${res.target.title}.` : `Queued for ${res.target?.title || "the agent"}. It starts when that session next runs.`);
+      const linked = res.linked_agent_key ? D.agents.get(res.linked_agent_key)?.name : null;
+      toast(`${res.target?.live ? `Task sent to ${res.target.title}.` : `Queued for ${res.target?.title || "the agent"}. It starts when that session next runs.`}${linked ? ` Your priority now follows ${linked}.` : ""}`);
+      opts.onSent?.(res);
     };
     text.addEventListener("keydown", (e) => {
       if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) submit(null);
     });
-    const close = modal("New task",
+    const close = modal(opts.priorityId ? "Give it to an agent" : "New task",
       h("div", { class: "form" },
         h("label", { class: "ffield" }, h("span", { class: "flabel" }, "What should be done?"), text),
         h("label", { class: "ffield" }, h("span", { class: "flabel" }, "Who should do it?"), select),
@@ -2043,6 +2858,7 @@
     pushOverlay(bell.close);
     document.body.append(layer);
     paintBell();
+    if (S?.planner?.nudges?.unread) api("POST", "/api/planner/nudges/read", {}).catch(() => {});
   }
   function closeBell() {
     bell.close?.();
@@ -2050,6 +2866,7 @@
   function paintBell() {
     if (!bell.close || !S) return;
     const items = S.model.review.items.filter(isBlocking);
+    const nudges = S.planner?.nudges?.recent || [];
     bell.pop.replaceChildren(
       h("div", { class: "pop-head" }, h("b", {}, "Needs you"), h("span", { class: "muted small" }, items.length ? plural(items.length, "item") : "")),
       items.length ? h("div", { class: "pop-list" }, items.slice(0, 8).map((i) => h("a", { class: "pop-item", href: reviewHref(i.id), onclick: () => closeBell() },
@@ -2057,6 +2874,15 @@
         h("div", { class: "rq-body" }, h("div", { class: "rq-title" }, i.title), h("div", { class: "pop-text" }, `${i.sub ? `Sub-session ${String(TYPE_LABEL[i.type]).toLowerCase()}` : TYPE_LABEL[i.type]}${i.stopped ? " · not running" : ""}: ${cut(i.text, 140)}`)),
         h("span", { class: "rq-age" }, ago(i.since)))))
         : h("div", { class: "pop-empty" }, icon("checks"), h("span", {}, "Nothing needs you right now.")),
+      nudges.length ? h("div", { class: "pop-sec" },
+        h("div", { class: "pop-head" }, h("b", {}, "Nudges today"), S.planner.muted ? h("span", { class: "muted small" }, "muted") : null),
+        h("div", { class: "pop-list" }, nudges.slice(0, 4).map((n) => {
+          const [ic, tone] = NUDGE_ICON[n.kind] || ["bell", "slate"];
+          return h("a", { class: `pop-item${n.read ? "" : " unread"}`, href: n.link || "#/", onclick: () => closeBell() },
+            h("span", { class: `fic t-${tone}` }, icon(ic)),
+            h("div", { class: "rq-body" }, h("div", { class: "rq-title" }, n.title), h("div", { class: "pop-text" }, n.body)),
+            h("span", { class: "rq-age" }, clockOnly(n.at)));
+        }))) : null,
       h("a", { class: "pop-foot", href: "#/review", onclick: () => closeBell() }, "Open the review queue", icon("forward")));
   }
 
