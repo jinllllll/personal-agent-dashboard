@@ -357,6 +357,55 @@ test("Atlas's schedule: weekday jobs in their windows, curation only after chang
   });
 });
 
+test("a job Atlas couldn't take stays due while its window is open and goes out once; after the window it stays missed", () => {
+  withPlanner(({ planner, set }) => {
+    const due = () => planner.dueTriggers().map((t) => `${t.skip ? "skip " : ""}${t.key}${t.retry ? " (retry)" : ""}`);
+    set(24, 8, 0);
+    const [plan] = planner.dueTriggers();
+    planner.recordTrigger(plan, "missed", "Atlas isn't running");
+    set(24, 8, 40);
+    assert.deepEqual(due(), ["plan:2026-11-24 (retry)"], "Atlas came back inside the window");
+    planner.recordTrigger(plan, "sent", null, "m-1");
+    planner.recordTrigger(plan, "missed", "too late");
+    assert.deepEqual([planner.trigger(plan.key).status, planner.trigger(plan.key).messageId], ["sent", "m-1"], "sent is final");
+    assert.deepEqual(due(), [], "one plan job a day");
+    planner.reopenTrigger(plan.key, "Atlas didn't pick up the message in time");
+    assert.deepEqual(due(), ["plan:2026-11-24 (retry)"], "a message that never reached Atlas can go out again");
+
+    set(25, 8, 0);
+    planner.recordTrigger(planner.dueTriggers()[0], "missed", "Atlas isn't running");
+    set(25, 13, 30);
+    assert.deepEqual(due(), [], "the window closed while Atlas was away: nothing late, and no skip over the miss");
+    assert.deepEqual([planner.trigger("plan:2026-11-25").status, planner.trigger("plan:2026-11-25").reason], ["missed", "Atlas isn't running"]);
+  });
+});
+
+test("due.plan and due.midday follow their jobs' windows, so a later turn doesn't draft a morning plan", () => {
+  withPlanner(({ planner, set }) => {
+    set(24, 7, 59);
+    assert.equal(planner.due(EMPTY).plan, null);
+    set(24, 8, 0);
+    assert.equal(planner.due(EMPTY).plan, day(24));
+    set(24, 13, 29);
+    planner.recordTrigger({ key: "plan:2026-11-24", kind: "plan", day: day(24) }, "sent", null, "m-1");
+    set(24, 14, 0);
+    assert.equal(planner.due(EMPTY).plan, day(24), "sent just before the window closed: still due while Atlas works on it");
+    set(24, 14, 30);
+    assert.equal(planner.due(EMPTY).plan, null);
+    set(24, 17, 0);
+    assert.deepEqual([planner.due(EMPTY).plan, planner.view(EMPTY).evening], [null, true], "the diary turn sees no plan job");
+    set(25, 9, 0);
+    planner.add(day(25), "Open item");
+    planner.start(day(25));
+    set(25, 13, 30);
+    assert.equal(planner.due(EMPTY).midday, day(25));
+    set(25, 15, 0);
+    assert.equal(planner.due(EMPTY).midday, null, "an hour after the check-in");
+    set(28, 9, 0);
+    assert.equal(planner.due(EMPTY).plan, null, "weekend");
+  });
+});
+
 test("the 9:00 nudge says the plan is ready when Atlas drafted one", () => {
   withPlanner(({ planner, set }) => {
     set(24, 8, 0);

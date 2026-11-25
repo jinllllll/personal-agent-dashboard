@@ -123,6 +123,21 @@ export function shiftTime(hhmm, minutes) {
   const t = Math.max(0, Math.min(24 * 60 - 1, h * 60 + m + minutes));
   return `${pad(Math.floor(t / 60))}:${pad(t % 60)}`;
 }
+/**
+ * When each of Atlas's daily jobs may go out on a day, as [from, to): the plan from its draft time until half an hour
+ * before the check-in, the midday re-plan from then until an hour after the check-in, and the diary and the weekly
+ * review from half an hour before the wrap-up and the review time until quiet hours. `due` follows the same windows.
+ */
+export function jobWindows(day, s) {
+  const lead = (hhmm) => timeOn(day, shiftTime(hhmm, -TRIGGER_LEAD_MIN));
+  const night = timeOn(day, QUIET_FROM);
+  return {
+    plan: [timeOn(day, s.atlas_plan_at), lead(s.checkin_at)],
+    midday: [lead(s.checkin_at), timeOn(day, s.checkin_at) + 3600_000],
+    diary: [lead(s.wrapup_at), night],
+    weekly: [lead(s.weekly_at), night],
+  };
+}
 const clockOf = (t) => {
   const d = new Date(t);
   return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
@@ -839,10 +854,15 @@ export class Planner {
       direction: db.prepare("SELECT * FROM planner_directions WHERE id = ?"),
       addDirection: db.prepare("INSERT INTO planner_directions (id, day, text, at, rev, message_id) VALUES (?, ?, ?, ?, ?, ?)"),
       answerDirection: db.prepare("UPDATE planner_directions SET applied_rev = ? WHERE id = ? AND applied_rev IS NULL"),
-      triggerKeys: db.prepare("SELECT key FROM planner_triggers WHERE at >= ?"),
-      addTrigger: db.prepare("INSERT OR IGNORE INTO planner_triggers (key, kind, day, at, status, reason, message_id) VALUES (?, ?, ?, ?, ?, ?, ?)"),
+      triggerKeys: db.prepare("SELECT key, status FROM planner_triggers WHERE at >= ?"),
+      // A missed job (Atlas couldn't take it) can still be sent or skipped later; sent and skipped ones are final.
+      addTrigger: db.prepare(`INSERT INTO planner_triggers (key, kind, day, at, status, reason, message_id) VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(key) DO UPDATE SET at = excluded.at, status = excluded.status, reason = excluded.reason, message_id = excluded.message_id
+        WHERE planner_triggers.status = 'missed'`),
       recentTriggers: db.prepare("SELECT * FROM planner_triggers ORDER BY at DESC LIMIT ?"),
       trigger: db.prepare("SELECT * FROM planner_triggers WHERE key = ?"),
+      sentJobs: db.prepare("SELECT * FROM planner_triggers WHERE day = ? AND status = 'sent' AND kind IN ('plan', 'midday', 'diary', 'weekly')"),
+      reopenTrigger: db.prepare("UPDATE planner_triggers SET status = 'missed', reason = ?, at = ? WHERE key = ? AND status = 'sent'"),
       answerTrigger: db.prepare("UPDATE planner_triggers SET answered_at = ?, answer = ? WHERE key = ? AND answered_at IS NULL"),
       pruneTriggers: db.prepare("DELETE FROM planner_triggers WHERE at < ?"),
     };
@@ -1363,6 +1383,14 @@ export class Planner {
     const r = this.q.trigger.get(key);
     return r ? triggerFromRow(r) : null;
   }
+  /** A day's daily jobs that went out (the plan, midday, diary and weekly ones), to see whether Atlas got them. */
+  sentJobs(day) {
+    return this.q.sentJobs.all(day).map(triggerFromRow);
+  }
+  /** A job whose message never reached Atlas (it expired unclaimed) counts as missed again, so it can still go out. */
+  reopenTrigger(key, reason) {
+    if (this.q.reopenTrigger.run(reason, this.now(), key).changes) this._changed();
+  }
   /** Atlas reported back on a check (its shell call reached the hub), with what it found, such as a meeting count. */
   answerTrigger(key, answer = null) {
     this.q.answerTrigger.run(this.now(), answer, key);
@@ -1375,46 +1403,49 @@ export class Planner {
    * Atlas's scheduled jobs that are due now and haven't run: today's plan draft from atlas_plan_at, the midday re-plan
    * and the diary draft half an hour before the check-in and the wrap-up, the weekly review half an hour before its
    * time, and a curation pass every curate_every minutes in working hours when anything changed since the last
-   * overlay. Weekdays only (the weekly review keeps its day), never at night. A job whose window passed while the hub
-   * was down comes back as a skip, so nothing is sent late. `skip` entries say why a job won't run; record them.
+   * overlay. Weekdays only (the weekly review keeps its day), never at night.
+   *
+   * Each job goes out at most once. One that Atlas couldn't take (recorded as missed: it wasn't running, say) stays
+   * due while its window is open, so it goes out when Atlas comes back; once the window closes it stays missed. A job
+   * whose window passed with no attempt at all (the hub was down) comes back as a skip, so nothing is sent late.
+   * `skip` entries say why a job won't run; record them. `retry` marks a job that was missed before.
    */
   dueTriggers({ overlayAt = 0, activityAt = 0, prompted = false } = {}) {
     const now = this.now();
     const s = this.settings();
     if (!s.atlas_triggers || inQuietHours(now)) return [];
     const today = localDate(now);
-    const fired = new Set(this.q.triggerKeys.all(now - 2 * DAY_MS).map((r) => r.key));
+    const seen = new Map(this.q.triggerKeys.all(now - 2 * DAY_MS).map((r) => [r.key, r.status]));
+    const final = (key) => seen.has(key) && seen.get(key) !== "missed";
     const out = [];
-    const add = (t) => {
-      if (!fired.has(t.key)) out.push({ day: today, ...t });
-    };
-    const lead = (hhmm) => timeOn(today, shiftTime(hhmm, -TRIGGER_LEAD_MIN));
-    const night = timeOn(today, QUIET_FROM);
+    const add = (t) => out.push({ day: today, ...t, ...(seen.get(t.key) === "missed" ? { retry: true } : {}) });
+    const w = jobWindows(today, s);
     // A job runs once inside its window, when its condition holds (a reason string means not yet; re-checked later).
-    const job = (kind, from, to, why, key = `${kind}:${today}`) => {
-      if (now < from || fired.has(key)) return;
-      if (now >= to) return add({ key, kind, skip: true, reason: "its time passed" });
+    const job = (kind, [from, to], why, key = `${kind}:${today}`) => {
+      if (now < from || final(key)) return;
+      if (now >= to) return seen.has(key) ? undefined : add({ key, kind, skip: true, reason: "its time passed" });
       const reason = why();
       if (!reason) add({ key, kind });
     };
     const info = this.dayInfo(today);
     const rows = this.list(today);
     if (!isWeekend(today)) {
-      job("plan", timeOn(today, s.atlas_plan_at), lead(s.checkin_at), () => (info.startedAt ? "the day started" : this.currentRevision(today) ? "already drafted" : null));
-      job("midday", lead(s.checkin_at), timeOn(today, s.checkin_at) + 3600_000, () => (!info.startedAt ? "the day hasn't started"
+      job("plan", w.plan, () => (info.startedAt ? "the day started" : this.currentRevision(today) ? "already drafted" : null));
+      job("midday", w.midday, () => (!info.startedAt ? "the day hasn't started"
         : !rows.some((p) => p.status === "open") ? "nothing open" : this.plans(today).some((p) => p.kind === "midday") ? "already suggested" : null));
-      job("diary", lead(s.wrapup_at), night, () => (info.diaryMd || info.draftAt ? "already written" : !rows.length && !prompted ? "nothing to write about" : null));
+      job("diary", w.diary, () => (info.diaryMd || info.draftAt ? "already written" : !rows.length && !prompted ? "nothing to write about" : null));
       const from = timeOn(today, s.work_from);
       const until = timeOn(today, s.work_until);
       if (now >= from && now < until && activityAt > overlayAt) {
         const step = s.curate_every * 60_000;
-        add({ key: `curate:${today}:${clockOf(from + Math.floor((now - from) / step) * step)}`, kind: "curate" });
+        const key = `curate:${today}:${clockOf(from + Math.floor((now - from) / step) * step)}`;
+        if (!final(key)) add({ key, kind: "curate" });
       }
     }
     const week = weekStart(today);
     if (today === reviewDayOf(week, s.weekly_day)) {
-      const w = this.weekInfo(week);
-      job("weekly", lead(s.weekly_at), night, () => (w.acceptedAt ? "already accepted" : w.draftAt ? "already drafted" : null), `weekly:${week}`);
+      const wk = this.weekInfo(week);
+      job("weekly", w.weekly, () => (wk.acceptedAt ? "already accepted" : wk.draftAt ? "already drafted" : null), `weekly:${week}`);
     }
     return out;
   }
@@ -1640,6 +1671,8 @@ export class Planner {
       proposed: !info.startedAt && !!latest,
       // Past the plan draft time with no draft and the day not started (on the hub's clock).
       planDue: !info.startedAt && !latest && this.now() >= timeOn(day, this.settings().atlas_plan_at),
+      // Until when Atlas's plan job can still go out (a missed one goes out when Atlas is back before then).
+      planBy: iso(jobWindows(day, this.settings()).plan[1]),
       at: iso(latest?.at),
       summary: [...applied].reverse().find((p) => p.summary)?.summary ?? null,
       day: info.dayBlock,
@@ -1699,6 +1732,8 @@ export class Planner {
       weekend: isWeekend(today),
       // For the greeting, on the hub's clock; it changes only twice a day.
       daypart: new Date(now).getHours() < 12 ? "morning" : new Date(now).getHours() < 18 ? "afternoon" : "evening",
+      // From half an hour before the wrap-up, when the diary gets drafted: the page shows it even on an unplanned day.
+      evening: !isWeekend(today) && now >= jobWindows(today, s).diary[0],
       phase,
       attention,
       startedAt: iso(info.startedAt),
@@ -1768,8 +1803,18 @@ export class Planner {
       break;
     }
     const plans = this.plans(today);
-    const plan = !info.startedAt && !this.currentRevision(today) && now >= timeOn(today, s.atlas_plan_at) ? today : null;
-    const midday = info.startedAt && !info.finishedAt && now >= lead(today, s.checkin_at) && now < timeOn(today, s.wrapup_at)
+    // The plan and the midday re-plan are due inside their job's window (weekdays), and for an hour after their job
+    // went out, so a job sent just before its window closed still finds them. Outside that a later turn, such as the
+    // diary at 17:00, doesn't draft a morning plan.
+    const w = jobWindows(today, s);
+    const open = (kind) => {
+      if (isWeekend(today)) return false;
+      if (now >= w[kind][0] && now < w[kind][1]) return true;
+      const t = this.trigger(`${kind}:${today}`);
+      return t?.status === "sent" && now - ms(t.at) < 3600_000;
+    };
+    const plan = !info.startedAt && !this.currentRevision(today) && open("plan") ? today : null;
+    const midday = info.startedAt && !info.finishedAt && open("midday")
       && rows.some((p) => p.status === "open") && !plans.some((p) => p.kind === "midday") ? today : null;
     const directions = this.directionsView(today).filter((d) => ["queued", "sent", "delivered"].includes(d.status)).map((d) => d.id);
     return { matches, plan, midday, directions, diary, weekly_review: weekly };

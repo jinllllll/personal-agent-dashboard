@@ -1465,27 +1465,43 @@ export async function startHub(options = {}) {
 
   const killSwitchOn = () => fs.existsSync(path.join(home, "disabled"));
 
-  /**
-   * Sends one of Atlas's scheduled jobs, or a check, to the planner session as an automation turn: fixed text, one at
-   * a time, only through a 0.5+ sidecar, never while the kill switch is on. When Atlas isn't running the job is missed,
-   * not queued. Every outcome is logged and recorded.
-   */
-  function sendTrigger(t) {
+  /** Why Atlas can't take a scheduled message now, or null. `offline` means it isn't running. */
+  function atlasBlock() {
     const id = plannerSessionId();
     const name = orchestratorName();
-    const settle = (status, reason = null, messageId = null) => {
-      planner.recordTrigger(t, status, reason, messageId);
-      log(`[agent-hub] Atlas ${t.kind} (${t.key}): ${status}${reason ? `, ${reason}` : ""}`);
-      return { status, reason, messageId };
-    };
-    if (!id) return settle("skipped", "no planner session is set");
-    if (killSwitchOn()) return settle("skipped", "the kill switch is on");
-    if (!sessionLive(id)) return settle("missed", `${name} isn't running`);
+    if (!id) return { reason: "no planner session is set" };
+    if (killSwitchOn()) return { reason: "the kill switch is on" };
+    if (!sessionLive(id)) return { reason: `${name} isn't running`, offline: true };
     if (!versionAtLeast(store.sessions.get(id)?.sidecar?.version, TRIGGER_SIDECAR)) {
-      return settle("missed", `${name}'s Agent Hub sidecar is older than ${TRIGGER_SIDECAR}, so it can't mark the message as an automation; reload its extensions`);
+      return { reason: `${name}'s Agent Hub sidecar is older than ${TRIGGER_SIDECAR}, so it can't mark the message as an automation; reload its extensions` };
     }
-    const message = store.createMessage(id, "trigger", triggerText(t, port), "enqueue");
-    return settle("sent", null, message.id);
+    return null;
+  }
+
+  /** Atlas is still on its last scheduled message (from the last half hour): not picked up yet, or its turn still running. */
+  function atlasOnLastJob(id) {
+    const m = store.lastTrigger(id);
+    if (!m) return false;
+    if (["pending", "claimed", "accepted", "unconfirmed"].includes(m.status)) return true;
+    return m.status === "delivered" && sessionLive(id) && ["working", "needs_input"].includes(store.sessions.get(id)?.state?.status);
+  }
+
+  function settleTrigger(t, status, reason = null, messageId = null) {
+    planner.recordTrigger(t, status, reason, messageId);
+    log(`[agent-hub] Atlas ${t.kind} (${t.key}): ${status}${reason ? `, ${reason}` : ""}`);
+    return { status, reason, messageId };
+  }
+
+  /**
+   * Sends one of Atlas's scheduled jobs, or a check, to the planner session as an automation turn: fixed text, only
+   * through a 0.5+ sidecar, never while the kill switch is on. When Atlas can't take it, it's missed, not queued.
+   * Every outcome is logged and recorded.
+   */
+  function sendTrigger(t) {
+    const block = atlasBlock();
+    if (block) return settleTrigger(t, "missed", block.reason);
+    const message = store.createMessage(plannerSessionId(), "trigger", triggerText(t, port), "enqueue");
+    return settleTrigger(t, "sent", null, message.id);
   }
 
   /** At plan time with Atlas offline: one notification a day to open it (and the nudge in the bell). */
@@ -1503,13 +1519,23 @@ export async function startHub(options = {}) {
   }
 
   let atlasBusy = false;
-  /** Runs Atlas's schedule: at most one job per tick, and only once Atlas has seen the last one through. */
+  /**
+   * Runs Atlas's schedule: at most one job per tick, and only once Atlas has finished the last one. A job Atlas can't
+   * take (it isn't running, say) is recorded as missed and stays due inside its window, so it goes out once when Atlas
+   * is back; nothing piles up meanwhile. Daily jobs go before a curation pass.
+   */
   async function tickAtlas() {
     if (atlasBusy || closed) return null;
     atlasBusy = true;
     try {
       const id = plannerSessionId();
-      if (id && store.openTrigger(id)) return null;
+      if (id && atlasOnLastJob(id)) return null;
+      // A job whose message expired before Atlas's sidecar picked it up never reached Atlas: it can still go out.
+      for (const t of planner.sentJobs(planner.today())) {
+        if (t.messageId && store.getMessage(t.messageId)?.status === "expired") {
+          planner.reopenTrigger(t.key, `${orchestratorName()} didn't pick up the message in time`);
+        }
+      }
       const { model } = current();
       const ov = overlay();
       // Curation is due when sessions other than Atlas's (and the curator's) changed after its last overlay.
@@ -1518,11 +1544,18 @@ export async function startHub(options = {}) {
       const prompted = model.tasks.some((t) => t.kind === "session" && t.promptedAt && new Date(t.promptedAt).toDateString() === new Date(clock()).toDateString());
       const due = planner.dueTriggers({ overlayAt: ms(ov?.received_at), activityAt, prompted });
       for (const t of due.filter((x) => x.skip)) planner.recordTrigger(t, "skipped", t.reason);
-      const next = due.find((x) => !x.skip);
-      if (!next) return null;
-      const result = sendTrigger(next);
-      if (next.kind === "plan" && result.status === "missed") await atlasOffline(next.day);
-      return { ...next, ...result };
+      const ready = due.filter((x) => !x.skip).sort((a, b) => (a.kind === "curate") - (b.kind === "curate"));
+      if (!ready.length) return null;
+      const block = atlasBlock();
+      if (!block) return { ...ready[0], ...sendTrigger(ready[0]) };
+      // Record each daily job as missed once (again only if the reason changes); curation passes come back every slot.
+      for (const t of ready) {
+        if (t.kind === "curate") continue;
+        const prev = planner.trigger(t.key);
+        if (prev?.status !== "missed" || prev.reason !== block.reason) settleTrigger(t, "missed", block.reason);
+        if (t.kind === "plan" && block.offline) await atlasOffline(t.day);
+      }
+      return { ...ready[0], status: "missed", reason: block.reason, messageId: null };
     } finally {
       atlasBusy = false;
     }
@@ -1578,7 +1611,7 @@ export async function startHub(options = {}) {
       if (!["hub", "workiq"].includes(variant)) fail("kind must be hub or workiq");
       const t = { key: `check:${crypto.randomUUID()}`, kind: variant === "workiq" ? "check_workiq" : "check", day: planner.today() };
       const id = plannerSessionId();
-      if (id && store.openTrigger(id)) throw new HttpError(409, `${orchestratorName()} hasn't picked up its last scheduled message yet. Try again in a moment.`);
+      if (id && atlasOnLastJob(id)) throw new HttpError(409, `${orchestratorName()} is still on its last scheduled message. Try again when it's done.`);
       const result = sendTrigger(t);
       if (result.status !== "sent") throw new HttpError(409, `Not sent: ${result.reason}.`, { check: { key: t.key, ...result } });
       return done({ check: { key: t.key, kind: t.kind, ...result } }, 201);

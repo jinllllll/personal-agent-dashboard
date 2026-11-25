@@ -97,8 +97,8 @@ copies them in and counts a slip.
 
 **Evening.** At wrap-up, **Finish day** moves what's left to tomorrow or next week, or drops it.
 The **work diary** is drafted from the day (priorities with reasons, finished agent work and PRs,
-sessions you prompted, blockers), first by the hub and then by Atlas. Edit it inline; your text
-wins.
+sessions you prompted, blockers), first by the hub and then by Atlas. From half an hour before
+wrap-up it shows on the page even on a day you didn't plan. Edit it inline; your text wins.
 
 **Friday.** At 4:00 PM (configurable) the **weekly review** is ready. It shows:
 - planned versus done;
@@ -562,8 +562,8 @@ write through the endpoints below.
 
 ```jsonc
 "due": {
-  "plan": "2026-11-24" | null,           // no plan yet today, from the plan time (8:00)
-  "midday": "2026-11-24" | null,         // the day started, half an hour before the check-in, no midday revision yet
+  "plan": "2026-11-24" | null,           // no plan yet and the day not started: weekdays from the plan time (8:00) until half an hour before the check-in, or within an hour of a plan job going out
+  "midday": "2026-11-24" | null,         // the day started and something's open, no midday revision yet: from half an hour before the check-in until an hour after it, or within an hour of a midday job going out
   "directions": ["<direction id>"],      // the user's directions with no revision answering them yet
   "matches": ["<priority id>"],          // open, unlinked, not the user's own, and not looked at since they last changed
   "diary": "2026-11-24" | null,          // from half an hour before wrap-up, until the user writes their own
@@ -636,24 +636,30 @@ exception to "the hub never messages a session by itself".
 - **What it sends:** fixed texts only, and only to the planner session.
 - **How it's marked:** each one is an automation turn, `source: "automation-agent-hub"`, which
   carries no human authority and never counts as the user's prompt.
-- **Delivery:** at most one at a time, only through a sidecar 0.5 or later (older ones can't set
-  the source), and never with the kill switch on. Every send is logged.
+- **Delivery:** at most one at a time: the next job waits until Atlas has picked up the last one
+  and finished its turn. Daily jobs go before a curation pass. Only through a sidecar 0.5 or later
+  (older ones can't set the source), and never with the kill switch on. Every send is logged.
 
 | Job | When (weekdays, configurable) | Text starts with |
 | --- | --- | --- |
 | `plan` | From the plan draft time (8:00) until half an hour before the check-in, if there's no plan yet and the day hasn't started | `[Agent Hub schedule: plan, <date>] Draft today's plan…` |
-| `midday` | Half an hour before the check-in, if the day started and something's open | `[Agent Hub schedule: midday, <date>] Midday re-plan…` |
-| `diary` | Half an hour before wrap-up | `[Agent Hub schedule: diary, <date>] Draft today's work diary…` |
-| `weekly` | Half an hour before the weekly review time, on its day | `[Agent Hub schedule: weekly, <date>] Draft this week's review…` |
+| `midday` | From half an hour before the check-in until an hour after it, if the day started and something's open | `[Agent Hub schedule: midday, <date>] Midday re-plan…` |
+| `diary` | From half an hour before wrap-up until 9 PM | `[Agent Hub schedule: diary, <date>] Draft today's work diary…` |
+| `weekly` | From half an hour before the weekly review time until 9 PM, on its day | `[Agent Hub schedule: weekly, <date>] Draft this week's review…` |
 | `curate` | Every 30 minutes from 8:00 to 18:00, only if sessions other than Atlas's changed since its last overlay | `[Agent Hub schedule: curate, <date>] Curation pass…` |
 | `check` | When you press **Check Atlas** in Settings | `[Agent Hub schedule: check, <date>] Agent Hub automation check…`, asking for one shell call to `POST /api/atlas/check/<id>` |
 | `check_workiq` | When you press **Check WorkIQ** in Settings | `[Agent Hub schedule: check_workiq, <date>] Agent Hub automation check (WorkIQ)…`: one read-only WorkIQ call for today's meetings, then the same shell call with `{ "meetings": <count> }` (only the count reaches the hub) |
 
-- **When Atlas isn't running,** a job is marked missed, not queued.
-  - At plan time, the page shows **Atlas is offline** with **Open in Copilot**.
-  - A notification says **Open Atlas to plan your day**.
-- **Windows:** a job whose window passed while the hub was down is skipped. A message nobody
-  picks up within 10 minutes expires. Nothing runs between 9 PM and 7 AM.
+- **When Atlas can't take a job** (it isn't running, its sidecar is too old, or the kill switch is
+  on), the job is marked missed, not queued. It stays due while its window is open and goes out
+  once Atlas can take it, so a plan job missed at 8:00 reaches Atlas when it's back before 13:30.
+  Each job goes out at most once a day; a message that expired before Atlas's sidecar picked it up
+  never reached Atlas, so it counts as missed again. Once the window closes, a missed job stays
+  missed. Curation passes aren't recorded as missed; the next slot covers them.
+  - While Atlas isn't running at plan time, the page shows **Atlas is offline** with **Open in Copilot**.
+  - A notification says **Open Atlas to plan your day**, once a day.
+- **Windows:** a job whose window passed while the hub was down (or the schedule was off) is
+  skipped. A message nobody picks up within 10 minutes expires. Nothing runs between 9 PM and 7 AM.
 - **Settings:** the **Atlas** card shows the recent jobs and turns the schedule off.
 
 ### Settings: `GET /api/settings` and `PUT /api/settings`

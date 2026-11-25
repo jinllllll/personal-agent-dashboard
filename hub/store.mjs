@@ -133,8 +133,8 @@ export class Store {
         "UPDATE outbox SET status = 'expired', updated_at = ? WHERE status = 'pending' AND kind = 'abort' AND created_at < ? RETURNING session_id"),
       expireTriggers: this.db.prepare(
         "UPDATE outbox SET status = 'expired', updated_at = ? WHERE status = 'pending' AND kind = 'trigger' AND created_at < ? RETURNING session_id"),
-      openTrigger: this.db.prepare(
-        "SELECT * FROM outbox WHERE session_id = ? AND kind = 'trigger' AND status IN ('pending', 'claimed', 'accepted', 'unconfirmed') AND created_at > ? LIMIT 1"),
+      lastTrigger: this.db.prepare(
+        "SELECT * FROM outbox WHERE session_id = ? AND kind = 'trigger' AND created_at > ? ORDER BY created_at DESC LIMIT 1"),
       staleClaims: this.db.prepare(`
         UPDATE outbox SET status = 'unconfirmed', updated_at = ?,
           error = 'sidecar claimed the message but never confirmed it; not retried automatically'
@@ -380,9 +380,9 @@ export class Store {
     return this.messageView(this.q.openPromptLike.get(sessionId, text, Date.now() - withinMs));
   }
 
-  /** A trigger to this session that hasn't been seen through yet (Atlas gets one at a time). */
-  openTrigger(sessionId) {
-    return this.messageView(this.q.openTrigger.get(sessionId, Date.now() - TRIGGER_OPEN_MS));
+  /** The newest trigger to this session in the last half hour, whatever became of it (Atlas gets one at a time). */
+  lastTrigger(sessionId) {
+    return this.messageView(this.q.lastTrigger.get(sessionId, Date.now() - TRIGGER_OPEN_MS));
   }
 
   getSetting(key, fallback = null) {

@@ -1904,7 +1904,7 @@
     const P = S.planner;
     if (!P) return emptyCard("Daily planning needs a newer hub", "Restart the hub to get Agent Hub 0.5.");
     return h("div", { class: "today" },
-      h("div", { class: "today-main" }, planCard(P), P.phase === "plan" ? null : diaryCard(P)),
+      h("div", { class: "today-main" }, planCard(P), P.phase !== "plan" || P.evening || P.diary.source !== "hub" ? diaryCard(P) : null),
       h("div", { class: "today-side" }, teamCard(), weekCard(P), nudgeCard(P)));
   }
 
@@ -1967,14 +1967,19 @@
     if (t?.status === "sent" && !t.stale && !["failed", "expired", "cancelled"].includes(t.messageStatus)) {
       return h("div", { class: "atlas-bar" }, h("span", { class: "atlas-badge" }, h("i", { class: "spinner" }), `${name} is drafting your plan…`));
     }
+    const scheduled = !!P.settings.atlas_triggers && !P.weekend;
+    // A plan job Atlas missed still goes out when it's back, until half an hour before the check-in.
+    const catchUp = scheduled && t?.status !== "sent" && P.plan?.planBy && Date.now() < Date.parse(P.plan.planBy);
     if (!A.live) {
       return h("div", { class: "callout t-orange atlas-off" }, icon("moon"),
-        h("div", { class: "grow" }, h("b", {}, `${name} is offline. `), `It can't draft today's plan until it's running. Plan here yourself in the meantime.`),
+        h("div", { class: "grow" }, h("b", {}, `${name} is offline. `), catchUp
+          ? `When it's back before ${clockOnly(P.plan.planBy)}, it drafts today's plan. Plan here yourself in the meantime.`
+          : `It can't draft today's plan until it's running. Plan here yourself in the meantime.`),
         openInCopilot(A.sessionId, "btn sm soft", "Open in Copilot"));
     }
     return h("div", { class: "atlas-bar" },
-      h("span", { class: "atlas-badge" }, icon("sparkle"), t?.status === "missed" ? `${name} wasn't running at ${hhmm(P.settings.atlas_plan_at)}, so there's no draft yet`
-        : P.plan?.planDue ? `No plan from ${name} yet today` : `${name} drafts your plan at ${hhmm(P.settings.atlas_plan_at)}`),
+      h("span", { class: "atlas-badge" }, icon("sparkle"), t?.status === "missed" ? `No draft from ${name} yet: ${t.reason}`
+        : !scheduled || P.plan?.planDue ? `No plan from ${name} yet today` : `${name} drafts your plan at ${hhmm(P.settings.atlas_plan_at)}`),
       h("span", { class: "grow" }),
       h("button", { class: "btn sm soft", onclick: (e) => sendDirection(e.currentTarget, "Please draft today's plan now.") }, "Ask it now"));
   }
@@ -2373,7 +2378,7 @@
 
   function diaryCard(P) {
     const d = P.diary;
-    const late = P.phase === "wrapup" || P.phase === "finished";
+    const late = P.phase === "wrapup" || P.phase === "finished" || !!P.evening;
     const k = `diary:${P.date}`;
     const src = d.source === "you" ? `Your edit · ${clockOnly(d.editedAt)}`
       : d.source === "curator" ? `Drafted by the curator · ${clockOnly(d.draftedAt)}`
