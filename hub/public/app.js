@@ -1920,7 +1920,7 @@
           h("h2", { class: "plan-q" }, proposed ? "Here's your day" : "What matters today?"),
           h("p", { class: "plan-sub" }, proposed
             ? `${atlasName()} drafted this plan. Change, remove or add anything, then accept it. Your changes stay when ${atlasName()} revises it.`
-            : "Add 3 to 5 priorities. The curator matches your agents to them, and you get a nudge when something stalls."))
+            : `Add 3 to 5 priorities. ${atlasName()} matches your agents to them, and you get a nudge when something stalls.`))
         : h("div", { class: "plan-head" },
           h("div", { class: "grow" }, h("h2", { class: "panel-title" }, "Today's priorities"), h("div", { class: "sub" }, dayLine(c))),
           P.phase === "day" ? h("button", { class: "btn sm soft", onclick: () => openFinishDay(P) }, icon("moon"), "Finish day") : null),
@@ -1940,7 +1940,7 @@
       planning ? h("div", { class: "plan-foot" },
         h("span", { class: "muted small grow" }, proposed
           ? `Accepting starts your day. Linking agents and starting new ones still take your click.`
-          : P.priorities.length ? "Starting your day asks the curator to match agents to these. Nothing is sent to your agents."
+          : P.priorities.length ? `Starting your day asks ${atlasName()} to match agents to these. Nothing is sent to your agents.`
           : "Your list is saved as you type. Start the day when it looks right."),
         h("button", { class: "btn primary", disabled: !P.priorities.length, onclick: (e) => startDay(e.currentTarget) }, proposed ? "Accept plan" : "Start my day", icon("forward"))) : null);
   }
@@ -2109,7 +2109,7 @@
   async function startDay(btn) {
     const proposed = !!S.planner?.plan?.proposed;
     const r = await act(btn, () => api("POST", "/api/planner/start", {}));
-    if (r) toast(proposed ? "Plan accepted. Have a good day." : r.curator === "asked" ? "Day started. The curator is matching agents to your priorities." : "Day started.");
+    if (r) toast(proposed ? "Plan accepted. Have a good day." : r.curator === "asked" ? `Day started. ${atlasName()} is matching agents to your priorities.` : "Day started.");
   }
 
   function prioRow(p, P, rows) {
@@ -2194,8 +2194,7 @@
 
   function suggestionChips(p) {
     if (!p.suggestions?.length) return null;
-    const by = p.suggestions.some((s) => s.source === "atlas") ? `Suggested by ${atlasName()}`
-      : p.suggestions.some((s) => s.source === "curator") ? "Suggested by the curator" : "Suggested by the hub, from names that match";
+    const by = p.suggestions.some((s) => s.source === "atlas" || s.source === "curator") ? `Suggested by ${atlasName()}` : "Suggested by the hub, from names that match";
     return h("div", { class: "suggs" },
       h("span", { class: "suggs-l", title: by }, icon("sparkle"), "Suggested"),
       p.suggestions.map((s) => h("span", { class: "sugg", title: s.reason || null },
@@ -2341,7 +2340,7 @@
       if (!r) return;
       drafts.delete(k);
       input.value = "";
-      if (r.curator === "soon") toast("Added. The curator matches it to an agent in a moment.");
+      if (r.curator === "soon") toast(`Added. ${atlasName()} matches it to an agent in a moment.`);
     };
     input.addEventListener("keydown", onEnter(add));
     return h("label", { class: "addbox" }, icon("plus"), input, h("kbd", {}, "Enter"));
@@ -2381,8 +2380,8 @@
     const late = P.phase === "wrapup" || P.phase === "finished" || !!P.evening;
     const k = `diary:${P.date}`;
     const src = d.source === "you" ? `Your edit · ${clockOnly(d.editedAt)}`
-      : d.source === "curator" ? `Drafted by the curator · ${clockOnly(d.draftedAt)}`
-      : late ? "Drafted by the hub from today's activity" : `Fills in as the day goes; the curator drafts it after ${hhmm(P.settings.wrapup_at)}`;
+      : d.source === "curator" ? `Drafted by ${atlasName()} · ${clockOnly(d.draftedAt)}`
+      : late ? "Drafted by the hub from today's activity" : `Fills in as the day goes; ${atlasName()} drafts it before your ${hhmm(P.settings.wrapup_at)} wrap-up`;
     const useDraft = (btn) => act(btn, () => api("PUT", "/api/planner/diary", { markdown: null }), "Back to the draft");
     const editing = ui.diaryEdit === P.date;
     let body;
@@ -2419,7 +2418,7 @@
             },
           }, icon("edit"), "Edit"))),
       d.curatorNewer && !editing ? h("div", { class: "callout t-blue" }, icon("sparkle"),
-        h("div", { class: "grow" }, "The curator drafted a newer diary after your edit."),
+        h("div", { class: "grow" }, `${atlasName()} drafted a newer diary after your edit.`),
         h("button", { class: "btn sm soft", onclick: (e) => useDraft(e.currentTarget) }, "Use it")) : null,
       body);
   }
@@ -2694,7 +2693,7 @@
     const reopen = async (btn) => {
       if (await act(btn, () => api("POST", "/api/planner/review/reopen", { week: w.start }), "Review reopened")) clear();
     };
-    const src = r.source === "you" ? `Your edit · ${timeLabel(r.editedAt)}` : r.source === "curator" ? `Drafted by the curator · ${timeLabel(r.draftedAt)}` : "Drafted by the hub from this week's data";
+    const src = r.source === "you" ? `Your edit · ${timeLabel(r.editedAt)}` : r.source === "curator" ? `Drafted by ${atlasName()} · ${timeLabel(r.draftedAt)}` : "Drafted by the hub from this week's data";
     const tile = (n, label, tone) => h("div", { class: "rtile" }, h("div", { class: "rnum" }, n), h("div", { class: "rlabel" }, h("i", { class: `pdot t-${tone}` }), label));
     const nextHref = w.next ? (w.next === P.week.start ? "#/week" : `#/week/${w.next}`) : null;
     const status = r.acceptedAt ? pill("green", "Accepted") : w.ready || !w.current ? pill("orange", "To review") : pill("grey", "In progress");
@@ -2730,7 +2729,7 @@
               rerender();
             },
           }, icon("edit"), "Edit")),
-        r.curatorNewer && !editing ? h("div", { class: "callout t-blue" }, icon("sparkle"), h("div", { class: "grow" }, "The curator drafted a newer review after your edit.")) : null,
+        r.curatorNewer && !editing ? h("div", { class: "callout t-blue" }, icon("sparkle"), h("div", { class: "grow" }, `${atlasName()} drafted a newer review after your edit.`)) : null,
         editing ? ta : md(r.markdown, "md diary-md"),
         w.slipped.length ? h("div", { class: "list" }, h("div", { class: "label" }, "Slipped twice or more"),
           w.slipped.map((s) => h("div", { class: "slip-row" }, icon("repeat"), h("span", { class: "grow" }, s.text), h("span", { class: "tag" }, `${plural(s.slips, "slip")}`), s.status === "done" ? pill("green", "Done") : null))) : null,
@@ -2739,7 +2738,7 @@
             b.days > 1 ? h("span", { class: "tag" }, `${b.days} days`) : null, h("span", { class: "tag" }, b.reason)))) : null),
       h("section", { class: "card pad" },
         h("h2", { class: "panel-title" }, w.current ? "Focus for next week" : "Focus for the week after"),
-        h("p", { class: "sub" }, `${r.goalsSource === "you" ? "Your goals." : r.goalsSource === "curator" ? "Proposed by the curator; edit them freely." : "Proposed from what's still open; edit them freely."} Accepted goals show on each morning's plan and steer the matching.`),
+        h("p", { class: "sub" }, `${r.goalsSource === "you" ? "Your goals." : r.goalsSource === "curator" ? `Proposed by ${atlasName()}; edit them freely.` : "Proposed from what's still open; edit them freely."} Accepted goals show on each morning's plan and steer the matching.`),
         h("div", { class: "goals" }, goals.map((g, i) => h("div", { class: "goal-row" }, h("span", { class: "goal-n" }, i + 1), g))),
         h("div", { class: "row gap" },
           r.acceptedAt
@@ -2899,7 +2898,7 @@
         h("div", { class: "ffield" }, h("span", { class: "flabel" }, "Colour"), colors),
         h("label", { class: "check" }, flagged, h("span", {}, "Flag it: it stays in view and shows under Flagged")),
         h("label", { class: "check" }, hidden, h("span", {}, "Hide this agent (it comes back if it needs you)")),
-        h("p", { class: "muted small" }, "Edits are stored in the hub only and win over the curator's suggestions.")),
+        h("p", { class: "muted small" }, `Edits are stored in the hub only and win over ${atlasName()}'s suggestions.`)),
       [h("button", { class: "btn ghost", onclick: (e) => reset(e.currentTarget) }, icon("undo"), "Reset"), h("span", { class: "grow" }),
         h("button", { class: "btn ghost", onclick: () => close() }, "Cancel"),
         h("button", { class: "btn primary", onclick: (e) => save(e.currentTarget) }, "Save")]);
