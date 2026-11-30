@@ -7,6 +7,40 @@ and send messages without leaving the browser.
 
 Everything runs on `127.0.0.1`. Nothing leaves your machine.
 
+## Install for teammates
+
+**You need:** Windows, the GitHub Copilot app, Git, and Node.js 22.13 or later (tested on Node 26).
+There's nothing to `npm install`.
+
+```powershell
+git clone https://github.com/jinllllll/personal-agent-dashboard.git
+cd personal-agent-dashboard
+npm run install-extension   # the sidecar loads into every new Copilot session
+npm start                   # the hub; keep this terminal open (a running session also starts it)
+```
+
+1. **Sign in:** run `npm run url` and open the link it prints, once. That browser stays signed in
+   to `http://127.0.0.1:7788`. New sessions load the sidecar by themselves; running ones do after
+   a restart or an extension reload.
+2. **Choose Atlas:** open a Copilot session in this folder and tell it: *"You're Atlas, my Agent Hub
+   assistant. When a message starts with `[Agent Hub schedule:` or I ask for a refresh, read
+   `GET /api/curator/context` and write back through the endpoints in README.md (Curator API, and
+   Atlas and the day). The port is in `~/.agent-hub/hub.json` and the token in
+   `~/.agent-hub/token`. Never message other sessions."* In **Settings**, pick that session as the
+   **Orchestrator** and the **Curator** (Atlas follows the curator), then press **Check Atlas**.
+   Atlas calls the hub from its shell, so allow those calls when it asks.
+3. **Pause or remove:** `npm run disable` is the kill switch for every sidecar, and
+   `npm run enable` undoes it. `npm run uninstall-extension` removes the sidecar, and deleting
+   `~/.agent-hub` removes the hub's data. See [Stop, disable, uninstall](#stop-disable-uninstall).
+
+**What it does:** the hub reads the Copilot app's local data (`~/.copilot`) read-only, and the
+sidecar loads into every session to report to the hub on `127.0.0.1`. It messages a session only
+when you click (Steer, Queue, New task, an answer…), plus Atlas's scheduled automation turns to the
+one session you chose, which **Settings → Atlas** turns off. See [Safety model](#safety-model).
+
+**Windows-only:** desktop notifications (elsewhere, nudges show only in the bell) and Atlas's
+**Check** buttons, which ask Atlas to run PowerShell. The rest is plain Node, but untested on macOS.
+
 ## Pages
 
 - **Today** (the start page, `#/`) is your day: what matters, who's on it, and how it went. See
@@ -271,10 +305,9 @@ are loaded but idle.
 
 ## Run it
 
-Requires Node 22.13 or later (built and tested on Node 26).
+Requires Node 22.13 or later (built and tested on Node 26). From your clone:
 
 ```powershell
-cd C:\src\agent-hub
 npm run install-extension    # copies the sidecar to ~/.copilot/extensions/agent-hub and turns on auto-start
 npm start                    # or let a sidecar start it; prints a one-time login link
 ```
