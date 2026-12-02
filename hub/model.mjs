@@ -344,6 +344,8 @@ export function buildModel({ views: allViews, app, overlay = null, overrides = {
 
   const assigned = new Map();
   for (const c of curatedAgents.values()) {
+    // An overlay written before a workflow was known as Atlas's wake-up may still list it; it stays plumbing.
+    if (c.key.startsWith("workflow:") && wake.workflowIds.has(c.key.slice("workflow:".length))) continue;
     if (!agents.has(c.key) && c.key !== "other") {
       addAgent(c.key, { kind: "curated", baseName: c.name || c.key, targetSessionId: c.target_session_id || null });
     }

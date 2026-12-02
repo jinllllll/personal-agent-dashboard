@@ -193,6 +193,8 @@ test("Atlas's wake-up automation is plumbing: one Schedule row, and its runs are
   ];
   const m = buildModel({ views, app, settings: { curatorSessionId: ATLAS }, now: NOW });
   assert.deepEqual(m.agents.map((a) => a.key), ["workflow:theirs"], "a wake-up for another session is an ordinary workflow");
+  const curated = buildModel({ views, app, settings: { curatorSessionId: ATLAS }, now: NOW, overlay: { agents: [{ key: "workflow:wake", name: "quokka alarm", session_ids: ["wake-run-1"], hidden: true }], tasks: [] } });
+  assert.deepEqual(curated.agents.map((a) => a.key), ["workflow:theirs"], "an overlay from before it was recognized doesn't bring it back");
   assert.deepEqual(m.schedule.filter((s) => s.id === "workflow:wake").map((s) => [s.wakesAtlas, s.agentKey, s.text, s.overdue, s.runs.manual.at]),
     [[true, null, "Weekdays at 7:55 AM, 12:55 PM and 4:55 PM", false, at(-60)]], "shown once, on Schedule");
   assert.deepEqual(m.tasks.map((t) => [t.agentKey, t.column]), [["workflow:theirs", "queued"]], "no task or queued card of its own");
