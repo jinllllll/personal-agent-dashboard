@@ -1033,8 +1033,8 @@
     if (a.autoApprove === true) rows.push(row("green", "check", "Approves tool permissions on its own"));
     else if (a.autoApprove === false) rows.push(row("purple", "shield", "Tool permissions need your approval"));
     for (const s of a.schedules) {
-      const when = s.paused ? "paused" : s.stalled ? `stalled, was due ${timeLabel(s.nextRunAt)}` : s.nextRunAt ? `next ${timeLabel(s.nextRunAt)}` : "";
-      rows.push(row(s.stalled ? "orange" : "blue", s.stalled ? "alert" : "clock", `${s.text}${when ? ` · ${when}` : ""}`, s.name));
+      const when = s.paused ? "paused" : s.overdue ? `overdue, was due ${timeLabel(s.nextRunAt)}` : s.nextRunAt ? `next ${timeLabel(s.nextRunAt)}` : "";
+      rows.push(row(s.overdue ? "orange" : "blue", s.overdue ? "alert" : "clock", `${s.text}${when ? ` · ${when}` : ""}`, s.name));
     }
     if (!a.schedules.length) rows.push(row("grey", "chat", "No schedule: works when you message it"));
     if (!a.mode && a.autoApprove == null) rows.unshift(row("grey", "help", "Mode unknown until its session reports in"));
@@ -1621,28 +1621,70 @@
   function pageSchedule() {
     const list = S.model.schedule;
     const now = Date.now();
-    const upcoming = list.filter((s) => !s.paused && !s.stalled && s.nextRunAt).sort((a, b) => ms(a.nextRunAt) - ms(b.nextRunAt));
-    const section = (title, rows, note) => (rows.length ? h("section", { class: "card pad sched" },
+    const overdue = list.filter((s) => s.overdue);
+    const upcoming = list.filter((s) => !s.paused && !s.overdue && !s.sessionState && s.nextRunAt).sort((a, b) => ms(a.nextRunAt) - ms(b.nextRunAt));
+    const section = (title, rows, note, render = schedRow) => (rows.length ? h("section", { class: "card pad sched" },
       h("div", { class: "panel-head" }, h("div", {}, h("h2", { class: "panel-title" }, title), note ? h("div", { class: "sub" }, note) : null), h("span", { class: "kcount" }, rows.length)),
-      rows.map(schedRow)) : null);
+      rows.map(render)) : null);
     return h("div", { class: "narrow" },
+      section("Overdue", overdue, "Enabled and not paused, but more than 5 minutes past their next run without running.", overdueRow),
       section("Next 24 hours", upcoming.filter((s) => ms(s.nextRunAt) - now <= DAY), "Runs show up as Queued on the pipeline"),
       section("Later", upcoming.filter((s) => ms(s.nextRunAt) - now > DAY)),
-      section("Stalled", list.filter((s) => s.stalled), "Their next run time has passed and the app hasn't started them. Re-arm them in the Copilot app."),
-      section("Manual or paused", list.filter((s) => s.paused || (!s.stalled && !s.nextRunAt))),
-      list.length ? null : emptyCard("No schedules", "Session automations and workflows from the Copilot app appear here."));
+      section("Manual, paused or on archived sessions", list.filter((s) => !s.overdue && (s.paused || s.sessionState || !s.nextRunAt))),
+      list.length ? null : emptyCard("No schedules", "Session schedules and app-wide automations from the Copilot app appear here."));
+  }
+
+  const SCOPE_LABEL = { automation: "Session schedule", workflow: "App-wide automation" };
+  const scheduleTags = (s) => [
+    s.isCurator ? h("span", { class: "tag" }, "curator") : null,
+    s.wakesAtlas ? h("span", { class: "tag", title: `Messages ${atlasName()} so it's running for its jobs. Its runs aren't shown as agent work.` }, `Wakes ${atlasName()}`) : null,
+  ];
+  const cadence = (s) => h("div", { class: "sub", title: s.cron ? `cron ${s.cron}` : null }, `${SCOPE_LABEL[s.kind] || "Schedule"} · ${s.text}`);
+  // An app-wide automation's runs: on its schedule, the catch-up when the app starts, or by hand.
+  const RUN_KINDS = [["scheduled", "on schedule"], ["catchUp", "at app start"], ["manual", "by hand"]];
+  const runNote = (r) => `${agoText(r.at)}${r.status === "failed" ? " (failed)" : ""}`;
+  function lastRunShort(s) {
+    const runs = RUN_KINDS.map(([k, how]) => [s.runs?.[k], how]).filter(([r]) => r?.at).sort((a, b) => ms(b[0].at) - ms(a[0].at));
+    if (runs.length) return `Last ran ${runNote(runs[0][0])} ${runs[0][1]}`;
+    return s.lastRunAt ? `Last ran ${agoText(s.lastRunAt)}` : "Hasn't run yet";
+  }
+  function lastRunsFull(s) {
+    const r = s.runs;
+    if (!r || !RUN_KINDS.some(([k]) => r[k]?.at)) return s.lastRunAt ? `Last ran ${agoText(s.lastRunAt)}` : "Hasn't run yet";
+    return [
+      r.scheduled?.at ? `Last scheduled run ${runNote(r.scheduled)}` : "Never ran on schedule",
+      r.catchUp?.at ? `catch-up at app start ${runNote(r.catchUp)}` : null,
+      r.manual?.at ? `by hand ${runNote(r.manual)}` : null,
+    ].filter(Boolean).join(" · ");
+  }
+  function spanText(span) {
+    const m = Math.max(1, Math.round(span / 60_000));
+    if (m < 60) return `${m} min`;
+    const hrs = Math.round(m / 60);
+    return hrs < 48 ? plural(hrs, "hour") : plural(Math.round(hrs / 24), "day");
+  }
+
+  function overdueRow(s) {
+    const a = s.agentKey ? D.agents.get(s.agentKey) : null;
+    return h("div", { class: "srow od" },
+      a ? avatar(a, "sm") : h("span", { class: "av av-sm c-slate" }, icon(s.kind === "workflow" ? "repeat" : "clock")),
+      h("div", { class: "srow-body" },
+        h("div", { class: "srow-title" }, a ? h("a", { href: agentHref(a.key) }, s.name) : s.name, scheduleTags(s)),
+        cadence(s),
+        h("div", { class: "srow-runs" }, lastRunsFull(s))),
+      h("div", { class: "srow-when" }, h("div", { class: "od-late" }, `Overdue ${spanText(Date.now() - ms(s.nextRunAt))}`), h("div", { class: "sub" }, `Was due ${timeLabel(s.nextRunAt)}`)),
+      s.kind === "automation" ? openInCopilot(s.sessionId, "btn sm soft", "Open in Copilot") : pill("orange", "Overdue"));
   }
 
   function schedRow(s) {
     const a = s.agentKey ? D.agents.get(s.agentKey) : null;
-    const status = s.paused ? pill("grey", "Paused") : s.stalled ? pill("orange", "Stalled") : s.nextRunAt ? pill("blue", "Scheduled") : pill("grey", "Manual");
-    const when = s.nextRunAt ? (s.stalled ? `Was due ${timeLabel(s.nextRunAt)}` : timeLabel(s.nextRunAt)) : "–";
+    const status = s.paused ? pill("grey", "Paused") : s.sessionState ? pill("grey", s.sessionState === "archived" ? "Session archived" : "Session deleted")
+      : s.overdue ? pill("orange", "Overdue") : s.nextRunAt ? pill("blue", "Scheduled") : pill("grey", "Manual");
+    const when = s.nextRunAt && !s.sessionState ? (s.overdue ? `Was due ${timeLabel(s.nextRunAt)}` : timeLabel(s.nextRunAt)) : "–";
     return h(a ? "a" : "div", { class: "srow", href: a ? agentHref(a.key) : null },
       a ? avatar(a, "sm") : h("span", { class: "av av-sm c-slate" }, icon(s.kind === "workflow" ? "repeat" : "clock")),
-      h("div", { class: "srow-body" },
-        h("div", { class: "srow-title" }, s.name, s.isCurator ? h("span", { class: "tag" }, "curator") : null),
-        h("div", { class: "sub" }, `${s.kind === "workflow" ? "Workflow" : "Session automation"} · ${s.text}`)),
-      h("div", { class: "srow-when" }, h("div", {}, when), h("div", { class: "sub" }, s.lastRunAt ? `Last ran ${agoText(s.lastRunAt)}` : "Hasn't run yet")),
+      h("div", { class: "srow-body" }, h("div", { class: "srow-title" }, s.name, scheduleTags(s)), cadence(s)),
+      h("div", { class: "srow-when" }, h("div", {}, when), h("div", { class: "sub" }, lastRunShort(s))),
       status);
   }
 
@@ -1810,7 +1852,8 @@
         + `After 10 minutes, a notification offers to open ${name}.`),
       h("div", { class: "form two" },
         field("Session", sessionSelect("set:planner", S.settings.planner_session_id, "Same as the curator")),
-        h("div", { class: "ffield" }, h("span", { class: "flabel" }, "Status"), h("div", { class: "muted small" }, status)),
+        h("div", { class: "ffield" }, h("span", { class: "flabel" }, "Status"), h("div", { class: "muted small" }, status),
+          A.sessionId ? h("div", { class: "muted small", title: `${name}'s session id, for a wake-up automation's prompt` }, "Session id ", h("code", {}, A.sessionId)) : null),
         field("Draft the plan at", time("atlas_plan_at")),
         field("Curation pass every (minutes)", draftInput("input", "atlas:curate_every", { class: "input", type: "number", min: "15", max: "240", step: "5", value: String(s.curate_every) })),
         field("Working hours from", time("work_from")),
@@ -1875,7 +1918,7 @@
   // ---------- page: today (priorities, diary, nudges) ----------
 
   const CANT = [["blocked", "Blocked"], ["someone_else", "Needs someone else"], ["no_time", "No time"]];
-  const NUDGE_ICON = { plan: ["sun", "orange"], checkin: ["clock", "blue"], wrapup: ["moon", "indigo"], weekly: ["calendar", "green"], need: ["help", "purple"], atlas: ["sparkle", "orange"] };
+  const NUDGE_ICON = { plan: ["sun", "orange"], checkin: ["clock", "blue"], wrapup: ["moon", "indigo"], weekly: ["calendar", "green"], need: ["help", "purple"], atlas: ["sparkle", "orange"], automations: ["repeat", "orange"] };
   const PRIO_ORDER = { open: 0, done: 1, blocked: 2, pushed: 3, dropped: 4 };
   const LINK_STATUS = { review: "has a result for you", queued: "queued", done: "done", idle: "idle" };
   const WEEKDAY_NAMES = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];

@@ -33,8 +33,9 @@ npm start                   # the hub; keep this terminal open (a running sessio
    `~/.agent-hub/token`. Never message other sessions."* In **Settings**, pick that session as the
    **Orchestrator** and the **Curator** (Atlas follows the curator), then press **Check Atlas**.
    Atlas calls the hub from its shell, so allow those calls when it asks. Atlas gets its jobs only
-   while its session is loaded in the Copilot app: after the app restarts, open Atlas once, or use a
-   wake-up automation that messages it a few minutes before its jobs.
+   while its session is loaded in the Copilot app: after the app restarts, open Atlas once, or set
+   up a wake-up automation that messages it a few minutes before its jobs
+   ([Waking Atlas](#waking-atlas)).
 3. **Pause or remove:** `npm run disable` is the kill switch for every sidecar, and
    `npm run enable` undoes it. `npm run uninstall-extension` removes the sidecar, and deleting
    `~/.agent-hub` removes the hub's data. See [Stop, disable, uninstall](#stop-disable-uninstall).
@@ -82,8 +83,14 @@ one session you chose, which **Settings → Atlas** turns off. See [Safety model
   - **Results and PRs:** read the rendered result, then **Mark reviewed**, or **Send back** with
     feedback.
   - **Permission requests:** shown with **Open in Copilot** only.
-- **Schedule** lists the runs due in the next 24 hours, later runs, **stalled** automations
-  (overdue but not started), and paused ones.
+- **Schedule** lists every session schedule and app-wide automation from the Copilot app:
+  - **Overdue** first: enabled, unpaused ones more than 5 minutes past their next run. Each shows
+    its cadence, how long it's been overdue, and its last run. For an app-wide automation, that
+    separates runs on its schedule from catch-up runs when the app starts and runs by hand.
+    A session schedule has **Open in Copilot**. Schedules on archived or deleted sessions are left
+    out. When the number of overdue automations changes and stays changed for two minutes, a quiet
+    entry goes to the bell (no notification).
+  - Then the runs due in the next 24 hours, later runs, and manual, paused or archived ones.
 - **Usage** shows tokens per agent per day for the last 7 days.
 - **Weekly review** (`#/week`, or `#/week/<monday>` for an earlier week): planned versus done,
   what slipped, what couldn't be done, where agent effort went, and next week's focus goals.
@@ -155,6 +162,8 @@ Edit it and **Accept**: its 3 focus goals show on each morning's plan next week.
   one), a 2:00 PM check-in on priorities nobody has touched, a 5:30 PM wrap-up, the weekly
   review, and once per request when a linked agent needs you. Also once per job when Atlas misses
   one because it isn't running.
+  - **Bell only:** when the number of overdue automations changes (see **Schedule** under
+    [Pages](#pages)).
 - **Quiet:** no daily nudges on weekends, **Mute today**, and nothing between 9 PM and 7 AM. A
   nudge missed while the hub was down comes once when it's back, the same day.
 - **Signing in:** clicking a notification opens the dashboard in your default browser (Atlas's
@@ -208,7 +217,8 @@ An **agent** is a long-lived unit of work:
 | A curated agent | any key the curator picks | the sessions the curator assigns to it |
 
 If an automation's session belongs to a Project, the schedule is attached to the Project instead
-of creating a separate agent. The curator's session and general chats are never agents.
+of creating a separate agent. The curator's session and general chats are never agents, and neither
+is Atlas's wake-up automation (see [Waking Atlas](#waking-atlas)).
 
 Each **task** is one session, one scheduled run, or one dashboard request that hasn't been picked up
 yet. Tasks sit in one column, checked in this order:
@@ -221,7 +231,7 @@ yet. Tasks sit in one column, checked in this order:
 4. **Done:** you reviewed it, replied in Copilot, or it finished with nothing to review. Done
    tasks stay for 7 days.
 5. **Queued:** scheduled runs due in the next 24 hours from unpaused automations and enabled
-   workflows, plus dashboard requests waiting for their session. Stalled schedules aren't queued;
+   workflows, plus dashboard requests waiting for their session. Overdue schedules aren't queued;
    they show under **Schedule**.
 
 An agent is visible if it's flagged, has anything in Needs you, Working, Review or Queued, or has
@@ -456,7 +466,7 @@ Returns a compact snapshot for an LLM. Fields are snake_case, and timestamps are
     "session_ids": ["…"], "target_session_id": "…" | null,   // target = the session that takes new tasks
     "tasks_today": 1, "tasks_week": 4, "done_pct": 75 | null,
     "counts": { "queued": 0, "working": 1, "review": 0, "needs": 0, "done": 2 },
-    "schedules": [{ "name": "…", "text": "Daily at 9:00 AM", "next_run_at": "…" | null, "last_run_at": "…" | null, "stalled": false }],
+    "schedules": [{ "name": "…", "text": "Daily at 9:00 AM", "next_run_at": "…" | null, "last_run_at": "…" | null, "stalled": false }],   // stalled = overdue: more than 5 minutes past next_run_at
     "tools": [{ "name": "kusto", "kind": "mcp" | "repo", "count": 12 }],
     "note": { "text": "…", "actions": [ … ] } | null,          // the note currently shown (null once dismissed)
     "user_overrides": { "name": null, "description": null, "icon": null, "color": null }   // user's edits always win
@@ -706,11 +716,40 @@ exception to "the hub never messages a session by itself".
     running. Each job also gets an entry in the bell; with notifications off or today muted, only
     the bell. A job missed because of the kill switch or an old sidecar isn't announced.
 - **Atlas's session must be loaded:** Atlas gets jobs only while its session is loaded in the
-  Copilot app. After the app restarts, open Atlas once, or use a wake-up automation that messages
-  it a few minutes before its jobs (for example weekdays at 7:55, before the plan job).
+  Copilot app. After the app restarts, open Atlas once, or set up a wake-up automation (see
+  [Waking Atlas](#waking-atlas)).
 - **Windows:** a job whose window passed while the hub was down (or the schedule was off) is
   skipped. A message nobody picks up within 10 minutes expires. Nothing runs between 9 PM and 7 AM.
 - **Settings:** the **Atlas** card shows the recent jobs and turns the schedule off.
+
+### Waking Atlas
+
+A wake-up automation messages Atlas a few minutes before its jobs, so its session is loaded when
+they come due. To set one up, create an app-wide automation in the Copilot app:
+- **Schedule:** cron `55 7,12,16 * * 1-5`: weekdays at 7:55 AM, 12:55 PM and 4:55 PM, before the
+  plan, midday and diary jobs (the Friday review runs until 9 PM, so the 4:55 PM run covers it).
+  If you change the planning times, keep each run a few minutes before its job.
+- **Mode:** autopilot, so the run can send its message without asking.
+- **Prompt:** replace `<atlas-session-id>` with Atlas's session id (Settings, **Atlas** card):
+
+  ```text
+  You are a wake-up alarm for Atlas, the Agent Hub planner. Send this exact message to session
+  <atlas-session-id> with send_session_message, using immediate delivery:
+
+  Agent Hub wake-up: no action needed. Reply "awake" and stop.
+
+  Then stop. Don't read files or run commands, and don't message any other session.
+  ```
+
+How the hub treats it:
+- **Recognized by what it does:** an app-wide automation whose prompt contains `Agent Hub wake-up`
+  and Atlas's session id is Atlas's wake-up, whatever its name.
+- **Shown once:** on **Schedule**, tagged **Wakes Atlas**, with its cadence, its last run (on
+  schedule, at app start or by hand) and whether it's overdue. It counts in **Overdue**.
+- **Plumbing, not work:** it isn't an agent. Its runs stay out of Your AI team, the pipeline, the
+  review queue, Today, the diary, the weekly review and usage, and don't trigger a curation pass.
+- **If a run doesn't happen,** the automation shows under **Overdue**, and the missed-job
+  notification still offers to open Atlas.
 
 ### Settings: `GET /api/settings` and `PUT /api/settings`
 
@@ -825,7 +864,8 @@ The `response` shape depends on `kind`:
 - **Your day stays here:** priorities, diaries, reviews and nudges live in `hub.db`. Notifications
   link to the dashboard without the token, or to Atlas's session in the Copilot app.
 - **Read-only app data:** the hub opens the app's `data.db` and session logs read-only, and never
-  reads account credentials.
+  reads account credentials. It reads app-wide automations' prompts only to spot the wake-up marker
+  and the session id next to it; it doesn't keep them.
 - **Contained auto-start:** auto-start only runs the `server.mjs` recorded at install time (an
   absolute path that must end in `server.mjs`). It respects the kill switch, uses a lock, and is
   throttled.

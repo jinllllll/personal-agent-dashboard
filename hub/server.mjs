@@ -10,7 +10,7 @@ import { Store, LIVE_MS } from "./store.mjs";
 import { emptyAppInfo, readAppDb, groupFor } from "./appdb.mjs";
 import { Tailer, scanPrompts } from "./tail.mjs";
 import { STATE_PRIORITY, cut } from "./reducer.mjs";
-import { buildModel, taskDetail, answerBlock, promptedAt, AGENT_ICONS, AGENT_COLORS, plain, ms } from "./model.mjs";
+import { buildModel, taskDetail, answerBlock, promptedAt, atlasWakeUps, OVERDUE_MS, AGENT_ICONS, AGENT_COLORS, plain, ms } from "./model.mjs";
 import { Planner, PlannerError, CANT_REASONS, MAX_PLAN_ITEMS, cleanDayBlock, isDate, weekStart } from "./planner.mjs";
 import { windowsToast } from "./notify.mjs";
 
@@ -692,7 +692,7 @@ export async function startHub(options = {}) {
       overrides: store.overrides,
       outbox: store.pendingPrompts(),
       reviews: store.reviewsSince(new Date(now - 2 * DAY_MS).toISOString()),
-      settings: { curatorSessionId: curatorSessionId(), orchestratorSessionId: orchestratorSessionId() },
+      settings: { curatorSessionId: curatorSessionId(), orchestratorSessionId: orchestratorSessionId(), plannerSessionId: plannerSessionId() },
       now,
       cutoffMs: cutoffDays() * DAY_MS,
     });
@@ -782,6 +782,7 @@ export async function startHub(options = {}) {
     const agentOf = new Map();
     for (const a of model.agents) for (const id of a.sessionIds) agentOf.set(id, a.key);
     const runSessions = new Set((app.workflowRuns || []).map((r) => r.sessionId).filter(Boolean));
+    const wakeRuns = atlasWakeUps(app, plannerSessionId()).sessionIds;
     const ov = overlay();
     return {
       generated_at: new Date().toISOString(),
@@ -817,7 +818,8 @@ export async function startHub(options = {}) {
         tasks_week: a.tasksWeek,
         done_pct: a.donePct,
         counts: a.counts,
-        schedules: a.schedules.map((s) => ({ name: s.name, text: s.text, next_run_at: s.nextRunAt, last_run_at: s.lastRunAt, stalled: s.stalled })),
+        // "stalled" keeps its name in this contract; it means overdue: enabled, more than 5 minutes past its next run.
+        schedules: a.schedules.map((s) => ({ name: s.name, text: s.text, next_run_at: s.nextRunAt, last_run_at: s.lastRunAt, stalled: s.overdue })),
         tools: a.tools,
         note: a.note,
         user_overrides: a.overrides,
@@ -840,6 +842,7 @@ export async function startHub(options = {}) {
           flagged: t.flagged,
         })),
       sessions: views()
+        .filter((v) => !wakeRuns.has(v.id))
         .sort((a, b) => ms(b.lastEventAt) - ms(a.lastEventAt))
         .slice(0, 150)
         .map((v) => ({
@@ -1388,6 +1391,51 @@ export async function startHub(options = {}) {
     }
   }
 
+  // A changed overdue count goes to the bell once it has held this long, so the catch-up runs when the app starts
+  // (several in a row) make one entry, not one each.
+  const OVERDUE_SETTLE_MS = 2 * 60_000;
+  let overduePending = null;
+  /**
+   * A quiet bell entry, never a notification, when the number of overdue automations changes and the new number holds
+   * for two minutes. Only while the app's data reads. The number it last put in the bell is in that entry's key.
+   */
+  function tickAutomations() {
+    if (closed || !app.ok) return null;
+    const overdue = current().model.schedule.filter((s) => s.overdue);
+    const count = overdue.length;
+    const last = planner.lastNudgeOf("automations");
+    const before = last ? Number(String(last.key).split(":")[1]) || 0 : 0;
+    const now = clock();
+    if (count === before) {
+      overduePending = null;
+      return null;
+    }
+    if (overduePending?.count !== count) {
+      overduePending = { count, since: now };
+      return null;
+    }
+    if (now - overduePending.since < OVERDUE_SETTLE_MS) return null;
+    overduePending = null;
+    const apps = overdue.filter((s) => s.kind === "workflow").length;
+    const kinds = [
+      apps ? `${apps} app-wide ${apps === 1 ? "automation" : "automations"}` : null,
+      count - apps ? `${count - apps} session ${count - apps === 1 ? "schedule" : "schedules"}` : null,
+    ].filter(Boolean).join(" and ");
+    const n = {
+      key: `automations:${count}:${now}`,
+      kind: "automations",
+      day: planner.today(),
+      title: count ? `${count} ${count === 1 ? "automation is" : "automations are"} overdue` : "No automations are overdue",
+      body: count
+        ? `${kinds} ${count === 1 ? "is" : "are"} more than ${OVERDUE_MS / 60_000} minutes past ${count === 1 ? "its" : "their"} next run (was ${before}).`
+        : `Every enabled automation is on schedule again (was ${before}).`,
+      link: "#/schedule",
+    };
+    planner.recordNudge(n, true);
+    log(`[agent-hub] overdue automations: ${before} -> ${count}`);
+    return n;
+  }
+
   // ---------- Atlas: the day's plan, directions and the schedule ----------
 
   const oneLine = (value, max, where, required = false) => {
@@ -1570,8 +1618,9 @@ export async function startHub(options = {}) {
       }
       const { model } = current();
       const ov = overlay();
-      // Curation is due when sessions other than Atlas's (and the curator's) changed after its last overlay.
-      const own = new Set([id, curatorSessionId()].filter(Boolean));
+      // Curation is due when sessions other than Atlas's (and the curator's, and Atlas's wake-up runs) changed after its
+      // last overlay.
+      const own = new Set([id, curatorSessionId(), ...atlasWakeUps(app, id).sessionIds].filter(Boolean));
       const activityAt = Math.max(0, ...views().filter((v) => !own.has(v.id)).map((v) => ms(v.lastEventAt)));
       const prompted = model.tasks.some((t) => t.kind === "session" && t.promptedAt && new Date(t.promptedAt).toDateString() === new Date(clock()).toDateString());
       const due = planner.dueTriggers({ overlayAt: ms(ov?.received_at), activityAt, prompted });
@@ -2041,6 +2090,7 @@ export async function startHub(options = {}) {
     timers.push(setInterval(() => {
       tickNudges().catch((err) => log("[agent-hub] nudges failed:", err?.message || err));
       tickAtlas().catch((err) => log("[agent-hub] Atlas's schedule failed:", err?.message || err));
+      guard("overdue automations", tickAutomations)();
     }, nudgeEvery));
   }
   setImmediate(guard("tail", tailTick));
@@ -2065,7 +2115,7 @@ export async function startHub(options = {}) {
     store.close();
   }
 
-  return { port, token, url: `http://127.0.0.1:${port}`, store, server, close, state: () => current().payload, scanPrompts: scanAllPrompts, planner, tickNudges, tickAtlas };
+  return { port, token, url: `http://127.0.0.1:${port}`, store, server, close, state: () => current().payload, scanPrompts: scanAllPrompts, planner, tickNudges, tickAtlas, tickAutomations };
 }
 
 function extensionInstallDir() {

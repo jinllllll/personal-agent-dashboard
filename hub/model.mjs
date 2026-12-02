@@ -19,7 +19,8 @@ const KIND_ICON = { project: "briefcase", automation: "clock", workflow: "repeat
 const STATUS_RANK = { needs: 0, working: 1, review: 2, idle: 3 };
 const DAY_MS = 24 * 3600_000;
 const QUEUE_AHEAD_MS = 24 * 3600_000;
-const STALL_MS = 15 * 60_000;
+// A schedule this far past its next run without running is overdue.
+export const OVERDUE_MS = 5 * 60_000;
 const NO_HANDOFF = /^The session finished without sending a handoff/i;
 const REQUEST_WRAPPER = /^(New task from the Agent Hub dashboard|Changes requested from review on the Agent Hub dashboard|Repository:)/i;
 const DAY_NAMES = ["Sundays", "Mondays", "Tuesdays", "Wednesdays", "Thursdays", "Fridays", "Saturdays"];
@@ -61,6 +62,8 @@ function clock(hour, minute) {
 
 /** Human description of an automation or workflow schedule (times are the app's local time). */
 export function scheduleText(s) {
+  // The app keeps a workflow's cron next to an interval of "manual", so the cron wins.
+  if (s?.cron) return cronText(s.cron);
   switch (s?.interval) {
     case "minutes":
       return s.everyMinutes === 60 ? "Every hour" : `Every ${s.everyMinutes ?? "?"} min`;
@@ -79,6 +82,70 @@ export function scheduleText(s) {
     default:
       return s?.interval ? String(s.interval) : "No schedule";
   }
+}
+
+const DOW = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
+const listText = (xs) => (xs.length < 2 ? xs.join("") : `${xs.slice(0, -1).join(", ")} and ${xs.at(-1)}`);
+
+/** The numbers one cron field stands for (numbers, *, lists, ranges and steps), or null for anything else. */
+function cronField(field, min, max) {
+  const out = new Set();
+  for (const part of field.split(",")) {
+    const m = /^(\*|(\d+)(?:-(\d+))?)(?:\/(\d+))?$/.exec(part);
+    if (!m) return null;
+    const step = m[4] ? Number(m[4]) : 1;
+    const from = m[1] === "*" ? min : Number(m[2]);
+    const to = m[1] === "*" ? max : m[3] != null ? Number(m[3]) : m[4] ? max : from;
+    if (step < 1 || from < min || to > max || from > to) return null;
+    for (let i = from; i <= to; i += step) out.add(i);
+  }
+  return [...out].sort((a, b) => a - b);
+}
+
+/**
+ * A five-field cron expression in words, for the usual shapes: set times on some days, every few hours between two
+ * times, every hour, every few minutes. Anything else (days of the month, months) stays as the expression.
+ */
+export function cronText(expr) {
+  const raw = String(expr ?? "").trim().replace(/\s+/g, " ");
+  const fallback = `Cron ${raw}`;
+  const f = raw.split(" ");
+  if (f.length !== 5 || f[2] !== "*" || f[3] !== "*") return fallback;
+  const dows = cronField(f[4].toLowerCase().replace(/sun|mon|tue|wed|thu|fri|sat/g, (d) => String(DOW.indexOf(d))), 0, 7);
+  const minutes = cronField(f[0], 0, 59);
+  const hours = cronField(f[1], 0, 23);
+  if (!dows || !minutes || !hours) return fallback;
+  const days = [...new Set(dows.map((d) => d % 7))].sort((a, b) => a - b).join(",");
+  const on = days === "0,1,2,3,4,5,6" ? null : days === "1,2,3,4,5" ? "Weekdays" : days === "0,6" ? "Weekends"
+    : listText(days.split(",").map((d) => DAY_NAMES[d]));
+  const lead = (text) => (on ? `${on}, ${text[0].toLowerCase()}${text.slice(1)}` : text);
+  if (minutes.length === 1) {
+    const m = minutes[0];
+    if (f[1] === "*") return lead(`Every hour at :${String(m).padStart(2, "0")}`);
+    if (hours.length <= 4) return `${on || "Daily"} at ${listText(hours.map((h) => clock(h, m)))}`;
+    const step = hours[1] - hours[0];
+    if (hours.every((h, i) => !i || h - hours[i - 1] === step)) {
+      return lead(`Every ${step === 1 ? "hour" : `${step} hours`} from ${clock(hours[0], m)} to ${clock(hours.at(-1), m)}`);
+    }
+    return fallback;
+  }
+  const every = /^\*\/(\d+)$/.exec(f[0]);
+  if (every && f[1] === "*") return lead(`Every ${every[1]} min`);
+  return fallback;
+}
+
+/**
+ * The planner's wake-up automations, app workflows whose prompt has the wake-up marker and names the planner's
+ * session, and the sessions their runs started. They're plumbing: one row on the Schedule page, and nowhere else.
+ */
+export function atlasWakeUps(app, plannerId) {
+  const id = typeof plannerId === "string" ? plannerId.toLowerCase() : "";
+  const workflowIds = new Set(id ? (app?.workflows || []).filter((w) => w.wakes?.includes(id)).map((w) => w.id) : []);
+  const sessionIds = new Set();
+  for (const r of [...(app?.wakeRuns || []), ...(app?.workflowRuns || [])]) {
+    if (r.sessionId && workflowIds.has(r.workflowId)) sessionIds.add(r.sessionId);
+  }
+  return { workflowIds, sessionIds };
 }
 
 const ANSWER_MIN_SIDECAR = [0, 3, 0];
@@ -172,14 +239,17 @@ function defaultDescription(agent, counts) {
  * @param {object} p.overrides     user overrides: "agent:<key>" and "task:<id>"
  * @param {object[]} p.outbox      dashboard prompts not yet picked up [{ id, sessionId, text, createdAt }]
  * @param {object[]} p.reviews     review log [{ ts, taskId, agentKey, title, kind, resolution }]
- * @param {object} p.settings      { curatorSessionId, orchestratorSessionId }
+ * @param {object} p.settings      { curatorSessionId, orchestratorSessionId, plannerSessionId }
  */
-export function buildModel({ views, app, overlay = null, overrides = {}, outbox = [], reviews = [], settings = {}, now = Date.now(), cutoffMs = 3 * DAY_MS }) {
+export function buildModel({ views: allViews, app, overlay = null, overrides = {}, outbox = [], reviews = [], settings = {}, now = Date.now(), cutoffMs = 3 * DAY_MS }) {
+  const curatorId = settings.curatorSessionId || null;
+  // The planner's wake-up runs are plumbing, so their sessions are left out of everything (see atlasWakeUps).
+  const wake = atlasWakeUps(app, settings.plannerSessionId || curatorId);
+  const views = wake.sessionIds.size ? allViews.filter((v) => !wake.sessionIds.has(v.id)) : allViews;
   const byId = new Map(views.map((v) => [v.id, v]));
   const nowIso = new Date(now).toISOString();
   const today = dayKey(nowIso);
   const week = new Set(lastDays(now, 7));
-  const curatorId = settings.curatorSessionId || null;
   const ov = (key) => overrides[key] || {};
   const recent = (iso, span = cutoffMs) => !!iso && now - ms(iso) < span;
   const sessionTitle = (id) => byId.get(id)?.title || app.sessions?.get?.(id)?.title || null;
@@ -212,21 +282,28 @@ export function buildModel({ views, app, overlay = null, overrides = {}, outbox 
   const schedule = [];
   const automationAgentOf = new Map();
   for (const a of app.automations || []) {
+    const s = app.sessions?.get?.(a.sessionId);
+    // A schedule on an archived or deleted session can't run: it's listed, but never overdue and never an agent.
+    const sessionState = s?.archived || app.workspaceOf?.get?.(a.sessionId)?.archived ? "archived" : app.sessionsRead && !s ? "gone" : null;
     const entry = {
       id: `automation:${a.id}`,
       kind: "automation",
       name: a.name || sessionTitle(a.sessionId) || "Automation",
       text: scheduleText(a),
+      cron: a.cron ?? null,
       sessionId: a.sessionId,
       nextRunAt: a.paused ? null : a.nextRunAt,
       lastRunAt: a.lastRunAt,
+      runs: null,
       paused: a.paused,
-      stalled: !a.paused && !!a.nextRunAt && ms(a.nextRunAt) < now - STALL_MS,
+      sessionState,
+      overdue: !a.paused && !sessionState && !!a.nextRunAt && ms(a.nextRunAt) < now - OVERDUE_MS,
+      wakesAtlas: false,
       isCurator: a.sessionId === curatorId,
       agentKey: null,
     };
     schedule.push(entry);
-    if (a.paused || entry.isCurator) continue;
+    if (a.paused || entry.isCurator || sessionState) continue;
     const projectKey = projectKeyOf(a.sessionId);
     const agent = projectKey ? agents.get(projectKey) : addAgent(entry.id, { kind: "automation", baseName: entry.name, targetSessionId: a.sessionId });
     agent.schedules.push(entry);
@@ -238,21 +315,28 @@ export function buildModel({ views, app, overlay = null, overrides = {}, outbox 
   for (const r of app.workflowRuns || []) if (r.sessionId && !runOfSession.has(r.sessionId)) runOfSession.set(r.sessionId, r);
   for (const w of app.workflows || []) {
     const runs = (app.workflowRuns || []).filter((r) => r.workflowId === w.id);
+    const last = app.workflowLastRuns?.get?.(w.id) || {};
     const entry = {
       id: `workflow:${w.id}`,
       kind: "workflow",
       name: w.name,
       text: scheduleText(w),
+      cron: w.cron ?? null,
       sessionId: null,
       nextRunAt: w.enabled ? w.nextRunAt : null,
       lastRunAt: w.lastRunAt,
+      // Its latest run of each kind: on schedule, the catch-up when the app starts, and by hand.
+      runs: { scheduled: last.schedule ?? null, catchUp: last.catch_up ?? null, manual: last.manual ?? null },
       paused: !w.enabled,
-      stalled: w.enabled && !!w.nextRunAt && ms(w.nextRunAt) < now - STALL_MS,
+      sessionState: null,
+      overdue: w.enabled && !!w.nextRunAt && ms(w.nextRunAt) < now - OVERDUE_MS,
+      wakesAtlas: wake.workflowIds.has(w.id),
       isCurator: false,
       agentKey: null,
     };
     if (!w.enabled && !runs.length) continue;
     schedule.push(entry);
+    if (entry.wakesAtlas) continue;
     const agent = addAgent(entry.id, { kind: "workflow", baseName: w.name });
     agent.schedules.push(entry);
     entry.agentKey = agent.key;
@@ -360,7 +444,7 @@ export function buildModel({ views, app, overlay = null, overrides = {}, outbox 
 
   for (const agent of agents.values()) {
     for (const s of agent.schedules) {
-      if (!s.nextRunAt || s.paused || s.stalled) continue;
+      if (!s.nextRunAt || s.paused || s.overdue || s.sessionState) continue;
       const t = ms(s.nextRunAt);
       if (t > now + QUEUE_AHEAD_MS) continue;
       const id = `sched:${s.id}:${s.nextRunAt}`;
@@ -576,7 +660,7 @@ export function buildModel({ views, app, overlay = null, overrides = {}, outbox 
       targetLive: !!target?.live,
       mode: target?.mode || targetApp?.mode || null,
       autoApprove: targetApp?.autoApprove ?? null,
-      schedules: agent.schedules.map((s) => ({ id: s.id, name: s.name, text: s.text, nextRunAt: s.nextRunAt, lastRunAt: s.lastRunAt, stalled: s.stalled, paused: s.paused })),
+      schedules: agent.schedules.map((s) => ({ id: s.id, name: s.name, text: s.text, nextRunAt: s.nextRunAt, lastRunAt: s.lastRunAt, overdue: s.overdue, paused: s.paused })),
       tools,
       note: curated?.note && !noteDismissed ? curated.note : null,
       priority: curated?.priority ?? null,
@@ -651,7 +735,7 @@ export function buildModel({ views, app, overlay = null, overrides = {}, outbox 
       .sort((a, b) => b.total - a.total),
   };
 
-  schedule.sort((a, b) => b.stalled - a.stalled || a.paused - b.paused || (ms(a.nextRunAt) || Infinity) - (ms(b.nextRunAt) || Infinity));
+  schedule.sort((a, b) => b.overdue - a.overdue || a.paused - b.paused || (ms(a.nextRunAt) || Infinity) - (ms(b.nextRunAt) || Infinity));
 
   // ---------- overview scopes ----------
   // The overview shows one scope: what you prompted today or in the last 7 days, what you flagged, or everything in view

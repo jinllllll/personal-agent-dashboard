@@ -1,8 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { buildModel, answerable, answerBlock, promptedAt } from "../hub/model.mjs";
+import { buildModel, answerable, answerBlock, promptedAt, cronText, scheduleText, lastDays } from "../hub/model.mjs";
 import { isUserPrompt, notePrompt, newPromptRecord } from "../hub/reducer.mjs";
-import { emptyAppInfo } from "../hub/appdb.mjs";
+import { emptyAppInfo, wakeTargets } from "../hub/appdb.mjs";
+import { diaryMarkdown, weekSummary, indexModel, weekStart } from "../hub/planner.mjs";
 
 const NOW = Date.parse("2026-06-10T15:00:00Z");
 const at = (minutes) => new Date(NOW + minutes * 60_000).toISOString();
@@ -124,16 +125,84 @@ test("a Project is one card: sub-sessions' questions surface on it and in the qu
   assert.deepEqual(m.review.items, []);
 });
 
-test("stalled schedules are flagged but not queued, and paused automations are not agents", () => {
+test("overdue: enabled, unpaused and more than 5 minutes past the next run; never queued, and schedules on archived or deleted sessions are neither overdue nor agents", () => {
   const app = emptyAppInfo();
+  app.sessionsRead = true;
+  for (const id of ["s-late", "s-soon", "s-off", "s-arch"]) app.sessions.set(id, { id, title: `title of ${id}`, archived: id === "s-arch" });
   app.automations.push(
-    { id: "late", sessionId: "s-late", name: "Hourly", interval: "minutes", everyMinutes: 60, nextRunAt: at(-120), paused: false },
-    { id: "off", sessionId: "s-off", name: "Paused", interval: "daily", hour: 8, minute: 0, nextRunAt: at(30), paused: true },
+    { id: "late", sessionId: "s-late", name: null, interval: "minutes", everyMinutes: 20, nextRunAt: at(-6), lastRunAt: at(-26), paused: false },
+    { id: "soon", sessionId: "s-soon", name: "soon check", interval: "daily", hour: 8, minute: 0, nextRunAt: at(-4), paused: false },
+    { id: "off", sessionId: "s-off", name: "paused check", interval: "daily", hour: 8, minute: 0, nextRunAt: at(-600), paused: true },
+    { id: "arch", sessionId: "s-arch", name: "archived check", interval: "daily", hour: 8, minute: 0, nextRunAt: at(-600), paused: false },
+    { id: "gone", sessionId: "s-gone", name: "gone check", interval: "daily", hour: 8, minute: 0, nextRunAt: at(-600), paused: false },
   );
+  app.workflows.push(
+    { id: "wf-late", name: "quokka digest", enabled: true, interval: "daily", hour: 8, minute: 0, nextRunAt: at(-3 * 1440), lastRunAt: at(-4 * 1440) },
+    { id: "wf-off", name: "narwhal sync", enabled: false, interval: "hourly", nextRunAt: at(-600), lastRunAt: at(-60) },
+  );
+  app.workflowRuns.push({ id: "r-off", workflowId: "wf-off", sessionId: "run-off", status: "completed", startedAt: at(-60) });
+  app.workflowLastRuns.set("wf-late", { schedule: { at: at(-20 * 1440), status: "completed" }, catch_up: { at: at(-4 * 1440), status: "failed" } });
   const m = buildModel({ views: [], app, now: NOW });
-  assert.deepEqual(m.agents.map((a) => a.key), ["automation:late"]);
-  assert.deepEqual(m.schedule.map((s) => [s.id, s.stalled, s.paused]), [["automation:late", true, false], ["automation:off", false, true]]);
-  assert.equal(m.tasks.length, 0);
+  const s = (id) => m.schedule.find((x) => x.id === id);
+  assert.deepEqual(m.schedule.filter((x) => x.overdue).map((x) => x.id), ["workflow:wf-late", "automation:late"], "longest overdue first");
+  assert.equal(s("automation:late").name, "title of s-late", "no name: its session's title");
+  assert.deepEqual(["automation:soon", "automation:off", "workflow:wf-off"].map((id) => s(id).overdue), [false, false, false], "4 minutes late, paused, disabled");
+  assert.deepEqual(["automation:arch", "automation:gone"].map((id) => [s(id).sessionState, s(id).overdue]), [["archived", false], ["gone", false]]);
+  assert.deepEqual(s("workflow:wf-late").runs, { scheduled: { at: at(-20 * 1440), status: "completed" }, catchUp: { at: at(-4 * 1440), status: "failed" }, manual: null });
+  assert.equal(s("automation:late").runs, null);
+  assert.deepEqual(m.agents.map((a) => a.key).sort(), ["automation:late", "automation:soon", "workflow:wf-late", "workflow:wf-off"]);
+  assert.deepEqual(m.tasks.filter((t) => t.column === "queued").map((t) => t.agentKey), ["automation:soon"], "only the one not yet overdue is queued");
+  assert.equal(m.agents.find((a) => a.key === "automation:late").schedules[0].overdue, true);
+});
+
+test("schedules read as words, cron included; an app workflow's cron wins over its interval of manual", () => {
+  assert.equal(cronText("55 7,12,16 * * 1-5"), "Weekdays at 7:55 AM, 12:55 PM and 4:55 PM");
+  assert.equal(cronText("0 8-18/2 * * 1-5"), "Weekdays, every 2 hours from 8:00 AM to 6:00 PM");
+  assert.equal(cronText("30 18 * * 1-5"), "Weekdays at 6:30 PM");
+  assert.equal(cronText("15 10 * * TUE,thu"), "Tuesdays and Thursdays at 10:15 AM");
+  assert.equal(cronText("0 9 * * 0,6"), "Weekends at 9:00 AM");
+  assert.equal(cronText("0 9 * * *"), "Daily at 9:00 AM");
+  assert.equal(cronText("30 * * * *"), "Every hour at :30");
+  assert.equal(cronText("*/20 * * * 1-5"), "Weekdays, every 20 min");
+  assert.equal(cronText("0 9 1 * *"), "Cron 0 9 1 * *", "a day of the month stays as cron");
+  assert.equal(cronText("0 9 * *"), "Cron 0 9 * *");
+  assert.equal(scheduleText({ interval: "manual", cron: "0 8 * * 1-5" }), "Weekdays at 8:00 AM");
+  assert.equal(scheduleText({ interval: "manual" }), "Manual runs only");
+});
+
+test("Atlas's wake-up automation is plumbing: one Schedule row, and its runs are in no agent, card, queue, usage, diary or weekly review", () => {
+  const ATLAS = "5b2e8f0a-7c4d-4e1b-9f3a-2d6c8e0b1a47";
+  const OTHER = "9d8c7b6a-5f4e-4d3c-8b2a-1f0e9d8c7b6a";
+  assert.deepEqual(wakeTargets(`Send to session ${ATLAS.toUpperCase()}: agent hub WAKE-UP, nothing else.`), [ATLAS], "the marker in any case; ids come back lowercase");
+  assert.deepEqual(wakeTargets(`Send to session ${ATLAS}: good morning.`), [], "no marker, no wake-up");
+  const today = lastDays(NOW, 1)[0];
+  const app = emptyAppInfo();
+  app.workflows.push(
+    { id: "wake", name: "quokka alarm", enabled: true, interval: "manual", cron: "55 7,12,16 * * 1-5", nextRunAt: at(240), lastRunAt: at(-60), wakes: [ATLAS] },
+    { id: "theirs", name: "wombat alarm", enabled: true, interval: "daily", hour: 7, minute: 55, nextRunAt: at(1200), wakes: [OTHER] },
+  );
+  app.workflowRuns.push({ id: "r1", workflowId: "wake", sessionId: "wake-run-1", status: "completed", trigger: "manual", startedAt: at(-60) });
+  // An older run is only in the wake-up's own run history, past the last day of runs.
+  app.wakeRuns.push({ workflowId: "wake", sessionId: "wake-run-1", startedAt: at(-60) }, { workflowId: "wake", sessionId: "wake-run-0", startedAt: at(-2 * 1440) });
+  app.workflowLastRuns.set("wake", { manual: { at: at(-60), status: "completed" } });
+  const tokens = { [today]: { input: 900, output: 100 } };
+  const views = [
+    view("wake-run-1", { ...done("awake", -58), title: "quokka alarm (1)", usageByDay: tokens }),
+    view("wake-run-0", { ...done("awake", -2 * 1440 + 2), title: "quokka alarm (0)", usageByDay: tokens }),
+    view(ATLAS, { title: "atlas" }),
+  ];
+  const m = buildModel({ views, app, settings: { curatorSessionId: ATLAS }, now: NOW });
+  assert.deepEqual(m.agents.map((a) => a.key), ["workflow:theirs"], "a wake-up for another session is an ordinary workflow");
+  assert.deepEqual(m.schedule.filter((s) => s.id === "workflow:wake").map((s) => [s.wakesAtlas, s.agentKey, s.text, s.overdue, s.runs.manual.at]),
+    [[true, null, "Weekdays at 7:55 AM, 12:55 PM and 4:55 PM", false, at(-60)]], "shown once, on Schedule");
+  assert.deepEqual(m.tasks.map((t) => [t.agentKey, t.column]), [["workflow:theirs", "queued"]], "no task or queued card of its own");
+  assert.deepEqual([m.review.items, m.usage.agents], [[], []]);
+  const idx = indexModel(m);
+  assert.ok(!diaryMarkdown({ day: today, rows: [], idx, today }).includes("quokka"));
+  assert.deepEqual(weekSummary({ week: weekStart(today), rows: [], idx, today }).effort, []);
+
+  const without = buildModel({ views, app, now: NOW });
+  assert.ok(without.agents.some((a) => a.key === "workflow:wake"), "with no planner session, nothing is plumbing");
 });
 
 test("workflow runs are tasks of the workflow; a newer run supersedes an older run's result", () => {

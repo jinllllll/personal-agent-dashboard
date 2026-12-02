@@ -840,6 +840,7 @@ export class Planner {
           draft_md = excluded.draft_md, draft_goals_json = excluded.draft_goals_json, draft_at = excluded.draft_at, accepted_at = excluded.accepted_at`),
       fired: db.prepare("SELECT key FROM planner_nudges WHERE at >= ?"),
       addNudge: db.prepare("INSERT OR IGNORE INTO planner_nudges (key, kind, day, title, body, link, at, shown) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"),
+      lastNudge: db.prepare("SELECT key, at FROM planner_nudges WHERE kind = ? ORDER BY at DESC LIMIT 1"),
       nudgeError: db.prepare("UPDATE planner_nudges SET error = ? WHERE key = ?"),
       recentNudges: db.prepare("SELECT * FROM planner_nudges WHERE day = ? AND shown = 1 ORDER BY at DESC LIMIT 20"),
       readNudges: db.prepare("UPDATE planner_nudges SET read_at = ? WHERE day = ? AND shown = 1 AND read_at IS NULL"),
@@ -1531,6 +1532,10 @@ export class Planner {
   }
   hasNudge(key) {
     return this.q.fired.all(0).some((r) => r.key === key);
+  }
+  /** The latest nudge of a kind on any day, as { key, at }, or null. */
+  lastNudgeOf(kind) {
+    return this.q.lastNudge.get(kind) ?? null;
   }
   nudgeError(key, message) {
     this.q.nudgeError.run(String(message).slice(0, 300), key);

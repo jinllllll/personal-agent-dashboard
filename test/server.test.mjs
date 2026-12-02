@@ -4,10 +4,13 @@ import http from "node:http";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import crypto from "node:crypto";
 import { spawnSync } from "node:child_process";
+import { DatabaseSync } from "node:sqlite";
 import { startHub } from "../hub/server.mjs";
 import { Store } from "../hub/store.mjs";
 import { toastXml } from "../hub/notify.mjs";
+import { readAppDb } from "../hub/appdb.mjs";
 
 function request(port, { method = "GET", path: p, headers = {}, body } = {}) {
   return new Promise((resolve, reject) => {
@@ -852,4 +855,159 @@ test("the day block takes meetings and asks (email or Teams, https links only), 
     assert.equal((await request(port, { method: "POST", path: `/api/atlas/check/${id}`, headers: bearer, body: { meetings: 3 } })).status, 200);
     assert.equal((await state()).atlas.checkWorkiq.answer, "3 meetings today");
   }, { clock: () => nov(24, 9, 0) });
+});
+// ---------- the app's automations, from a fake data.db ----------
+
+/** A small data.db with the app's automation tables, made-up rows only. Returns its path. */
+function fakeAppDb(dir, { sessions = [], workflows = [], runs = [], automations = [] }) {
+  const file = path.join(dir, "data.db");
+  const db = new DatabaseSync(file);
+  db.exec(`
+    CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT, session_type TEXT, archived_at TEXT, updated_at TEXT, is_running INTEGER);
+    CREATE TABLE workflows (id TEXT PRIMARY KEY, name TEXT NOT NULL, prompt TEXT NOT NULL, interval TEXT NOT NULL, schedule_hour INTEGER NOT NULL DEFAULT 9,
+      schedule_minute INTEGER NOT NULL DEFAULT 0, schedule_day INTEGER NOT NULL DEFAULT 1, enabled INTEGER NOT NULL, cron_expression TEXT, last_run_at TEXT, next_run_at TEXT);
+    CREATE TABLE workflow_runs (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, status TEXT NOT NULL, trigger TEXT NOT NULL, session_id TEXT, started_at TEXT NOT NULL, completed_at TEXT);
+    CREATE TABLE session_automations (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, prompt TEXT NOT NULL, interval TEXT NOT NULL, every_minutes INTEGER,
+      schedule_hour INTEGER NOT NULL DEFAULT 9, schedule_minute INTEGER NOT NULL DEFAULT 0, schedule_day INTEGER NOT NULL DEFAULT 1, cron_expression TEXT, name TEXT,
+      paused_at TEXT, execution TEXT NOT NULL DEFAULT 'session', last_run_at TEXT, next_run_at TEXT);
+  `);
+  const insert = (table, row) => {
+    const keys = Object.keys(row);
+    db.prepare(`INSERT INTO ${table} (${keys.join(", ")}) VALUES (${keys.map(() => "?").join(", ")})`).run(...keys.map((k) => row[k]));
+  };
+  for (const r of sessions) insert("sessions", r);
+  for (const r of workflows) insert("workflows", r);
+  for (const r of runs) insert("workflow_runs", r);
+  for (const r of automations) insert("session_automations", r);
+  db.close();
+  return file;
+}
+/** What the app itself would do: change its own database between the hub's reads. */
+function appWrites(file, sql, ...params) {
+  const db = new DatabaseSync(file);
+  db.prepare(sql).run(...params);
+  db.close();
+}
+const sha256 = (file) => crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+const minutesAgo = (n) => new Date(Date.now() - n * 60_000).toISOString();
+
+test("overdue automations come from data.db, read-only; a changed count puts one quiet entry in the bell once it holds for two minutes, never a notification", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-appdb-"));
+  const NOTES = "2b4d6f80-1a3c-4e5f-8a7b-9c0d1e2f3a4b";
+  const ARCHIVED = "3c5e7091-2b4d-4f60-9b8c-0d1e2f3a4b5c";
+  const GONE = "4d6f80a2-3c5e-4071-8c9d-1e2f3a4b5c6d";
+  const ran = { scheduled: minutesAgo(20 * 1440), olderScheduled: minutesAgo(21 * 1440), catchUp: minutesAgo(4 * 1440) };
+  const file = fakeAppDb(dir, {
+    sessions: [
+      { id: NOTES, title: "wombat notes", updated_at: minutesAgo(30), is_running: 0 },
+      { id: ARCHIVED, title: "ocelot backup", archived_at: minutesAgo(60), updated_at: minutesAgo(60), is_running: 0 },
+    ],
+    workflows: [
+      { id: "wf-digest", name: "quokka digest", prompt: "Summarize the day.", interval: "daily", schedule_hour: 8, enabled: 1, next_run_at: minutesAgo(3 * 1440), last_run_at: minutesAgo(4 * 1440) },
+      { id: "wf-off", name: "narwhal sync", prompt: "Sync.", interval: "hourly", enabled: 0, next_run_at: minutesAgo(600) },
+    ],
+    runs: [
+      { id: "r1", task_id: "wf-digest", status: "completed", trigger: "schedule", started_at: ran.scheduled },
+      { id: "r2", task_id: "wf-digest", status: "failed", trigger: "schedule", started_at: ran.olderScheduled },
+      { id: "r3", task_id: "wf-digest", status: "failed", trigger: "catch_up", started_at: ran.catchUp },
+    ],
+    automations: [
+      { id: "sa-late", session_id: NOTES, prompt: "Check in.", interval: "minutes", every_minutes: 20, next_run_at: minutesAgo(45) },
+      { id: "sa-soon", session_id: NOTES, prompt: "Check in.", name: "soon check", interval: "daily", next_run_at: minutesAgo(2) },
+      { id: "sa-paused", session_id: NOTES, prompt: "Check in.", name: "paused check", interval: "daily", paused_at: minutesAgo(100), next_run_at: minutesAgo(300) },
+      { id: "sa-archived", session_id: ARCHIVED, prompt: "Check in.", name: "archived check", interval: "daily", next_run_at: minutesAgo(300) },
+      { id: "sa-gone", session_id: GONE, prompt: "Check in.", name: "gone check", interval: "daily", next_run_at: minutesAgo(300) },
+    ],
+  });
+  const clock = { now: Date.now() };
+  const notes = [];
+  try {
+    let unchanged = sha256(file);
+    await withHub(async ({ hub, port, bearer, state }) => {
+      const reread = () => request(port, { method: "PUT", path: "/api/settings", headers: bearer, body: {} });
+      const tick = () => hub.tickAutomations();
+      const wait = (ms) => (clock.now += ms);
+      const schedule = (await state()).model.schedule;
+      const row = (id) => schedule.find((s) => s.id === id);
+      assert.deepEqual(schedule.filter((s) => s.overdue).map((s) => [s.id, s.name, s.text]),
+        [["workflow:wf-digest", "quokka digest", "Daily at 8:00 AM"], ["automation:sa-late", "wombat notes", "Every 20 min"]]);
+      assert.deepEqual(row("workflow:wf-digest").runs, { scheduled: { at: ran.scheduled, status: "completed" }, catchUp: { at: ran.catchUp, status: "failed" }, manual: null },
+        "the latest run on schedule (not the older failed one) and the catch-up at app start, each with its status");
+      assert.deepEqual(["automation:sa-soon", "automation:sa-paused"].map((id) => row(id).overdue), [false, false], "2 minutes late, paused");
+      assert.equal(row("workflow:wf-off"), undefined, "a disabled automation without recent runs isn't listed");
+      assert.deepEqual(["automation:sa-archived", "automation:sa-gone"].map((id) => [row(id).sessionState, row(id).overdue]), [["archived", false], ["gone", false]]);
+
+      assert.equal(tick(), null, "a new count waits two minutes");
+      wait(60_000);
+      assert.equal(tick(), null);
+      wait(61_000);
+      const first = tick();
+      assert.deepEqual([first.title, first.body, first.link], [
+        "2 automations are overdue", "1 app-wide automation and 1 session schedule are more than 5 minutes past their next run (was 0).", "#/schedule",
+      ]);
+      wait(180_000);
+      assert.equal(tick(), null, "once per change");
+      assert.equal(sha256(file), unchanged, "the hub never writes to data.db");
+
+      // A count that changes back within two minutes (catch-up runs at app start, say) makes no entry.
+      appWrites(file, "UPDATE session_automations SET paused_at = ? WHERE id = 'sa-late'", minutesAgo(0));
+      await reread();
+      assert.equal(tick(), null);
+      appWrites(file, "UPDATE session_automations SET paused_at = NULL WHERE id = 'sa-late'");
+      await reread();
+      wait(180_000);
+      assert.equal(tick(), null, "back to 2 within two minutes");
+
+      appWrites(file, "UPDATE workflows SET next_run_at = ? WHERE id = 'wf-digest'", new Date(Date.now() + 3600_000).toISOString());
+      unchanged = sha256(file);
+      await reread();
+      tick();
+      wait(121_000);
+      assert.equal(tick().body, "1 session schedule is more than 5 minutes past its next run (was 2).");
+      const bell = (await state()).planner.nudges.recent.map((n) => [n.kind, n.title, n.link]);
+      assert.deepEqual(bell, [["automations", "1 automation is overdue", "#/schedule"], ["automations", "2 automations are overdue", "#/schedule"]]);
+      assert.deepEqual(notes, [], "the bell only, never a notification");
+      assert.equal(sha256(file), unchanged, "the hub never writes to data.db");
+    }, { appDbPath: file, clock: () => clock.now, notify: async (n) => notes.push(n) });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Atlas's wake-up automation: only the session ids its prompt names are kept, and its runs stay out of the model, the curator context and curation passes", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-appdb-"));
+  const ATLAS = "5b2e8f0a-7c4d-4e1b-9f3a-2d6c8e0b1a47";
+  const RUN = "7c6b5a49-3827-4615-a4b3-c2d1e0f9a8b7";
+  const file = fakeAppDb(dir, {
+    sessions: [{ id: RUN, title: "quokka alarm (1)", session_type: "workflow", updated_at: minutesAgo(5), is_running: 0 }],
+    workflows: [{
+      id: "wf-wake", name: "quokka alarm", interval: "manual", cron_expression: "55 7,12,16 * * 1-5", enabled: 1, next_run_at: new Date(Date.now() + 3 * 3600_000).toISOString(),
+      prompt: `Send this exact message to session ${ATLAS.toUpperCase()} with send_session_message:\n\nAgent Hub wake-up: no action needed.`,
+    }],
+    runs: [{ id: "r1", task_id: "wf-wake", status: "completed", trigger: "manual", session_id: RUN, started_at: minutesAgo(5) }],
+  });
+  try {
+    const read = readAppDb(file);
+    assert.deepEqual(read.workflows.map((w) => [w.id, w.wakes, "prompt" in w]), [["wf-wake", [ATLAS], false]], "the prompt itself isn't kept");
+    assert.deepEqual([read.wakeRuns.map((r) => r.sessionId), read.sessionsRead], [[RUN], true]);
+
+    // A Wednesday at 13:45: the plan window has closed and the day hasn't started, so only a curation pass can be due.
+    const clock = { now: nov(25, 13, 45) };
+    await withHub(async ({ hub, port, bearer, state }) => {
+      await request(port, { method: "PUT", path: "/api/settings", headers: bearer, body: { planner_session_id: ATLAS } });
+      await ingest(port, bearer, ATLAS, [e("session.start", {})], "0.5.0");
+      await ingest(port, bearer, RUN, [e("session.start", {}), e("assistant.message", { content: "awake" }), e("session.task_complete", { summary: "Sent the wake-up." })], "0.5.0");
+      const { model } = await state();
+      assert.ok(!model.agents.some((a) => a.key === "workflow:wf-wake") && !model.tasks.some((t) => t.sessionId === RUN));
+      assert.deepEqual(model.schedule.map((s) => [s.id, s.wakesAtlas, s.text, s.runs.manual.status]), [["workflow:wf-wake", true, "Weekdays at 7:55 AM, 12:55 PM and 4:55 PM", "completed"]]);
+      const ctx = (await request(port, { path: "/api/curator/context", headers: bearer })).json;
+      assert.ok(!ctx.sessions.some((s) => s.id === RUN) && !ctx.agents.some((a) => a.key === "workflow:wf-wake"));
+      assert.equal(await hub.tickAtlas(), null, "the wake-up's run isn't activity to curate");
+      await ingest(port, bearer, "s-other", [e("assistant.turn_start", {})]);
+      const r = await hub.tickAtlas();
+      assert.deepEqual([r.kind, r.status], ["curate", "sent"], "another session's activity is");
+    }, { appDbPath: file, clock: () => clock.now });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

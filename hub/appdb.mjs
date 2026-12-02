@@ -6,6 +6,16 @@ import fs from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 
 const DEFAULT_RECENT_MS = 24 * 3600_000;
+// An app workflow whose prompt carries this marker and names a session is that session's wake-up alarm (Atlas's, when it
+// names the planner session): the hub treats it and its runs as plumbing, not as an agent of its own.
+export const WAKE_MARKER = "Agent Hub wake-up";
+const UUID_G = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
+
+/** The session ids a workflow prompt with the wake-up marker names (lowercase), or none. The prompt itself isn't kept. */
+export function wakeTargets(prompt) {
+  if (typeof prompt !== "string" || !prompt.toLowerCase().includes(WAKE_MARKER.toLowerCase())) return [];
+  return [...new Set((prompt.match(UUID_G) || []).map((s) => s.toLowerCase()))];
+}
 
 export function emptyAppInfo() {
   return {
@@ -13,12 +23,18 @@ export function emptyAppInfo() {
     error: null,
     at: null,
     sessions: new Map(),
+    // Whether the sessions table could be read, so a session missing from `sessions` is really gone.
+    sessionsRead: false,
     coordinators: new Set(),
     coordinatorOf: new Map(),
     workspaceOf: new Map(),
     automations: [],
     workflows: [],
     workflowRuns: [],
+    // Each workflow's latest run per trigger ("schedule", "catch_up", "manual"), over its whole history.
+    workflowLastRuns: new Map(),
+    // The runs of workflows with the wake-up marker, over their whole history (their sessions are plumbing).
+    wakeRuns: [],
     results: [],
     prs: new Map(),
     account: null,
@@ -122,10 +138,10 @@ export function readAppDb(dbPath, extraIds = [], recentMs = DEFAULT_RECENT_MS) {
       }));
     }
 
-    // App-wide workflows: each run starts a new session.
+    // App-wide workflows: each run starts a new session. The prompt is read only to find the wake-up marker.
     const wfCols = pick("workflows", [
       "id", "name", "enabled", "interval", "schedule_hour", "schedule_minute", "schedule_day", "cron_expression",
-      "mode", "project_id", "last_run_at", "next_run_at",
+      "mode", "project_id", "last_run_at", "next_run_at", "prompt",
     ]);
     if (wfCols.includes("id") && wfCols.includes("name")) {
       out.workflows = all(`SELECT ${wfCols.join(", ")} FROM workflows`).map((r) => ({
@@ -141,6 +157,7 @@ export function readAppDb(dbPath, extraIds = [], recentMs = DEFAULT_RECENT_MS) {
         projectId: r.project_id ?? null,
         lastRunAt: iso(r.last_run_at),
         nextRunAt: iso(r.next_run_at),
+        wakes: wakeTargets(r.prompt),
       }));
     }
     const runCols = pick("workflow_runs", ["id", "task_id", "status", "trigger", "session_id", "started_at", "completed_at", "error_message", "archived_at"]);
@@ -159,6 +176,22 @@ export function readAppDb(dbPath, extraIds = [], recentMs = DEFAULT_RECENT_MS) {
         error: r.error_message ? String(r.error_message).slice(0, 1000) : null,
         archived: !!r.archived_at,
       }));
+      const wakeIds = out.workflows.filter((w) => w.wakes.length).map((w) => w.id);
+      if (wakeIds.length) {
+        out.wakeRuns = all(
+          `SELECT task_id, session_id, started_at FROM workflow_runs WHERE session_id IS NOT NULL AND task_id IN (${wakeIds.map(() => "?").join(",")}) ORDER BY started_at DESC LIMIT 2000`,
+          ...wakeIds,
+        ).map((r) => ({ workflowId: r.task_id, sessionId: r.session_id, startedAt: iso(r.started_at) }));
+      }
+    }
+    if (runCols.includes("task_id") && runCols.includes("trigger") && runCols.includes("started_at")) {
+      // SQLite takes the bare `status` from the row with the latest start.
+      const status = runCols.includes("status") ? ", status" : "";
+      for (const r of all(`SELECT task_id, trigger${status}, MAX(started_at) AS at FROM workflow_runs GROUP BY task_id, trigger`)) {
+        if (!r.task_id || !r.trigger) continue;
+        if (!out.workflowLastRuns.has(r.task_id)) out.workflowLastRuns.set(r.task_id, {});
+        out.workflowLastRuns.get(r.task_id)[r.trigger] = { at: iso(r.at), status: r.status ?? null };
+      }
     }
 
     // Handoffs that Project child sessions sent to their coordinator.
@@ -205,6 +238,16 @@ export function readAppDb(dbPath, extraIds = [], recentMs = DEFAULT_RECENT_MS) {
         "auto_approve", "permission_mode",
       ].filter((c) => sc.has(c));
       const select = `SELECT ${want.join(", ")} FROM sessions`;
+      // A failed lookup (the app holding a lock, say) mustn't make sessions look deleted.
+      let lookupFailed = false;
+      const lookup = (sql, ...args) => {
+        try {
+          return db.prepare(sql).all(...args);
+        } catch {
+          lookupFailed = true;
+          return [];
+        }
+      };
       const conditions = [];
       const params = [];
       if (sc.has("is_running")) conditions.push("is_running = 1");
@@ -212,7 +255,7 @@ export function readAppDb(dbPath, extraIds = [], recentMs = DEFAULT_RECENT_MS) {
         conditions.push("updated_at >= ?");
         params.push(new Date(Date.now() - recentMs).toISOString());
       }
-      const rows = conditions.length ? all(`${select} WHERE ${conditions.join(" OR ")}`, ...params) : [];
+      const rows = conditions.length ? lookup(`${select} WHERE ${conditions.join(" OR ")}`, ...params) : [];
       for (const r of rows) out.sessions.set(r.id, normalize(r));
       const more = new Set([...extraIds, ...out.coordinators]);
       for (const a of out.automations) more.add(a.sessionId);
@@ -225,8 +268,9 @@ export function readAppDb(dbPath, extraIds = [], recentMs = DEFAULT_RECENT_MS) {
       const missing = [...more].filter((id) => typeof id === "string" && !out.sessions.has(id));
       for (let i = 0; i < missing.length; i += 300) {
         const chunk = missing.slice(i, i + 300);
-        for (const r of all(`${select} WHERE id IN (${chunk.map(() => "?").join(",")})`, ...chunk)) out.sessions.set(r.id, normalize(r));
+        for (const r of lookup(`${select} WHERE id IN (${chunk.map(() => "?").join(",")})`, ...chunk)) out.sessions.set(r.id, normalize(r));
       }
+      out.sessionsRead = !lookupFailed;
     }
     out.ok = true;
   } catch (err) {
