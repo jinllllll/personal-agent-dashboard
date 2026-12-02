@@ -32,7 +32,9 @@ npm start                   # the hub; keep this terminal open (a running sessio
    Atlas and the day). The port is in `~/.agent-hub/hub.json` and the token in
    `~/.agent-hub/token`. Never message other sessions."* In **Settings**, pick that session as the
    **Orchestrator** and the **Curator** (Atlas follows the curator), then press **Check Atlas**.
-   Atlas calls the hub from its shell, so allow those calls when it asks.
+   Atlas calls the hub from its shell, so allow those calls when it asks. Atlas gets its jobs only
+   while its session is loaded in the Copilot app: after the app restarts, open Atlas once, or use a
+   wake-up automation that messages it a few minutes before its jobs.
 3. **Pause or remove:** `npm run disable` is the kill switch for every sidecar, and
    `npm run enable` undoes it. `npm run uninstall-extension` removes the sidecar, and deleting
    `~/.agent-hub` removes the hub's data. See [Stop, disable, uninstall](#stop-disable-uninstall).
@@ -109,7 +111,8 @@ the curator's session).
 - **Agents still need your click:** Atlas's proposed owners show as suggestion chips, so linking
   an agent or starting a new one is still your click.
 - **When Atlas is offline**, the page says so with **Open in Copilot**, and you plan by hand:
-  type priorities and press **Enter**, then **Start my day**.
+  type priorities and press **Enter**, then **Start my day**. If Atlas is still offline 10 minutes
+  after a job comes due, a notification offers to open it (see [Atlas's schedule](#atlass-schedule)).
 
 **Directions.** Type into **Tell Atlas what to change…**, for example "I'm out after 3, move the
 doc to tomorrow".
@@ -150,11 +153,13 @@ Edit it and **Accept**: its 3 focus goals show on each morning's plan next week.
 **Nudges** come as Windows notifications (through PowerShell, no extra install) and in the bell.
 - **Times:** **Plan your day** at 9:00 (or **Your plan for today is ready** when Atlas drafted
   one), a 2:00 PM check-in on priorities nobody has touched, a 5:30 PM wrap-up, the weekly
-  review, and once per request when a linked agent needs you.
+  review, and once per request when a linked agent needs you. Also once per job when Atlas misses
+  one because it isn't running.
 - **Quiet:** no daily nudges on weekends, **Mute today**, and nothing between 9 PM and 7 AM. A
   nudge missed while the hub was down comes once when it's back, the same day.
-- **Signing in:** clicking a notification opens the dashboard in your default browser. It never
-  carries the token, so that browser may need a one-time sign-in (`npm run url`).
+- **Signing in:** clicking a notification opens the dashboard in your default browser (Atlas's
+  notifications open Atlas in the Copilot app instead). It never carries the token, so that
+  browser may need a one-time sign-in (`npm run url`).
 
 ## How it works
 
@@ -694,7 +699,15 @@ exception to "the hub never messages a session by itself".
   never reached Atlas, so it counts as missed again. Once the window closes, a missed job stays
   missed. Curation passes aren't recorded as missed; the next slot covers them.
   - While Atlas isn't running at plan time, the page shows **Atlas is offline** with **Open in Copilot**.
-  - A notification says **Open Atlas to plan your day**, once a day.
+  - **Notification:** a daily job (`plan`, `midday`, `diary` or `weekly`) that's still missed
+    because Atlas isn't running 10 minutes after it came due gets one Windows notification, such
+    as **Open Atlas to plan your day**. Jobs announced at the same time share one. Clicking it
+    opens Atlas in the Copilot app (`ghapp://sessions/<id>`), and the job goes out once Atlas is
+    running. Each job also gets an entry in the bell; with notifications off or today muted, only
+    the bell. A job missed because of the kill switch or an old sidecar isn't announced.
+- **Atlas's session must be loaded:** Atlas gets jobs only while its session is loaded in the
+  Copilot app. After the app restarts, open Atlas once, or use a wake-up automation that messages
+  it a few minutes before its jobs (for example weekdays at 7:55, before the plan job).
 - **Windows:** a job whose window passed while the hub was down (or the schedule was off) is
   skipped. A message nobody picks up within 10 minutes expires. Nothing runs between 9 PM and 7 AM.
 - **Settings:** the **Atlas** card shows the recent jobs and turns the schedule off.
@@ -810,7 +823,7 @@ The `response` shape depends on `kind`:
   as automation turns (`source: "automation-agent-hub"`) that carry no human authority, through
   0.5 sidecars only, one at a time, never with the kill switch on.
 - **Your day stays here:** priorities, diaries, reviews and nudges live in `hub.db`. Notifications
-  link to the dashboard without the token.
+  link to the dashboard without the token, or to Atlas's session in the Copilot app.
 - **Read-only app data:** the hub opens the app's `data.db` and session logs read-only, and never
   reads account credentials.
 - **Contained auto-start:** auto-start only runs the `server.mjs` recorded at install time (an
@@ -819,6 +832,7 @@ The `response` shape depends on `kind`:
 - **Contained app links:** **Open in Copilot** only ever launches `ghapp://sessions/<id>`, which
   the hub builds itself from a session id it knows. On Windows it runs
   `rundll32.exe url.dll,FileProtocolHandler <link>` without a shell, like `Start-Process` would.
+  A notification opens only the dashboard on `127.0.0.1` or such a link; any other link is dropped.
 
 ## Develop
 
@@ -880,10 +894,12 @@ npm test        # reducer, model, prompts and scopes, Project cards, auth/Origin
   link itself.
 - **Single local user.** There's one shared token per install, and cookies on `127.0.0.1` are
   shared across ports.
-- **Atlas needs to be running.** The hub only wakes a running planner session with a 0.5
-  sidecar; reload its extensions after upgrading. Automation turns carry no human authority, so
-  the runtime may ask you to approve a command in them, for example one that uses a credential.
-  **Check Atlas** tells you whether its calls to the hub go through.
+- **Atlas needs to be running.** The hub only wakes a planner session that's loaded in the Copilot
+  app with a 0.5 sidecar; reload its extensions after upgrading. After the app restarts, open Atlas
+  once (the missed-job notification does that in one click) or use a wake-up automation.
+  Automation turns carry no human authority, so the runtime may ask you to approve a command in
+  them, for example one that uses a credential. **Check Atlas** tells you whether its calls to the
+  hub go through.
 - **The weekly effort covers about 7 days.** Tokens and task activity for older weeks are sparse.
 - **Notifications are Windows only.** Elsewhere, nudges show in the bell.
 

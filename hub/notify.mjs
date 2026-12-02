@@ -1,7 +1,7 @@
 // Windows notifications for the planner's nudges, with no extra dependencies: Windows PowerShell 5.1 shows a WinRT
 // toast. Everything that comes from data travels base64-encoded (the script itself through -EncodedCommand, the toast
 // XML inside it), so nothing can break out of a string. Never put the hub token in a toast: a click opens the
-// dashboard's URL in the default browser, which signs in on its own.
+// dashboard's URL in the default browser, which signs in on its own, or a session's deep link in the Copilot app.
 import { spawn } from "node:child_process";
 import path from "node:path";
 
@@ -13,17 +13,28 @@ const esc = (s) =>
   String(s ?? "").replace(/[<>&"']/g, (c) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;", '"': "&quot;", "'": "&apos;" })[c]);
 // Control characters aren't allowed in XML 1.0.
 const clean = (s, max) => String(s ?? "").replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, "").replace(/\s+/g, " ").trim().slice(0, max);
-const safeLink = (link) => (/^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?\//.test(link || "") ? link : null);
+// A toast leads only to the dashboard on this machine or to a session in the Copilot app (the deep link the hub builds
+// from a session id); any other link is dropped, so a toast can't launch arbitrary URIs.
+const LOCAL_LINK_RE = /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?\//;
+const COPILOT_LINK_RE = /^ghapp:\/\/sessions\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const safeLink = (link) => (typeof link === "string" && (LOCAL_LINK_RE.test(link) || COPILOT_LINK_RE.test(link)) ? link : null);
+const defaultLabel = (url) => (url.startsWith("ghapp:") ? "Open in Copilot" : "Open Agent Hub");
 
-export function toastXml({ title, body, link }) {
+/** `link` is where a click on the toast goes; `actions` ([{ label, link }], at most 3) are its buttons. */
+export function toastXml({ title, body, link, actions }) {
   const url = safeLink(link);
   const open = url ? ` activationType="protocol" launch="${esc(url)}"` : "";
-  const actions = url ? `<actions><action content="Open Agent Hub" activationType="protocol" arguments="${esc(url)}"/></actions>` : "";
-  return `<toast${open}><visual><binding template="ToastGeneric"><text>${esc(clean(title, 120))}</text><text>${esc(clean(body, 300))}</text><text placement="attribution">Agent Hub</text></binding></visual>${actions}</toast>`;
+  const buttons = (Array.isArray(actions) ? actions : url ? [{ link: url }] : [])
+    .map((a) => ({ url: safeLink(a?.link), label: clean(a?.label, 40) }))
+    .filter((a) => a.url)
+    .slice(0, 3)
+    .map((a) => `<action content="${esc(a.label || defaultLabel(a.url))}" activationType="protocol" arguments="${esc(a.url)}"/>`);
+  const actionsXml = buttons.length ? `<actions>${buttons.join("")}</actions>` : "";
+  return `<toast${open}><visual><binding template="ToastGeneric"><text>${esc(clean(title, 120))}</text><text>${esc(clean(body, 300))}</text><text placement="attribution">Agent Hub</text></binding></visual>${actionsXml}</toast>`;
 }
 
-export function toastScript({ title, body, link, tag }) {
-  const xml = Buffer.from(toastXml({ title, body, link }), "utf8").toString("base64");
+export function toastScript({ title, body, link, actions, tag }) {
+  const xml = Buffer.from(toastXml({ title, body, link, actions }), "utf8").toString("base64");
   const safeTag = clean(tag, 64).replace(/[^\w:.-]/g, "_") || "nudge";
   return [
     "$ErrorActionPreference = 'Stop'",

@@ -7,6 +7,7 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { startHub } from "../hub/server.mjs";
 import { Store } from "../hub/store.mjs";
+import { toastXml } from "../hub/notify.mjs";
 
 function request(port, { method = "GET", path: p, headers = {}, body } = {}) {
   return new Promise((resolve, reject) => {
@@ -738,6 +739,96 @@ test("a scheduled job whose message expired before Atlas picked it up goes out a
     assert.notEqual(again.messageId, first.messageId);
     assert.equal(await hub.tickAtlas(), null);
   }, { clock: () => clock.now });
+});
+
+test("a daily job Atlas misses because it isn't running gets one notification 10 minutes later, which opens Atlas in Copilot; none if Atlas is back in time", async () => {
+  const clock = { now: nov(24, 8, 0) };
+  const notes = [];
+  const atlas = "5b2e8f0a-7c4d-4e1b-9f3a-2d6c8e0b1a47";
+  await withHub(async ({ hub, port, bearer, browser, state }) => {
+    const tick = async () => {
+      const r = await hub.tickAtlas();
+      return r && [r.kind, r.status];
+    };
+    await request(port, { method: "PUT", path: "/api/settings", headers: bearer, body: { planner_session_id: atlas } });
+    assert.deepEqual(await tick(), ["plan", "missed"]);
+    clock.now = nov(24, 8, 9);
+    await tick();
+    assert.equal(notes.length, 0, "not within 10 minutes: a wake-up may still land");
+    clock.now = nov(24, 8, 10);
+    await tick();
+    const link = `ghapp://sessions/${atlas}`;
+    assert.deepEqual(notes.map((n) => [n.title, n.link, n.tag]), [["Open Atlas to plan your day", link, "atlas-offline:plan:2026-11-24"]]);
+    assert.equal(notes[0].body, "Atlas isn't running, so it missed the plan draft. Open it in Copilot and it catches up, or plan here yourself.");
+    assert.deepEqual(notes[0].actions, [{ label: "Open Atlas", link }, { label: "Open Agent Hub", link: `http://127.0.0.1:${port}/#/` }]);
+    clock.now = nov(24, 9, 0);
+    await tick();
+    assert.equal(notes.length, 1, "once per job");
+    assert.deepEqual((await state()).planner.nudges.recent.map((n) => [n.kind, n.title, n.link]), [["atlas", "Open Atlas to plan your day", "#/"]]);
+
+    // The diary: Atlas is back within 10 minutes, so the job goes out and nothing is shown.
+    await request(port, { method: "POST", path: "/api/planner/priorities", headers: browser, body: { text: "Ship the report" } });
+    clock.now = nov(24, 17, 0);
+    assert.deepEqual(await tick(), ["diary", "missed"]);
+    await ingest(port, bearer, atlas, [e("session.start", {})], "0.5.0");
+    clock.now = nov(24, 17, 5);
+    assert.deepEqual(await tick(), ["diary", "sent"]);
+    clock.now = nov(24, 17, 30);
+    await tick();
+    assert.equal(notes.length, 1, "Atlas was back in time");
+  }, { clock: () => clock.now, notify: async (n) => notes.push(n) });
+});
+
+test("missed jobs announced together share one notification; with notifications off or the day muted they go to the bell only", async () => {
+  const clock = { now: nov(27, 17, 0) };
+  const notes = [];
+  await withHub(async ({ hub, port, bearer, browser, state }) => {
+    const missTwice = async (a, b) => {
+      clock.now = a;
+      await hub.tickAtlas();
+      clock.now = b;
+      await hub.tickAtlas();
+    };
+    const bell = async () => (await state()).planner.nudges.recent.map((n) => n.title);
+    await request(port, { method: "PUT", path: "/api/settings", headers: bearer, body: { planner_session_id: "atlas-1" } });
+    await request(port, { method: "POST", path: "/api/planner/priorities", headers: browser, body: { text: "Ship the report" } });
+    // Friday after 5 PM: the diary and the weekly review are both due.
+    await missTwice(nov(27, 17, 0), nov(27, 17, 10));
+    assert.deepEqual(notes.map((n) => [n.title, n.body, n.link]), [[
+      "Open Atlas: it missed 2 jobs",
+      "Atlas isn't running, so it missed the diary draft and the weekly review draft. Open it in Copilot and it catches up.",
+      `http://127.0.0.1:${port}/#/`,
+    ]], "one notification; Atlas's id here isn't a Copilot session id, so it opens the dashboard");
+    assert.equal(notes[0].actions, undefined);
+    assert.deepEqual((await bell()).sort(), ["Open Atlas for the weekly review", "Open Atlas to draft your diary"]);
+
+    await request(port, { method: "PUT", path: "/api/planner/settings", headers: browser, body: { notifications: false } });
+    await missTwice(nov(30, 8, 0), nov(30, 8, 10));
+    assert.equal(notes.length, 1, "notifications are off");
+    await request(port, { method: "PUT", path: "/api/planner/settings", headers: browser, body: { notifications: true } });
+    await request(port, { method: "POST", path: "/api/planner/mute", headers: browser, body: { muted: true } });
+    await request(port, { method: "POST", path: "/api/planner/priorities", headers: browser, body: { text: "Write the summary" } });
+    await missTwice(nov(30, 17, 0), nov(30, 17, 10));
+    assert.equal(notes.length, 1, "today is muted");
+    assert.deepEqual(await bell(), ["Open Atlas to draft your diary", "Open Atlas to plan your day"], "both are in the bell");
+  }, { clock: () => clock.now, notify: async (n) => notes.push(n) });
+});
+
+test("a notification opens only the local dashboard or a Copilot session's deep link", () => {
+  const atlas = "ghapp://sessions/5b2e8f0a-7c4d-4e1b-9f3a-2d6c8e0b1a47";
+  const dashboard = "http://127.0.0.1:7788/#/";
+  const buttons = (xml) => [...xml.matchAll(/<action content="([^"]*)" activationType="protocol" arguments="([^"]*)"\/>/g)].map((m) => [m[1], m[2]]);
+  const xml = toastXml({
+    title: "t", body: "b", link: atlas,
+    actions: [{ label: "Open Atlas", link: atlas }, { label: "Open Agent Hub", link: dashboard }, { label: "Settings", link: "ghapp://settings" }, { label: "Run", link: "file:///C:/Windows/System32/calc.exe" }],
+  });
+  assert.ok(xml.startsWith(`<toast activationType="protocol" launch="${atlas}">`));
+  assert.deepEqual(buttons(xml), [["Open Atlas", atlas], ["Open Agent Hub", dashboard]]);
+  assert.deepEqual(buttons(toastXml({ title: "t", body: "b", link: dashboard })), [["Open Agent Hub", dashboard]], "one default button");
+  for (const bad of ["ghapp://settings", "ghapp://sessions/ABC", `${atlas}/../x`, "https://example.com/", "ms-settings:", null]) {
+    const x = toastXml({ title: "t", body: "b", link: bad });
+    assert.ok(!x.includes("launch=") && !x.includes("<actions>"), String(bad));
+  }
 });
 
 test("the day block takes meetings and asks (email or Teams, https links only), and the WorkIQ check reports back only a count", async () => {

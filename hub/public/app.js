@@ -1806,7 +1806,8 @@
       h("h2", { class: "panel-title" }, name),
       h("p", { class: "sub" }, `${name} drafts your plan each morning, revises it when you give directions, and drafts the diary and the weekly review. `
         + `The hub wakes it on this schedule with fixed messages marked as automations, which carry no authority of yours: only in this session, never at night or with the kill switch on. `
-        + `If ${name} isn't running, a job is missed, not queued.`),
+        + `If ${name} isn't running, a job is missed, not queued; it still goes out if ${name} is back before the job's window closes. `
+        + `After 10 minutes, a notification offers to open ${name}.`),
       h("div", { class: "form two" },
         field("Session", sessionSelect("set:planner", S.settings.planner_session_id, "Same as the curator")),
         h("div", { class: "ffield" }, h("span", { class: "flabel" }, "Status"), h("div", { class: "muted small" }, status)),

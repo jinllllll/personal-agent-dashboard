@@ -39,6 +39,16 @@ const NUDGE_INTERVAL_MS = 20_000;
 // Sidecars from 0.5 deliver Atlas's scheduled triggers as automation turns (source "automation-agent-hub"), which carry
 // no human authority and don't count as the user's prompts. Older sidecars can't, so they never get triggers.
 const TRIGGER_SIDECAR = "0.5.0";
+// A daily job Atlas missed because it isn't running is announced only after this long, so a wake-up that lands a few
+// minutes late still takes the job with nothing shown.
+const MISSED_JOB_GRACE_MS = 10 * 60_000;
+// For the notification about a missed daily job: its title after "Open Atlas", and what Atlas missed.
+const MISSED_JOB_NOTE = {
+  plan: ["to plan your day", "the plan draft"],
+  midday: ["for the midday re-plan", "the midday re-plan"],
+  diary: ["to draft your diary", "the diary draft"],
+  weekly: ["for the weekly review", "the weekly review draft"],
+};
 
 /** Whether a sidecar version string is at least `min` (major.minor.patch). */
 export function versionAtLeast(version, min) {
@@ -1504,17 +1514,39 @@ export async function startHub(options = {}) {
     return settleTrigger(t, "sent", null, message.id);
   }
 
-  /** At plan time with Atlas offline: one notification a day to open it (and the nudge in the bell). */
-  async function atlasOffline(day) {
+  /**
+   * Daily jobs missed because Atlas isn't running, once each has stayed missed for the grace period: one entry per job
+   * in the bell, and one Windows notification for them all, whose click opens Atlas in the Copilot app. With
+   * notifications off or today muted, only the bell. Each job is announced once.
+   */
+  async function notifyMissedJobs(jobs) {
+    const now = clock();
+    const due = jobs.filter((t) => MISSED_JOB_NOTE[t.kind] && !planner.hasNudge(`atlas-offline:${t.key}`)
+      && now - ms(planner.trigger(t.key)?.at) >= MISSED_JOB_GRACE_MS);
+    if (!due.length) return;
     const name = orchestratorName();
-    const n = { key: `atlas-offline:${day}`, kind: "atlas", day, title: `Open ${name} to plan your day`, body: `${name} isn't running, so it couldn't draft today's plan. Open it in Copilot, or plan here yourself.`, link: "#/" };
-    if (planner.hasNudge(n.key)) return;
-    planner.recordNudge(n, true);
-    if (!notify || !planner.settings().notifications) return;
+    const missed = due.map((t) => MISSED_JOB_NOTE[t.kind][1]);
+    const notes = due.map((t, i) => ({
+      key: `atlas-offline:${t.key}`, kind: "atlas", day: t.day, link: "#/",
+      title: `Open ${name} ${MISSED_JOB_NOTE[t.kind][0]}`,
+      body: `${name} isn't running, so it missed ${missed[i]}. Open it in Copilot and it catches up${t.kind === "plan" ? ", or plan here yourself" : ""}.`,
+    }));
+    for (const n of notes) planner.recordNudge(n, true);
+    if (!notify || !planner.settings().notifications || planner.dayInfo(planner.today()).muted) return;
+    const id = plannerSessionId();
+    const atlas = id && COPILOT_SESSION_RE.test(id) ? `ghapp://sessions/${id}` : null;
+    const dashboard = `${baseUrl()}/#/`;
+    const one = notes.length === 1;
     try {
-      await notify({ title: n.title, body: n.body, link: `${baseUrl()}/${n.link}`, tag: n.key });
+      await notify({
+        title: one ? notes[0].title : `Open ${name}: it missed ${notes.length} jobs`,
+        body: one ? notes[0].body : `${name} isn't running, so it missed ${missed.slice(0, -1).join(", ")} and ${missed.at(-1)}. Open it in Copilot and it catches up.`,
+        link: atlas || dashboard,
+        actions: atlas ? [{ label: `Open ${name}`, link: atlas }, { label: "Open Agent Hub", link: dashboard }] : undefined,
+        tag: notes[0].key,
+      });
     } catch (err) {
-      planner.nudgeError(n.key, err?.message || err);
+      for (const n of notes) planner.nudgeError(n.key, err?.message || err);
     }
   }
 
@@ -1549,12 +1581,12 @@ export async function startHub(options = {}) {
       const block = atlasBlock();
       if (!block) return { ...ready[0], ...sendTrigger(ready[0]) };
       // Record each daily job as missed once (again only if the reason changes); curation passes come back every slot.
-      for (const t of ready) {
-        if (t.kind === "curate") continue;
+      const daily = ready.filter((t) => t.kind !== "curate");
+      for (const t of daily) {
         const prev = planner.trigger(t.key);
         if (prev?.status !== "missed" || prev.reason !== block.reason) settleTrigger(t, "missed", block.reason);
-        if (t.kind === "plan" && block.offline) await atlasOffline(t.day);
       }
+      if (block.offline) await notifyMissedJobs(daily);
       return { ...ready[0], status: "missed", reason: block.reason, messageId: null };
     } finally {
       atlasBusy = false;
