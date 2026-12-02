@@ -745,10 +745,10 @@ test("the day block takes meetings and asks (email or Teams, https links only), 
     const put = (day) => request(port, { method: "PUT", path: "/api/plan/day", headers: bearer, body: { day } });
     assert.equal((await put({ asks: [{ source: "slack", from: "A", summary: "B" }] })).status, 400);
     assert.equal((await put({ asks: [{ source: "email", from: "A", summary: "B", link: "javascript:alert(1)" }] })).status, 400);
-    const ok = await put({ meetings: [{ start: "09:30", end: "10:00", title: "Standup" }], asks: [{ source: "teams", from: "Robin Sample", summary: "Can you review the rollout plan?", link: "https://teams.microsoft.com/l/message/1" }] });
+    const ok = await put({ meetings: [{ start: "09:30", end: "10:00", title: "Standup" }], asks: [{ source: "teams", from: "Robin Sample", summary: "Can you review the rollout plan?", link: "https://example.com/messages/1" }] });
     assert.equal(ok.status, 200);
     const d = (await state()).planner.plan.day;
-    assert.deepEqual([d.meetings[0].title, d.asks[0].from, d.asks[0].source, d.asks[0].link], ["Standup", "Robin Sample", "teams", "https://teams.microsoft.com/l/message/1"]);
+    assert.deepEqual([d.meetings[0].title, d.asks[0].from, d.asks[0].source, d.asks[0].link], ["Standup", "Robin Sample", "teams", "https://example.com/messages/1"]);
 
     await request(port, { method: "PUT", path: "/api/settings", headers: bearer, body: { planner_session_id: "atlas-2" } });
     await ingest(port, bearer, "atlas-2", [e("session.start", {})], "0.5.0");

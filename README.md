@@ -7,7 +7,11 @@ and send messages without leaving the browser.
 
 Everything runs on `127.0.0.1`. Nothing leaves your machine.
 
-## Install for teammates
+> **A personal project.** This isn't an official GitHub or Microsoft product, and neither company
+> supports it. It reads the GitHub Copilot app's undocumented local data, so an app update can
+> break it.
+
+## Install
 
 **You need:** Windows, the GitHub Copilot app, Git, and Node.js 22.13 or later (tested on Node 26).
 There's nothing to `npm install`.
@@ -882,3 +886,7 @@ npm test        # reducer, model, prompts and scopes, Project cards, auth/Origin
   **Check Atlas** tells you whether its calls to the hub go through.
 - **The weekly effort covers about 7 days.** Tokens and task activity for older weeks are sparse.
 - **Notifications are Windows only.** Elsewhere, nudges show in the bell.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
