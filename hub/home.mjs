@@ -31,7 +31,7 @@ export function homeView({ model, planner = null, now = Date.now() }) {
   const scope = { agents: new Set(model.scopes?.today?.agents || []), tasks: new Set(model.scopes?.today?.tasks || []) };
   return {
     needs: needsRows(model, cards, who),
-    working: workingRows(model, cards, scope, who, now),
+    ...workingRows(model, cards, scope, who, now),
     done: doneRows(model, cards, scope, who, model.today),
     overdue: (model.schedule || []).filter((s) => s.overdue),
     ...noteAndList(planner),
@@ -77,10 +77,14 @@ function needsRows(model, cards, who) {
   });
 }
 
-/** One row per agent with something working, among those you prompted today; a bucket's sessions get a row each. */
+/**
+ * One row per agent with something working, a bucket's sessions a row each: `working` for those you prompted today,
+ * and `workingEarlier` for the rest (last night's run that's still going, a scheduled one), so nothing at work is
+ * hidden without a trace.
+ */
 function workingRows(model, cards, scope, who, now) {
   const sessions = model.tasks.filter((t) => t.kind === "session" && t.column === "working" && !t.hidden);
-  const row = (id, agentKey, name, line, sessionId, mine, fallbackAt) => {
+  const row = (id, agentKey, name, line, sessionId, mine, fallbackAt, today) => {
     const lastAt = latest(mine.map((t) => t.lastEventAt)) || fallbackAt || null;
     return {
       id,
@@ -92,18 +96,19 @@ function workingRows(model, cards, scope, who, now) {
       quiet: !!lastAt && now - ms(lastAt) > QUIET_MS,
       // The app says none of them is running: the turn ended without the hub hearing about it.
       stopped: mine.length > 0 && mine.every((t) => t.stopped),
+      today,
     };
   };
   const rows = [];
   for (const a of model.agents) {
+    if (!a.visible) continue;
     if (isBucket(a)) {
       for (const card of cards.values()) {
-        if (card.agentKey !== a.key || card.column !== "working" || card.hidden || !scope.tasks.has(card.id)) continue;
-        rows.push(row(card.id, a.key, card.title || a.name, card.oneLiner, card.sessionId, sessions.filter((t) => t.id === card.id), card.lastEventAt));
+        if (card.agentKey !== a.key || card.column !== "working" || card.hidden) continue;
+        rows.push(row(card.id, a.key, card.title || a.name, card.oneLiner, card.sessionId, sessions.filter((t) => t.id === card.id), card.lastEventAt, scope.tasks.has(card.id)));
       }
       continue;
     }
-    if (!scope.agents.has(a.key)) continue;
     // Its sessions at work. A Project's card shows what waits on you first, so look past it to the sessions.
     const mine = sessions.filter((t) => t.agentKey === a.key);
     const card = cards.get(a.workTaskId) || null;
@@ -112,9 +117,10 @@ function workingRows(model, cards, scope, who, now) {
     const line = a.workLine || (busy && ((busy.role !== "coordinator" && busy.title) || busy.oneLiner));
     // A Project opens its own conversation; another agent, the session it's working in.
     const sessionId = (a.kind === "project" && a.targetSessionId) || card?.sessionId || busy?.sessionId || null;
-    rows.push(row(`agent:${a.key}`, a.key, a.name, line, sessionId, mine, card?.lastEventAt));
+    rows.push(row(`agent:${a.key}`, a.key, a.name, line, sessionId, mine, card?.lastEventAt, scope.agents.has(a.key)));
   }
-  return rows.sort((x, y) => ms(y.lastAt) - ms(x.lastAt));
+  rows.sort((x, y) => ms(y.lastAt) - ms(x.lastAt));
+  return { working: rows.filter((r) => r.today), workingEarlier: rows.filter((r) => !r.today) };
 }
 
 /** What you prompted today that finished today: one row per card, newest first, with the PRs it opened today. */

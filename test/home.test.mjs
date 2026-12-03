@@ -46,17 +46,18 @@ test("needs you: one row per card, so a Project is one; questions and plans firs
 });
 
 test("working: the agents you prompted today, a Project as one row that opens its own conversation, quiet after 15 minutes", () => {
-  const { working, needs } = home([
+  const { working, workingEarlier, needs } = home([
     view("coord", { isCoordinator: true, title: "Release", ...prompted(-30) }),
     view("api", { title: "Build the API", state: "working", lastEventAt: at(-2), ...inProject("coord") }),
     view("db", { title: "Sub db", ...inProject("coord"), ...asks("q1", "question", "Postgres or SQLite?", -8) }),
     view("s1", { title: "Refactor", state: "working", intent: "Renaming files", lastEventAt: at(-20), ...prompted(-25) }),
-    view("s2", { title: "Yesterday's", state: "working", lastEventAt: at(-1), ...prompted(-DAY - 60) }),
+    view("s2", { title: "Overnight run", state: "working", lastEventAt: at(-1), ...prompted(-DAY - 60) }),
   ], { app: projectApp("coord", "api", "db") });
   assert.deepEqual(working.map((r) => [r.id, r.name, r.line, r.sessionId, r.quiet]), [
     ["agent:project:coord", "Release", "Build the API", "coord", false],
     ["s1", "Refactor", "Renaming files", "s1", true],
-  ], "s2 is working too, but you last prompted it yesterday");
+  ]);
+  assert.deepEqual(workingEarlier.map((r) => r.id), ["s2"], "still working, but you prompted it yesterday: listed apart, not hidden");
   assert.deepEqual(needs.map((r) => r.id), ["project:coord"], "the Project also waits on you, for its other session");
 });
 

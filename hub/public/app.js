@@ -414,6 +414,7 @@
     homeOverdue: false,
     homeDone: false,
     homeMore: false,
+    homeEarlier: false,
   };
   const drag = { id: null }; // the priority being dragged
   const drafts = new Map(); // text typed into inputs, kept across re-renders
@@ -2886,7 +2887,7 @@
       homeNote(H.note),
       H.overdue.length ? homeOverdue(H.overdue) : null,
       homeNeeds(H.needs),
-      homeWorking(H.working),
+      homeWorking(H.working, H.workingEarlier),
       homeDone(H.done),
       homeDiary(H.note?.diary),
       homeList(H.list));
@@ -2988,16 +2989,25 @@
         r.more ? h("span", { class: "hrow-more", title: `${plural(r.more, "more item")} waiting here` }, `+${r.more}`) : null));
   }
 
-  function homeWorking(rows) {
-    return homeSection("Working", rows.length, rows.length ? null : "No agent you prompted today is working right now.", rows.map((r) => {
-      const when = r.stopped ? h("span", { class: "hrow-quiet", title: "The Copilot app says it isn't running" }, "Not running")
-        : r.quiet ? h("span", { class: "hrow-quiet", title: "No activity for a while: it may be stuck, or running a long command" }, `Quiet · ${ago(r.lastAt)}`)
-        : h("span", { title: timeLabel(r.lastAt) }, agoText(r.lastAt) || "just now");
-      return homeRow(r.quiet || r.stopped ? "quiet" : null, (e) => openSession(e, r.sessionId),
-        avatar(r.agent, "sm"),
-        h("div", { class: "hrow-body" }, h("div", { class: "hrow-top" }, h("span", { class: "hrow-name" }, r.name)), h("div", { class: "hrow-text" }, r.line)),
-        h("div", { class: "hrow-meta" }, when));
-    }));
+  function homeWorking(rows, earlier = []) {
+    const toggle = () => {
+      ui.homeEarlier = !ui.homeEarlier;
+      rerender();
+    };
+    return homeSection("Working", rows.length, rows.length ? null : "No agent you prompted today is working right now.",
+      rows.map(workRow),
+      earlier.length && ui.homeEarlier ? [h("div", { class: "home-sub" }, "Prompted before today"), earlier.map(workRow)] : null,
+      earlier.length ? h("button", { class: "home-more", onclick: toggle },
+        ui.homeEarlier ? "Hide the ones from before today" : `Show ${earlier.length} more working from before today`) : null);
+  }
+  function workRow(r) {
+    const when = r.stopped ? h("span", { class: "hrow-quiet", title: "The Copilot app says it isn't running" }, "Not running")
+      : r.quiet ? h("span", { class: "hrow-quiet", title: "No activity for a while: it may be stuck, or running a long command" }, `Quiet · ${ago(r.lastAt)}`)
+      : h("span", { title: timeLabel(r.lastAt) }, agoText(r.lastAt) || "just now");
+    return homeRow(r.quiet || r.stopped ? "quiet" : null, (e) => openSession(e, r.sessionId),
+      avatar(r.agent, "sm"),
+      h("div", { class: "hrow-body" }, h("div", { class: "hrow-top" }, h("span", { class: "hrow-name" }, r.name)), h("div", { class: "hrow-text" }, r.line)),
+      h("div", { class: "hrow-meta" }, when));
   }
 
   function homeDone(rows) {

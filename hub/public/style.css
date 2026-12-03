@@ -895,6 +895,7 @@ details.home-sec[open] > summary { margin-bottom: 6px; }
 .pr-chip .ic { width: 12px; height: 12px; }
 .pr-chip:hover { text-decoration: underline; }
 .home-more { border: 0; background: none; padding: 10px 0 0; color: var(--blue); cursor: pointer; font-size: 12.5px; }
+.home-sub { margin: 12px 0 2px; font-size: 11px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
 .plist { list-style: none; margin: 0; padding: 0; }
 .pline { display: flex; align-items: center; gap: 10px; padding: 6px 0; border-top: 1px solid var(--line); font-size: 13px; color: var(--text-2); }
 .pline:first-child { border-top: 0; }
