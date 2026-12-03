@@ -233,7 +233,7 @@ export function readAppDb(dbPath, extraIds = [], recentMs = DEFAULT_RECENT_MS) {
     const sc = columns("sessions");
     if (sc.has("id")) {
       const want = [
-        "id", "title", "session_type", "mode", "model", "is_running", "archived_at", "updated_at", "created_at",
+        "id", "title", "title_source", "session_type", "mode", "model", "is_running", "archived_at", "updated_at", "created_at",
         "total_input_tokens", "total_output_tokens", "context_current_tokens", "context_input_token_limit",
         "auto_approve", "permission_mode",
       ].filter((c) => sc.has(c));
@@ -287,6 +287,8 @@ function normalize(r) {
   return {
     id: r.id,
     title: r.title ?? null,
+    // Who named it: "user" (renamed in the app), "agent" or "auto".
+    titleSource: r.title_source ?? null,
     type: r.session_type ?? null,
     mode: r.mode ?? null,
     model: r.model ?? null,

@@ -15,6 +15,8 @@ import { Planner, PlannerError, CANT_REASONS, MAX_PLAN_ITEMS, cleanDayBlock, isD
 import { windowsToast } from "./notify.mjs";
 
 const PUBLIC_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), "public");
+// Atlas's standing instructions, served at GET /api/atlas/instructions.
+const ATLAS_INSTRUCTIONS = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "docs", "atlas.md");
 const COOKIE = "agent_hub";
 const DAY_MS = 24 * 3600_000;
 const DEFAULT_ITEM_CUTOFF_DAYS = 3;
@@ -58,6 +60,9 @@ export function versionAtLeast(version, min) {
   return true;
 }
 
+// Every scheduled job points Atlas at its current standing instructions (docs/atlas.md).
+const STANDING = "Standing instructions: GET /api/atlas/instructions.";
+
 /**
  * The fixed text of each of Atlas's scheduled jobs. Nothing from the user or a session goes in: only the job, the day
  * and, for the check, the hub's port and the check's id.
@@ -65,11 +70,11 @@ export function versionAtLeast(version, min) {
 export function triggerText(t, port) {
   const tag = `[Agent Hub schedule: ${t.kind}, ${t.day}]`;
   switch (t.kind) {
-    case "plan": return `${tag} Draft today's plan: read GET /api/curator/context, then write PUT /api/plan/draft (see due.plan).`;
-    case "midday": return `${tag} Midday re-plan: if the afternoon needs changes, write a midday revision with PUT /api/plan/draft (see due.midday).`;
-    case "diary": return `${tag} Draft today's work diary with PUT /api/curator/diary-draft (see due.diary).`;
-    case "weekly": return `${tag} Draft this week's review with PUT /api/curator/weekly-review-draft (see due.weekly_review).`;
-    case "curate": return `${tag} Curation pass: sessions changed since your last overlay. Refresh it with PUT /api/curator/overlay and handle anything else in due.`;
+    case "plan": return `${tag} Draft today's plan: read GET /api/curator/context, then write PUT /api/plan/draft (see due.plan). Leave office hours out of the meetings. ${STANDING}`;
+    case "midday": return `${tag} Midday re-plan: if the afternoon needs changes, write a midday revision with PUT /api/plan/draft (see due.midday). ${STANDING}`;
+    case "diary": return `${tag} Draft today's work diary with PUT /api/curator/diary-draft (see due.diary). List what you sent other sessions (atlas_sends), and leave office hours out. ${STANDING}`;
+    case "weekly": return `${tag} Draft this week's review with PUT /api/curator/weekly-review-draft (see due.weekly_review). ${STANDING}`;
+    case "curate": return `${tag} Curation pass: sessions changed since your last overlay. Refresh it with PUT /api/curator/overlay and handle anything else in due. ${STANDING}`;
     case "check":
     case "check_workiq": {
       const id = t.key.slice("check:".length);
@@ -599,6 +604,7 @@ export async function startHub(options = {}) {
       lastTool: s.lastTool,
       lastAssistant: s.lastAssistant,
       lastUser: s.lastUser,
+      fromAgents: s.fromAgents || [],
       todos: s.todos,
       todoTimes: s.todoTimes || {},
       subagents: Object.values(s.subagents || {}),
@@ -794,6 +800,10 @@ export async function startHub(options = {}) {
       },
       orchestrator_session_id: orchestratorSessionId(),
       planner_session_id: plannerSessionId() ?? null,
+      // What Atlas sent other sessions today on the user's request, found by its "agent-<id>" source in their logs.
+      atlas_sends: model.atlasSends
+        .filter((x) => new Date(ms(x.at)).toDateString() === new Date(clock()).toDateString())
+        .map((x) => ({ session_id: x.sessionId, title: x.title, at: x.at, text: x.text })),
       allowed: { icons: AGENT_ICONS, colors: AGENT_COLORS, note_action_types: NOTE_ACTIONS, suggestion_types: SUGGESTION_TYPES, cant_reasons: Object.keys(CANT_REASONS) },
       // The user's day: today's priorities, what's due from the curator now, and the week while its review is due.
       ...planner.context(model),
@@ -848,6 +858,8 @@ export async function startHub(options = {}) {
         .map((v) => ({
           id: v.id,
           title: v.title,
+          // "user" when the user named it in the app: Atlas leaves that name alone.
+          title_source: app.sessions.get(v.id)?.titleSource ?? null,
           agent_key: agentOf.get(v.id) ?? null,
           type: v.type,
           state: v.state,
@@ -2001,6 +2013,16 @@ export async function startHub(options = {}) {
 
     // Curator
     if (req.method === "GET" && p === "/api/curator/context") return sendJson(res, 200, curatorContext());
+    if (req.method === "GET" && p === "/api/atlas/instructions") {
+      let text;
+      try {
+        text = fs.readFileSync(ATLAS_INSTRUCTIONS, "utf8");
+      } catch {
+        throw new HttpError(404, "docs/atlas.md is missing");
+      }
+      res.writeHead(200, { "Content-Type": "text/markdown; charset=utf-8", "Cache-Control": "no-store", ...SECURITY_HEADERS });
+      return res.end(text);
+    }
     if (req.method === "PUT" && p === "/api/curator/overlay") {
       const next = validateOverlay(await readJson(req, 1_000_000));
       next.received_at = new Date().toISOString();

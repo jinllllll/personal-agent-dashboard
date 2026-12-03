@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { Store } from "../hub/store.mjs";
-import { Planner, pushTarget } from "../hub/planner.mjs";
+import { Planner, pushTarget, cleanDayBlock, withoutOfficeHours } from "../hub/planner.mjs";
 
 // November 2026: the 23rd is a Monday, the 27th a Friday, the 28th a Saturday.
 const at = (d, hh, mm = 0) => new Date(2026, 10, d, hh, mm).getTime();
@@ -427,4 +427,16 @@ test("an item Atlas suggests deferring stays on the list until the user moves it
     planner.push(b.id, day(25));
     assert.deepEqual(planner.planView(day(24)).deferrals, [], "handled once it's moved");
   });
+});
+test("office hours never make the meeting list: any meeting with \"Office Hour\" in its title, in any case", () => {
+  const block = cleanDayBlock({ meetings: [
+    { start: "09:00", end: "09:30", title: "Team sync" },
+    { start: "10:00", title: "Platform Office Hours" },
+    { start: "11:00", title: "OFFICE HOUR: billing" },
+    { start: "12:00", title: "Lunch with the official hourly report" },
+  ] });
+  assert.deepEqual(block.meetings.map((m) => m.title), ["Team sync", "Lunch with the official hourly report"]);
+  assert.equal(cleanDayBlock({ meetings: [{ start: "10:00", title: "office hours" }] }), null, "nothing else in the block");
+  // A block stored before the rule is filtered when it's read.
+  assert.deepEqual(withoutOfficeHours({ meetings: [{ start: "10:00", title: "Office Hours" }], asks: [{ source: "email", from: "x", summary: "y" }] }).meetings, []);
 });

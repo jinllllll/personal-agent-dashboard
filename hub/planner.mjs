@@ -235,6 +235,17 @@ const optText = (value, max, where) => {
  * The optional "your day" block Atlas can add to a plan: a line about the day, meetings, asks waiting on the user (from
  * email or Teams, through WorkIQ), and notes. It's kept in hub.db only and never logged.
  */
+// The user doesn't want office hours in their day: any meeting with "Office Hour" in its title, in any case.
+const OFFICE_HOUR = /office hour/i;
+/** A day block without the office hours, so they're never shown or counted (blocks stored before the rule included). */
+export function withoutOfficeHours(block) {
+  if (!block?.meetings?.length) return block;
+  const meetings = block.meetings.filter((m) => !OFFICE_HOUR.test(m?.title || ""));
+  if (meetings.length === block.meetings.length) return block;
+  const rest = { ...block, meetings };
+  return rest.summary || rest.meetings.length || rest.asks?.length || rest.notes ? rest : null;
+}
+
 export function cleanDayBlock(value, where = "day") {
   if (value === undefined || value === null) return null;
   if (typeof value !== "object" || Array.isArray(value)) bad(`${where} must be an object`);
@@ -262,7 +273,7 @@ export function cleanDayBlock(value, where = "day") {
     }),
     notes: optText(value.notes, 1000, `${where}.notes`),
   };
-  return block.summary || block.meetings.length || block.asks.length || block.notes ? block : null;
+  return withoutOfficeHours(block.summary || block.meetings.length || block.asks.length || block.notes ? block : null);
 }
 
 const parse = (json, fallback) => {
@@ -588,6 +599,14 @@ export function diaryMarkdown({ day, rows, idx, today }) {
       byAgent.get(name).push(t.role === "coordinator" ? "the Project conversation" : t.title);
     }
     for (const [name, titles] of byAgent) out.push(`- **${name}**: ${[...new Set(titles)].slice(0, 5).join(", ")}`);
+  }
+
+  // What Atlas sent other sessions on the user's request today, found by its "agent-<id>" source in their logs.
+  const sends = (idx.model.atlasSends || []).filter((x) => localDate(ms(x.at)) === day);
+  if (sends.length) {
+    out.push("", "### Messages Atlas sent for you");
+    for (const x of sends.slice(0, 10)) out.push(`- **${x.title || "A session"}** at ${clockOf(ms(x.at))}: ${cut(plain(x.text), 140)}`);
+    if (sends.length > 10) out.push(`- …and ${sends.length - 10} more`);
   }
 
   const blockers = rows.filter((p) => p.cant).map((p) => `- ${p.text}: ${why(p)}`);
@@ -1121,7 +1140,7 @@ export class Planner {
       draftAt: r?.draft_at ?? null,
       // Atlas's "your day" block, what the user removed from its plans, the deferrals they chose to keep, and when
       // they last reordered (after which Atlas keeps their order).
-      dayBlock: parse(r?.day_json, null),
+      dayBlock: withoutOfficeHours(parse(r?.day_json, null)),
       removed: parse(r?.removed_json, []),
       kept: parse(r?.kept_json, []),
       reorderedAt: r?.reordered_at ?? null,

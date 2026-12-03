@@ -720,6 +720,15 @@ export function buildModel({ views: allViews, app, overlay = null, overrides = {
   }
   const oldest = items.reduce((a, i) => (!a || ms(i.since) < ms(a) ? i.since : a), null);
 
+  // ---------- what the planner sent other sessions ----------
+  // Atlas messages an agent only when the user asks; each send shows up in the target's log as "agent-<Atlas's id>".
+  const plannerId = settings.plannerSessionId || curatorId;
+  const atlasSends = plannerId
+    ? views.flatMap((v) => (v.fromAgents || []).filter((f) => f.from === plannerId).map((f) => ({ sessionId: v.id, title: v.title || null, at: f.at, text: f.text })))
+      .filter((x) => now - ms(x.at) < 7 * DAY_MS)
+      .sort((a, b) => ms(a.at) - ms(b.at))
+    : [];
+
   // ---------- usage (tokens per agent per day) ----------
   const days = lastDays(now, 7);
   const usage = {
@@ -783,6 +792,7 @@ export function buildModel({ views: allViews, app, overlay = null, overrides = {
     schedule,
     usage,
     counts,
+    atlasSends,
   };
 }
 

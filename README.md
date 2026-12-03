@@ -27,10 +27,9 @@ npm start                   # the hub; keep this terminal open (a running sessio
    to `http://127.0.0.1:7788`. New sessions load the sidecar by themselves; running ones do after
    a restart or an extension reload.
 2. **Choose Atlas:** open a Copilot session in this folder and tell it: *"You're Atlas, my Agent Hub
-   assistant. When a message starts with `[Agent Hub schedule:` or I ask for a refresh, read
-   `GET /api/curator/context` and write back through the endpoints in README.md (Curator API, and
-   Atlas and the day). The port is in `~/.agent-hub/hub.json` and the token in
-   `~/.agent-hub/token`. Never message other sessions."* In **Settings**, pick that session as the
+   assistant. Read docs/atlas.md in this folder and follow it."* The same instructions are served
+   at `GET /api/atlas/instructions`, and every scheduled job points Atlas at them. In
+   **Settings**, pick that session as the
    **Orchestrator** and the **Curator** (Atlas follows the curator), then press **Check Atlas**.
    Atlas calls the hub from its shell, so allow those calls when it asks. Atlas gets its jobs only
    while its session is loaded in the Copilot app: after the app restarts, open Atlas once, or set
@@ -445,6 +444,7 @@ Returns a compact snapshot for an LLM. Fields are snake_case, and timestamps are
   "curator": { "curator_session_id": "…", "overlay_generated_at": "…" | null, "overlay_received_at": "…" | null },
   "orchestrator_session_id": "…" | null,
   "planner_session_id": "…" | null,         // Atlas: planner_session_id, else the curator (0.5)
+  "atlas_sends": [{ "session_id": "…", "title": "…" | null, "at": "…", "text": "…" }],   // today's messages from Atlas, found by its agent-<id> source
   "allowed": {
     "icons": ["briefcase", "chart", "megaphone", "building", "people", "scale", "code", "bug", "sparkle", "robot", "book",
               "shield", "calendar", "mail", "search", "rocket", "flask", "database", "clock", "repeat", "chat", "globe"],
@@ -484,7 +484,7 @@ Returns a compact snapshot for an LLM. Fields are snake_case, and timestamps are
     "last_event_at": "…", "prompted_at": "…" | null, "hidden": false, "flagged": false
   }],
   "sessions": [{                              // newest first, at most 150
-    "id": "…", "title": "…", "agent_key": "…" | null, "type": "<the app's session type, e.g. project, agent, workflow, cli_session>" | null,
+    "id": "…", "title": "…", "title_source": "user" | "agent" | "auto" | null, "agent_key": "…" | null, "type": "<the app's session type, e.g. project, agent, workflow, cli_session>" | null,
     "state": "…", "waiting_for": "question" | "plan" | "elicitation" | "permission" | null, "question": "…" | null,
     "intent": "…" | null, "latest_summary": "…" | null,
     "todos": { "done": 3, "total": 5, "in_progress": ["…"], "blocked": [] } | null,
@@ -684,6 +684,14 @@ write through the endpoints below.
 | `PUT /api/curator/diary-draft` `{ date, markdown }` | The day's diary draft (Markdown, ≤ 20,000 characters). Never a future day. |
 | `PUT /api/curator/weekly-review-draft` `{ week, markdown, focus_goals? }` | The week's review draft. `week` is its Monday; `focus_goals` has at most 5 strings, 3 is the aim. |
 | `POST /api/atlas/check/{id}` `{ meetings? }` | Atlas's answer to a **Check** (see below); the WorkIQ check sends only a meeting count. |
+| `GET /api/atlas/instructions` | Atlas's standing instructions ([docs/atlas.md](docs/atlas.md)), as Markdown. |
+
+**Acting on your agents.** Atlas messages or renames another session only when you ask, in Ask
+Atlas or in its own chat, and lists each message it sent in its reply and in the evening diary. It
+messages through the app's `send_session_message`, so the message arrives from Atlas, not as your
+own words. To rename, it renames the agent on the dashboard and asks the session to rename itself;
+names you set in the app stay as they are. The hub can't rename a session in the app itself. See
+[docs/atlas.md](docs/atlas.md).
 
 ### Atlas's schedule
 

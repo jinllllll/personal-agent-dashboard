@@ -7,7 +7,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
-import { startHub } from "../hub/server.mjs";
+import { startHub, triggerText } from "../hub/server.mjs";
 import { Store } from "../hub/store.mjs";
 import { toastXml } from "../hub/notify.mjs";
 import { readAppDb } from "../hub/appdb.mjs";
@@ -872,7 +872,7 @@ function fakeAppDb(dir, { sessions = [], workflows = [], runs = [], automations 
   const file = path.join(dir, "data.db");
   const db = new DatabaseSync(file);
   db.exec(`
-    CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT, session_type TEXT, archived_at TEXT, updated_at TEXT, is_running INTEGER);
+    CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT, title_source TEXT, session_type TEXT, archived_at TEXT, updated_at TEXT, is_running INTEGER);
     CREATE TABLE workflows (id TEXT PRIMARY KEY, name TEXT NOT NULL, prompt TEXT NOT NULL, interval TEXT NOT NULL, schedule_hour INTEGER NOT NULL DEFAULT 9,
       schedule_minute INTEGER NOT NULL DEFAULT 0, schedule_day INTEGER NOT NULL DEFAULT 1, enabled INTEGER NOT NULL, cron_expression TEXT, last_run_at TEXT, next_run_at TEXT);
     CREATE TABLE workflow_runs (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, status TEXT NOT NULL, trigger TEXT NOT NULL, session_id TEXT, started_at TEXT NOT NULL, completed_at TEXT);
@@ -1019,4 +1019,37 @@ test("Atlas's wake-up automation: only the session ids its prompt names are kept
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("the curator context tells Atlas who named each session and what it sent other sessions today", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-appdb-"));
+  const ATLAS = "5b2e8f0a-7c4d-4e1b-9f3a-2d6c8e0b1a47";
+  const NAMED = "6e5d4c3b-2a19-4f08-a7e6-d5c4b3a29180";
+  const file = fakeAppDb(dir, { sessions: [{ id: NAMED, title: "wombat weekly", title_source: "user", updated_at: minutesAgo(5), is_running: 1 }] });
+  try {
+    await withHub(async ({ port, bearer }) => {
+      await request(port, { method: "PUT", path: "/api/settings", headers: bearer, body: { planner_session_id: ATLAS } });
+      await ingest(port, bearer, NAMED, [e("user.message", { content: "Peter asked: please rename this session to Wombat report.", source: `agent-${ATLAS}` })]);
+      await ingest(port, bearer, "s-other", [e("user.message", { content: "A coordinator's kickoff", source: "agent-9d8c7b6a-5f4e-4d3c-8b2a-1f0e9d8c7b6a" })]);
+      const ctx = (await request(port, { path: "/api/curator/context", headers: bearer })).json;
+      assert.deepEqual(ctx.sessions.filter((s) => s.id === NAMED).map((s) => [s.title, s.title_source]), [["wombat weekly", "user"]]);
+      assert.deepEqual(ctx.atlas_sends.map((x) => [x.session_id, x.text]), [[NAMED, "Peter asked: please rename this session to Wombat report."]]);
+    }, { appDbPath: file });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Atlas's standing instructions are served to it, and every scheduled job points at them; plan and diary keep office hours out", async () => {
+  await withHub(async ({ port, bearer }) => {
+    const res = await request(port, { path: "/api/atlas/instructions", headers: bearer });
+    assert.deepEqual([res.status, res.headers["content-type"]], [200, "text/markdown; charset=utf-8"]);
+    assert.ok(res.text.startsWith("# Atlas's standing instructions") && res.text.includes("only when the user asks you to"));
+    assert.equal((await request(port, { path: "/api/atlas/instructions" })).status, 401, "the token is required");
+  });
+  for (const kind of ["plan", "midday", "diary", "weekly", "curate"]) {
+    assert.ok(triggerText({ kind, day: "2026-11-24" }, 7788).endsWith("Standing instructions: GET /api/atlas/instructions."), kind);
+  }
+  assert.match(triggerText({ kind: "plan", day: "2026-11-24" }), /Leave office hours out/);
+  assert.match(triggerText({ kind: "diary", day: "2026-11-24" }), /atlas_sends.*office hours out/);
 });

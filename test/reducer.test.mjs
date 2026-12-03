@@ -116,3 +116,15 @@ test("create_session and create_pull_request results are remembered for handoffs
   applyEvent(s, ev("tool.execution_complete", { toolCallId: "t2", success: true, result: { content: "Opened https://github.com/o/r/pull/12" } }));
   assert.deepEqual(s.prs.map((p) => p.url), ["https://github.com/o/r/pull/12"]);
 });
+
+test("a message another session sent is recorded with the sender's id; other sources and plain prompts aren't", () => {
+  const s = newSessionState("s1");
+  const atlas = "5b2e8f0a-7c4d-4e1b-9f3a-2d6c8e0b1a47";
+  applyEvent(s, ev("user.message", { content: "Please rename this session to Quokka report", source: `agent-${atlas}` }));
+  applyEvent(s, ev("user.message", { content: "Child results", source: "agent-coordinator-results" }));
+  applyEvent(s, ev("user.message", { content: "typed by the user" }));
+  applyEvent(s, ev("user.message", { content: "a sub-agent's prompt", source: `agent-${atlas}` }, { agentId: "sub-1" }));
+  assert.deepEqual(s.fromAgents.map((f) => [f.from, f.text]), [[atlas, "Please rename this session to Quokka report"]]);
+  for (let i = 0; i < 25; i++) applyEvent(s, ev("user.message", { content: `note ${i}`, source: `agent-${atlas}` }));
+  assert.deepEqual([s.fromAgents.length, s.fromAgents.at(-1).text], [20, "note 24"], "the last 20");
+});

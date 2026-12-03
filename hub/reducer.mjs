@@ -41,8 +41,13 @@ export function newSessionState(id) {
     startedAt: null,
     shutdownAt: null,
     prompts: newPromptRecord(),
+    // Messages other sessions sent here, newest last: [{ from: sessionId, at, text }].
+    fromAgents: [],
   };
 }
+
+// A message another session sent through the app ("agent-<its session id>"), such as Atlas acting on the user's request.
+const FROM_SESSION = /^agent-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/;
 
 /** What a session knows about the user's own prompts (see isUserPrompt). */
 export function newPromptRecord() {
@@ -361,6 +366,13 @@ export function applyEvent(s, ev) {
         messageId: d.messageId ?? null,
         autopilot: !!d.isAutopilotContinuation,
       };
+      {
+        const from = typeof d.source === "string" ? FROM_SESSION.exec(d.source) : null;
+        if (from) {
+          (s.fromAgents ??= []).push({ from: from[1], at: ts, text: cut(oneLine(d.content), 200) });
+          if (s.fromAgents.length > 20) s.fromAgents.splice(0, s.fromAgents.length - 20);
+        }
+      }
       if (!d.isAutopilotContinuation) bumpDay(s.runsByDay, dayKey(ts), "runs");
       s.error = null;
       s.shutdownAt = null;

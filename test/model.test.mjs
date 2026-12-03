@@ -207,6 +207,23 @@ test("Atlas's wake-up automation is plumbing: one Schedule row, and its runs are
   assert.ok(without.agents.some((a) => a.key === "workflow:wake"), "with no planner session, nothing is plumbing");
 });
 
+test("Atlas's sends to other sessions are found by its agent-<id> source, and the diary lists today's", () => {
+  const ATLAS = "5b2e8f0a-7c4d-4e1b-9f3a-2d6c8e0b1a47";
+  const today = lastDays(NOW, 1)[0];
+  const views = [
+    view("s-a", { title: "quokka report", fromAgents: [
+      { from: ATLAS, at: at(-30), text: "Peter asked: please rename this session to Quokka weekly." },
+      { from: "9d8c7b6a-5f4e-4d3c-8b2a-1f0e9d8c7b6a", at: at(-20), text: "A coordinator's kickoff" },
+    ] }),
+    view("s-b", { title: "wombat fixes", fromAgents: [{ from: ATLAS, at: at(-3 * 1440), text: "An older send" }] }),
+  ];
+  const m = buildModel({ views, app: emptyAppInfo(), settings: { plannerSessionId: ATLAS }, now: NOW });
+  assert.deepEqual(m.atlasSends.map((x) => [x.sessionId, x.text]), [["s-b", "An older send"], ["s-a", "Peter asked: please rename this session to Quokka weekly."]]);
+  const md = diaryMarkdown({ day: today, rows: [], idx: indexModel(m), today });
+  assert.match(md, /### Messages Atlas sent for you\n- \*\*quokka report\*\* at \d\d:\d\d: Peter asked: please rename this session to Quokka weekly\./);
+  assert.ok(!md.includes("An older send") && !md.includes("kickoff"), "today's sends from Atlas only");
+});
+
 test("workflow runs are tasks of the workflow; a newer run supersedes an older run's result", () => {
   const app = emptyAppInfo();
   app.workflows.push({ id: "wf", name: "Daily digest", enabled: true, interval: "daily", hour: 8, minute: 0, nextRunAt: at(600), lastRunAt: at(-60) });
