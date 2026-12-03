@@ -50,6 +50,10 @@ one session you chose, which **Settings → Atlas** turns off. See [Safety model
 
 ## Pages
 
+- **One click into Copilot:** clicking an agent opens it in the Copilot app, where you interact with
+  it. That covers its card, its avatar on Today, a pipeline card, a review item or a bell item. It
+  opens the session waiting on you if there is one, else a Project's own conversation, else the
+  agent's own session. **Details** on a card or row opens its page in the hub instead.
 - **Today** (the start page, `#/`) is your day: what matters, who's on it, and how it went. See
   [Today](#today-priorities-atlas-nudges-diary) below.
 - **Your AI team** (`#/team`) has three parts:

@@ -268,6 +268,21 @@
       },
     }, icon("external"), label);
   }
+  const SESSION_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+  /**
+   * One click into the Copilot app: opens the session through the hub. Without a session, or when the hub can't open
+   * it, the hub's own page opens instead (an app canvas blocks ghapp:// links, so following one wouldn't help).
+   */
+  async function openSession(e, sessionId, fallback) {
+    e?.preventDefault();
+    e?.stopPropagation();
+    if (sessionId && SESSION_UUID.test(sessionId)) {
+      if (await act(null, () => api("POST", "/api/open-in-copilot", { session_id: sessionId }), "Opened in the Copilot app")) return;
+    }
+    if (fallback) go(fallback);
+  }
+  // A small link to the hub's own page, inside a card or row whose click opens Copilot.
+  const detailsLink = (href) => h("a", { class: "details-link", href, title: "Open its page in the hub", onclick: (e) => e.stopPropagation() }, "Details");
   function emptyCard(title, text, ...actions) {
     return h("section", { class: "card empty-card" }, h("h2", { class: "col-title" }, title), text ? h("p", { class: "muted" }, text) : null,
       actions.length ? h("div", { class: "row gap" }, actions) : null);
@@ -682,16 +697,36 @@
   });
   const agentHref = (key, taskId) => `#/agent/${enc(key)}${taskId ? `?task=${enc(taskId)}` : ""}`;
   const reviewHref = (id) => `#/review/${enc(id)}`;
-  function openTask(t) {
+  /** The hub's own page for a pipeline card: its question or result in the review queue, else its agent page. */
+  function hubTaskHref(t) {
     // A Project's card opens the sub-session (or coordinator) it's about.
     const need = t.needs?.[0];
-    if (t.column === "needs" && need) return go(reviewHref(`${need.taskId || t.id}#${need.requestId}`));
+    if (t.column === "needs" && need) return reviewHref(`${need.taskId || t.id}#${need.requestId}`);
     const own = t.kind === "project" ? t.focus?.taskId : t.id;
     // Only queued results open in the review queue: a Project's sub-session results go to its coordinator instead.
     const queued = t.kind === "project" || t.cardId === t.id || t.role === "coordinator";
-    if (t.column === "review" && t.result && own && queued) return go(reviewHref(`${own}#result`));
-    go(agentHref(t.agentKey, own));
+    if (t.column === "review" && t.result && own && queued) return reviewHref(`${own}#result`);
+    return agentHref(t.agentKey, own);
   }
+  function openTask(t) {
+    go(hubTaskHref(t));
+  }
+  // Where Peter can act, for the click that opens Copilot: the session something waits on him in, a Project's own
+  // conversation, or the session itself.
+  function taskSession(t) {
+    return t?.needs?.[0]?.sessionId || t?.sessionId || null;
+  }
+  function agentSession(a) {
+    if (!a) return null;
+    const waiting = S.model.review.items.filter((i) => i.agentKey === a.key && isBlocking(i) && i.sessionId).sort((x, y) => ms(x.since) - ms(y.since))[0];
+    if (waiting) return waiting.sessionId;
+    if (a.targetSessionId) return a.targetSessionId;
+    // "Other sessions" is a bucket, not one conversation.
+    if (a.key === "other") return null;
+    const latest = S.model.tasks.filter((t) => t.agentKey === a.key && t.kind === "session").sort((x, y) => ms(y.lastEventAt) - ms(x.lastEventAt))[0];
+    return latest?.sessionId || null;
+  }
+  const openAgent = (e, a) => openSession(e, agentSession(a), agentHref(a.key));
 
   // ---------- scope and flags ----------
 
@@ -859,11 +894,19 @@
   }
 
   function agentCard(a) {
-    return h("a", { class: `card acard${a.flagged ? " flagged" : ""}`, href: agentHref(a.key), title: a.description || a.name },
+    const open = (e) => openAgent(e, a);
+    return h("div", {
+      class: `card acard${a.flagged ? " flagged" : ""}`,
+      role: "button",
+      tabindex: "0",
+      title: `Open ${a.name} in Copilot`,
+      onclick: open,
+      onkeydown: (e) => e.target === e.currentTarget && onEnter(open)(e),
+    },
       h("div", { class: "acard-top" }, avatar(a), h("div", { class: "acard-tr" }, flagAgent(a), statusPill(a.status))),
       h("div", { class: "acard-name" }, a.name),
       h("div", { class: "acard-now", title: a.nowDetail || null }, a.nowLine),
-      h("div", { class: "acard-foot" }, h("span", {}, `${plural(a.tasksToday, "task")} today`), h("b", {}, `${a.progressPct ?? 0}%`)),
+      h("div", { class: "acard-foot" }, h("span", {}, `${plural(a.tasksToday, "task")} today`), detailsLink(agentHref(a.key)), h("b", {}, `${a.progressPct ?? 0}%`)),
       bar(a.progressPct ?? 0, TONE[a.status]));
   }
 
@@ -931,14 +974,14 @@
       role: "button",
       tabindex: "0",
       title: (project ? t.detail : null) || t.oneLiner || t.title,
-      onclick: () => openTask(t),
+      onclick: (e) => openSession(e, taskSession(t), hubTaskHref(t)),
       // Enter on a button inside the card (flag, Answer, Approve) belongs to that button.
-      onkeydown: (e) => e.target === e.currentTarget && onEnter(() => openTask(t))(e),
+      onkeydown: (e) => e.target === e.currentTarget && onEnter((ev) => openSession(ev, taskSession(t), hubTaskHref(t)))(e),
     },
     // Queued runs and requests are replaced when they start, so only their agent can carry a flag.
     h("div", { class: "tc-head" }, h("div", { class: "tc-title" }, t.title), t.kind === "scheduled" || t.kind === "request" ? null : flagTask(t.id, t.flagged, t.title)),
     line ? h("div", { class: "tc-line" }, line) : null,
-    h("div", { class: "tc-meta" }, meta, right ? h("span", { class: "tc-right" }, right) : null),
+    h("div", { class: "tc-meta" }, meta, h("span", { class: "tc-right" }, right, detailsLink(hubTaskHref(t)))),
     t.column === "working" && t.progressPct != null ? bar(t.progressPct, "blue") : null,
     t.column === "review" && t.result?.prs?.length ? h("div", { class: "tc-prs" }, icon("pr"), plural(t.result.prs.length, "pull request")) : null,
     t.column === "needs" && need ? needButtons(t, need) : null);
@@ -1332,11 +1375,11 @@
   function reviewRow(i, sel) {
     const a = D.agents.get(i.agentKey);
     const type = TYPE_LABEL[i.type] || i.type;
-    return h("a", { class: `rq-item${sel?.id === i.id ? " on" : ""}${isBlocking(i) ? " blocking" : ""}`, href: reviewHref(i.id) },
+    return h("a", { class: `rq-item${sel?.id === i.id ? " on" : ""}${isBlocking(i) ? " blocking" : ""}`, href: reviewHref(i.id), title: "Open in Copilot", onclick: (e) => openSession(e, i.sessionId, reviewHref(i.id)) },
       avatar(a, "sm"),
       h("div", { class: "rq-body" },
         h("div", { class: "rq-title" }, i.flagged ? icon("flag", "rq-flag") : null, i.title),
-        h("div", { class: "rq-sub" }, `${a?.name || "Agent"} · ${i.sub ? `Sub-session ${type.toLowerCase()}` : type}${i.stopped ? " · not running" : ""}`)),
+        h("div", { class: "rq-sub" }, `${a?.name || "Agent"} · ${i.sub ? `Sub-session ${type.toLowerCase()}` : type}${i.stopped ? " · not running" : ""} · `, detailsLink(reviewHref(i.id)))),
       isSent(i.id) ? pill("blue", "Sent") : h("span", { class: "rq-age" }, ago(i.since)));
   }
 
@@ -2208,10 +2251,12 @@
     if (l.missing) return h("span", { class: "lchip missing", title: "It's no longer in view" }, icon("alert"), l.name);
     const need = l.needs?.[0];
     const href = need ? reviewHref(need.itemId) : agentHref(l.agentKey, l.kind === "task" ? l.taskId : null);
+    const session = need ? S.model.review.items.find((i) => i.id === need.itemId)?.sessionId
+      : l.kind === "task" ? taskSession(D.tasks.get(l.taskId)) : agentSession(D.agents.get(l.agentKey));
     const label = need ? `needs you: ${oneLine(need.text, 70)}`
       : l.status === "working" ? `working${partway(l.progressPct) ? ` · ${l.progressPct}%` : ""}${l.line ? ` · ${oneLine(l.line, 60)}` : ""}`
       : LINK_STATUS[l.status] || l.status || "";
-    return h("a", { class: `lchip t-${need ? "purple" : TONE[l.status] || "grey"}`, href, title: l.kind === "task" && l.agentName ? `${l.agentName}: ${l.name}` : l.name },
+    return h("a", { class: `lchip t-${need ? "purple" : TONE[l.status] || "grey"}`, href, title: `Open in Copilot: ${l.kind === "task" && l.agentName ? `${l.agentName}: ${l.name}` : l.name}`, onclick: (e) => openSession(e, session, href) },
       avatar({ icon: l.icon, color: l.color, name: l.name }, "xs"),
       h("span", { class: "lchip-name" }, l.kind === "task" ? cut(l.name, 44) : l.name),
       label ? h("span", { class: "lchip-st" }, label) : null);
@@ -2477,7 +2522,7 @@
         cell(c.working, "working", "blue", "#/team"),
         cell(c.needs, c.needs === 1 ? "needs you" : "need you", "purple", "#/review"),
         cell(c.review, "to review", "orange", "#/review")),
-      busyAgents.length ? h("div", { class: "team-avs" }, busyAgents.slice(0, 9).map((a) => h("a", { href: agentHref(a.key), title: `${a.name}: ${STATUS_LABEL[a.status]}` }, avatar(a, "sm")))) : null);
+      busyAgents.length ? h("div", { class: "team-avs" }, busyAgents.slice(0, 9).map((a) => h("a", { href: agentHref(a.key), title: `Open ${a.name} in Copilot (${STATUS_LABEL[a.status]})`, onclick: (e) => openAgent(e, a) }, avatar(a, "sm")))) : null);
   }
 
   function weekStrip(w) {
@@ -3124,7 +3169,15 @@
     const nudges = S.planner?.nudges?.recent || [];
     bell.pop.replaceChildren(
       h("div", { class: "pop-head" }, h("b", {}, "Needs you"), h("span", { class: "muted small" }, items.length ? plural(items.length, "item") : "")),
-      items.length ? h("div", { class: "pop-list" }, items.slice(0, 8).map((i) => h("a", { class: "pop-item", href: reviewHref(i.id), onclick: () => closeBell() },
+      items.length ? h("div", { class: "pop-list" }, items.slice(0, 8).map((i) => h("a", {
+        class: "pop-item",
+        href: reviewHref(i.id),
+        title: "Open in Copilot",
+        onclick: (e) => {
+          closeBell();
+          openSession(e, i.sessionId, reviewHref(i.id));
+        },
+      },
         avatar(D.agents.get(i.agentKey), "sm"),
         h("div", { class: "rq-body" }, h("div", { class: "rq-title" }, i.title), h("div", { class: "pop-text" }, `${i.sub ? `Sub-session ${String(TYPE_LABEL[i.type]).toLowerCase()}` : TYPE_LABEL[i.type]}${i.stopped ? " · not running" : ""}: ${cut(i.text, 140)}`)),
         h("span", { class: "rq-age" }, ago(i.since)))))
