@@ -414,6 +414,13 @@ test("review actions: mark reviewed, reopen, and send back with feedback", async
     assert.equal(model.review.reviewedToday[0].resolution, "Marked reviewed");
     await review("reopen");
     assert.equal(await column(), "review");
+    // The home page lists it, and opening it in Copilot from there counts as reading it.
+    const row = (await state()).home.needs[0];
+    assert.deepEqual([row.type, row.sessionId, row.resultTaskId], ["pr", "s3", "s3"]);
+    assert.equal((await review("opened")).status, 200);
+    const opened = (await state()).model.tasks.find((t) => t.id === "s3");
+    assert.deepEqual([opened.column, opened.reviewed.resolution], ["done", "Opened in Copilot"]);
+    await review("reopen");
 
     const sendBack = (body) => request(port, { method: "POST", path: "/api/tasks/s3/send-back", headers: browser, body });
     assert.equal((await sendBack({})).status, 400);

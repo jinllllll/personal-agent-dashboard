@@ -277,9 +277,10 @@
     e?.preventDefault();
     e?.stopPropagation();
     if (sessionId && SESSION_UUID.test(sessionId)) {
-      if (await act(null, () => api("POST", "/api/open-in-copilot", { session_id: sessionId }), "Opened in the Copilot app")) return;
+      if (await act(null, () => api("POST", "/api/open-in-copilot", { session_id: sessionId }), "Opened in the Copilot app")) return true;
     }
     if (fallback) go(fallback);
+    return false;
   }
   // A small link to the hub's own page, inside a card or row whose click opens Copilot.
   const detailsLink = (href) => h("a", { class: "details-link", href, title: "Open its page in the hub", onclick: (e) => e.stopPropagation() }, "Details");
@@ -409,6 +410,10 @@
     editing: null, // the priority whose text is being edited
     diaryEdit: false,
     reviewEdit: null, // the week whose review text is being edited
+    // The one-page home: which of its collapsible parts are open.
+    homeOverdue: false,
+    homeDone: false,
+    homeMore: false,
   };
   const drag = { id: null }; // the priority being dragged
   const drafts = new Map(); // text typed into inputs, kept across re-renders
@@ -622,8 +627,10 @@
       page = emptyCard("This page hit a snag", String(err?.message || err));
     }
     const main = h("main", { class: `main page-${ui.route.page}`, "data-scroll": `main:${pageKey}` }, page);
-    app.replaceChildren(h("div", { class: `frame${conn.online === false ? " is-offline" : ""}` },
-      rail(), h("div", { class: "content" }, header(), banners(), main)));
+    // The one-page home (a preview for now) has no rail: everything it offers is on the page.
+    const home = ui.route.page === "home";
+    app.replaceChildren(h("div", { class: `frame${home ? " home-frame" : ""}${conn.online === false ? " is-offline" : ""}` },
+      home ? null : rail(), h("div", { class: "content" }, home ? homeHeader() : header(), banners(), main)));
     if (snap) restore(snap);
     const needs = S.model.counts.needs;
     document.title = needs ? `(${needs}) Agent Hub` : "Agent Hub";
@@ -671,6 +678,7 @@
     const q = new URLSearchParams(query);
     // Today is the landing page; the team overview moved to #/team in 0.5.
     if (!parts.length) return { page: "today" };
+    if (parts[0] === "home") return { page: "home" };
     if (parts[0] === "team") return { page: "overview" };
     if (parts[0] === "week") return { page: "week", key: parts[1] || null };
     if (parts[0] === "agent" && parts[1]) return { page: "agent", key: parts[1], task: q.get("task") };
@@ -791,7 +799,8 @@
         item("review", "review", "Review queue", badge),
         item("schedule", "calendar", "Schedule"),
         item("usage", "usage", "Usage"),
-        item("settings", "settings", "Settings")),
+        item("settings", "settings", "Settings"),
+        item("home", "inbox", "Preview: the one-page home")),
       h("div", { class: "me", title: S.hub.user?.name || S.hub.user?.login || "You" }, initials()));
   }
 
@@ -2849,7 +2858,188 @@
           : h("p", { class: "muted" }, "No agent activity recorded for this week.")));
   }
 
-  const PAGES = { today: pageToday, week: pageWeek, overview: pageOverview, agent: pageAgent, review: pageReview, schedule: pageSchedule, usage: pageUsage, settings: pageSettings };
+  // ---------- page: the one-page home (preview) ----------
+  // What needs you, who's working and what got done today, under Atlas's morning note. Every row opens the agent in
+  // the Copilot app, where you do the talking; the hub sends nothing from here. The model is hub/home.mjs.
+
+  const RESULTS_SHOWN = 5;
+  const TYPE_TONE = { question: "purple", elicitation: "purple", plan: "purple", permission: "purple", result: "orange", pr: "green", error: "red" };
+
+  function homeHeader() {
+    const P = S.planner;
+    return h("header", { class: "head" },
+      h("div", { class: "head-l" },
+        h("div", { class: "crumbs" }, h("span", {}, "Agent Hub"), h("span", { class: "sep" }, "›"), h("span", {}, P ? longDate(P.date) : "Today"),
+          h("span", { class: "tag", title: "The current dashboard stays as it is until you choose" }, "Preview")),
+        h("h1", { class: "title" }, greeting())),
+      h("div", { class: "head-r" },
+        h("button", { class: "ask", onclick: () => openPalette() }, icon("sparkle", "spark"),
+          h("span", { class: "ask-text" }, `Ask ${atlasName()}…`), h("kbd", {}, IS_MAC ? "⌘K" : "Ctrl K")),
+        h("a", { class: "icon-btn", href: "#/settings", title: "Settings", "aria-label": "Settings" }, icon("settings")),
+        h("a", { class: "btn soft", href: "#/", title: "Back to the current dashboard" }, "Current dashboard")));
+  }
+
+  function pageHome() {
+    const H = S.home;
+    if (!H) return emptyCard("The new home needs a newer hub", "Restart the hub to get it.");
+    return h("div", { class: "home" },
+      homeNote(H.note),
+      H.overdue.length ? homeOverdue(H.overdue) : null,
+      homeNeeds(H.needs),
+      homeWorking(H.working),
+      homeDone(H.done),
+      homeDiary(H.note?.diary),
+      homeList(H.list));
+  }
+
+  // A whole-row click target (Enter works too) that opens the agent in Copilot.
+  function homeRow(cls, open, ...kids) {
+    return h("div", {
+      class: `hrow${cls ? ` ${cls}` : ""}`,
+      role: "button",
+      tabindex: "0",
+      title: "Open in Copilot",
+      onclick: open,
+      onkeydown: (e) => e.target === e.currentTarget && onEnter(open)(e),
+    }, kids, icon("external", "hrow-go"));
+  }
+  function homeSection(title, count, empty, ...body) {
+    return h("section", { class: "card pad home-sec" },
+      h("div", { class: "home-sec-head" }, h("h2", { class: "panel-title" }, title), count ? h("span", { class: "kcount" }, count) : null),
+      empty ? h("p", { class: "muted small home-empty" }, empty) : null,
+      body);
+  }
+  // A <details> that stays open or closed across re-renders.
+  function homeFold(cls, key, summary, ...body) {
+    return h("details", {
+      class: cls,
+      open: !!ui[key],
+      ontoggle: (e) => {
+        ui[key] = e.currentTarget.open;
+      },
+    }, h("summary", {}, summary, icon("forward", "chev")), body);
+  }
+
+  function homeNote(n) {
+    if (!n) return null;
+    const who = atlasName();
+    const sub = n.byAtlas ? `${who}'s top 3${n.at ? ` · ${clockOnly(n.at)}` : ""}`
+      : n.weekend ? "The weekend: no plan today"
+      : `${who} writes it at ${hhmm(n.planAt || "08:00")} on weekdays. Until then, the top of your list.`;
+    const meetings = n.meetings.length
+      ? h("div", { class: "note-meet", title: n.meetings.map((m) => `${hhmm(m.start)}${m.end ? `–${hhmm(m.end)}` : ""} ${m.title}`).join("\n") },
+        icon("calendar"), h("span", { class: "note-meet-list" }, n.meetings.map((m, i) => [i ? h("span", { class: "dotsep" }, "·") : null, h("b", {}, hhmm(m.start)), " ", m.title])))
+      : n.meetingsKnown ? h("div", { class: "note-meet muted" }, icon("calendar"), "No meetings today") : null;
+    const note = h("section", { class: "card pad home-note" },
+      h("div", { class: "home-note-head" }, h("span", { class: "av av-sm c-purple" }, icon("sparkle")),
+        h("div", { class: "grow" }, h("h2", { class: "panel-title" }, "Morning note"), h("div", { class: "sub" }, sub)),
+        n.diary ? h("button", {
+          class: "link-btn",
+          onclick: () => app.querySelector(".home-diary")?.scrollIntoView({ behavior: "smooth", block: "start" }),
+        }, "Read tonight's diary", icon("arrowDown")) : null),
+      n.top.length ? h("ol", { class: "note-top" }, n.top.map((p) => h("li", { title: p.why ? `${p.text}\n\nWhy: ${p.why}` : p.text },
+        h("span", { class: "note-text" }, p.text), removeFromList(p)))) : h("p", { class: "muted small" }, "Your list is empty."),
+      meetings);
+    return note;
+  }
+
+  // The evening diary, from the diary job on: read-only, below the lists so what needs you stays on top.
+  function homeDiary(d) {
+    if (!d) return null;
+    const src = d.source === "curator" ? `By ${atlasName()}${d.at ? ` · ${clockOnly(d.at)}` : ""}`
+      : d.source === "you" ? "Your edit" : "Drafted by the hub from today's activity";
+    return h("section", { class: "card pad home-diary" },
+      h("div", { class: "home-sec-head" }, h("h2", { class: "panel-title" }, "Evening diary"), h("span", { class: "sub" }, src)),
+      md(d.markdown, "md diary-md"));
+  }
+
+  function homeOverdue(list) {
+    return homeFold("home-warn", "homeOverdue",
+      [icon("alert"), h("span", { class: "grow" }, `${plural(list.length, "automation")} ${list.length === 1 ? "is" : "are"} overdue`)],
+      h("div", { class: "home-warn-body" }, list.map(overdueRow)));
+  }
+
+  function homeNeeds(rows) {
+    const blocking = rows.filter((r) => r.blocking);
+    const results = rows.filter((r) => !r.blocking);
+    const shown = ui.homeMore ? results : results.slice(0, RESULTS_SHOWN);
+    const more = results.length - shown.length;
+    const toggle = (on) => () => {
+      ui.homeMore = on;
+      rerender();
+    };
+    return homeSection("Needs you", rows.length, rows.length ? null : "Nothing is waiting on you.",
+      blocking.map(needRow), shown.map(needRow),
+      more > 0 ? h("button", { class: "home-more", onclick: toggle(true) }, `Show ${plural(more, "more result")}`)
+        : ui.homeMore && results.length > RESULTS_SHOWN ? h("button", { class: "home-more", onclick: toggle(false) }, "Show fewer") : null);
+  }
+  function needRow(r) {
+    // Opening a result counts as reading it: it moves to Done today.
+    const open = async (e) => {
+      if (await openSession(e, r.sessionId) && r.resultTaskId) act(null, () => api("POST", `/api/tasks/${enc(r.resultTaskId)}/review`, { action: "opened" }));
+    };
+    return homeRow(r.blocking ? "blocking" : null, open,
+      avatar(r.agent, "sm"),
+      h("div", { class: "hrow-body" },
+        h("div", { class: "hrow-top" }, h("span", { class: "hrow-name" }, r.name), pill(TYPE_TONE[r.type] || "grey", TYPE_LABEL[r.type] || r.type),
+          r.via ? h("span", { class: "hrow-via" }, `in ${r.via}`) : null),
+        h("div", { class: "hrow-text" }, r.text)),
+      h("div", { class: "hrow-meta" }, h("span", { title: timeLabel(r.since) }, ago(r.since)),
+        r.more ? h("span", { class: "hrow-more", title: `${plural(r.more, "more item")} waiting here` }, `+${r.more}`) : null));
+  }
+
+  function homeWorking(rows) {
+    return homeSection("Working", rows.length, rows.length ? null : "No agent you prompted today is working right now.", rows.map((r) => {
+      const when = r.stopped ? h("span", { class: "hrow-quiet", title: "The Copilot app says it isn't running" }, "Not running")
+        : r.quiet ? h("span", { class: "hrow-quiet", title: "No activity for a while: it may be stuck, or running a long command" }, `Quiet · ${ago(r.lastAt)}`)
+        : h("span", { title: timeLabel(r.lastAt) }, agoText(r.lastAt) || "just now");
+      return homeRow(r.quiet || r.stopped ? "quiet" : null, (e) => openSession(e, r.sessionId),
+        avatar(r.agent, "sm"),
+        h("div", { class: "hrow-body" }, h("div", { class: "hrow-top" }, h("span", { class: "hrow-name" }, r.name)), h("div", { class: "hrow-text" }, r.line)),
+        h("div", { class: "hrow-meta" }, when));
+    }));
+  }
+
+  function homeDone(rows) {
+    const prs = rows.reduce((n, r) => n + r.prs.length, 0);
+    return homeFold("card pad home-sec home-done", "homeDone",
+      h("div", { class: "home-sec-head" }, h("h2", { class: "panel-title" }, "Done today"), rows.length ? h("span", { class: "kcount" }, rows.length) : null,
+        prs ? h("span", { class: "sub" }, plural(prs, "PR")) : null),
+      rows.length ? rows.map((r) => homeRow(null, (e) => openSession(e, r.sessionId),
+        avatar(r.agent, "sm"),
+        h("div", { class: "hrow-body" },
+          h("div", { class: "hrow-top" }, h("span", { class: "hrow-name" }, r.name), r.title && r.title !== r.name ? h("span", { class: "hrow-via" }, r.title) : null,
+            r.failed ? pill("red", "Failed") : null),
+          r.text ? h("div", { class: "hrow-text" }, r.text) : null,
+          r.prs.length ? h("div", { class: "hrow-prs" }, r.prs.map((p) => h("a", {
+            class: "pr-chip", href: p.url, target: "_blank", rel: "noopener noreferrer", title: p.url, onclick: (e) => e.stopPropagation(),
+          }, icon("pr"), prName(p.url), p.state ? ` · ${p.state}` : ""))) : null),
+        h("div", { class: "hrow-meta" }, h("span", {}, clockOnly(r.at)))))
+        : h("p", { class: "muted small home-empty" }, "Nothing you prompted today has finished yet. A result moves here once you've opened it."));
+  }
+
+  function homeList(items) {
+    if (!items.length) return null;
+    return homeSection("The rest of your list", items.length, null, h("ul", { class: "plist" }, items.map((p) => h("li", {
+      class: "pline",
+      title: [p.text, p.why ? `Why: ${p.why}` : null, p.carried ? `Still open from ${(p.from || "an earlier day").replace(/^(Yesterday|Today)$/, (d) => d.toLowerCase())}` : null].filter(Boolean).join("\n\n"),
+    }, h("span", { class: "pline-text" }, p.text), removeFromList(p)))));
+  }
+  function removeFromList(p) {
+    return h("button", {
+      class: "pline-x",
+      title: "Remove from your list",
+      "aria-label": `Remove from your list: ${cut(p.text, 60)}`,
+      onclick: (e) => {
+        e.stopPropagation();
+        act(e.currentTarget, () => (p.carried
+          ? api("POST", `/api/planner/priorities/${enc(p.id)}/discard`, { date: S.planner?.date })
+          : api("DELETE", `/api/planner/priorities/${enc(p.id)}`, {})), "Removed from your list");
+      },
+    }, icon("close"));
+  }
+
+  const PAGES = { home: pageHome, today: pageToday, week: pageWeek, overview: pageOverview, agent: pageAgent, review: pageReview, schedule: pageSchedule, usage: pageUsage, settings: pageSettings };
 
   // ---------- overlays ----------
 

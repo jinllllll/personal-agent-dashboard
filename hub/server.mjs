@@ -12,6 +12,7 @@ import { Tailer, scanPrompts } from "./tail.mjs";
 import { STATE_PRIORITY, cut } from "./reducer.mjs";
 import { buildModel, taskDetail, answerBlock, promptedAt, atlasWakeUps, OVERDUE_MS, AGENT_ICONS, AGENT_COLORS, plain, ms } from "./model.mjs";
 import { Planner, PlannerError, CANT_REASONS, MAX_PLAN_ITEMS, cleanDayBlock, isDate, weekStart } from "./planner.mjs";
+import { homeView } from "./home.mjs";
 import { windowsToast } from "./notify.mjs";
 
 const PUBLIC_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), "public");
@@ -707,6 +708,7 @@ export async function startHub(options = {}) {
   function statePayload(model) {
     const { generatedAt, ...rest } = model;
     const all = views();
+    const plannerView = planner.view(model);
     return {
       hub: {
         version: VERSION,
@@ -730,7 +732,8 @@ export async function startHub(options = {}) {
         .map((v) => ({ id: v.id, title: v.title, state: v.state, live: v.live, lastEventAt: v.lastEventAt }))
         .sort((a, b) => ms(b.lastEventAt) - ms(a.lastEventAt)),
       model: rest,
-      planner: planner.view(model),
+      planner: plannerView,
+      home: homeView({ model, planner: plannerView }),
       atlas: atlasView(),
     };
   }
@@ -1898,10 +1901,12 @@ export async function startHub(options = {}) {
       const task = findTask(idParam(m[1], TASK_ID_RE));
       const body = await readJson(req, 4000);
       const key = `task:${task.id}`;
-      if (body.action === "reviewed") {
+      if (body.action === "reviewed" || body.action === "opened") {
         if (task.kind !== "session" || !task.result) throw new HttpError(409, "This task has no result to review.");
-        store.setOverride(key, { reviewedAt: new Date().toISOString(), resolution: "Marked reviewed" });
-        store.logReview({ taskId: task.id, agentKey: task.agentKey, title: task.title, kind: task.result.kind, resolution: "Marked reviewed" });
+        // "opened": the home page opened the result in Copilot, which counts as reading it.
+        const resolution = body.action === "opened" ? "Opened in Copilot" : "Marked reviewed";
+        store.setOverride(key, { reviewedAt: new Date().toISOString(), resolution });
+        store.logReview({ taskId: task.id, agentKey: task.agentKey, title: task.title, kind: task.result.kind, resolution });
       } else if (body.action === "reopen") {
         store.setOverride(key, { reviewedAt: null, resolution: null });
       } else if (body.action === "hide" || body.action === "unhide") {
@@ -1909,7 +1914,7 @@ export async function startHub(options = {}) {
       } else if (body.action === "rename") {
         store.setOverride(key, { title: optString(body.title, 120, "title") });
       } else {
-        fail("action must be reviewed, reopen, hide, unhide or rename");
+        fail("action must be reviewed, opened, reopen, hide, unhide or rename");
       }
       touchModel();
       return sendJson(res, 200, { ok: true, overrides: store.overrides[key] ?? {} });

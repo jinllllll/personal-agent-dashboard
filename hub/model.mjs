@@ -30,6 +30,10 @@ const latestIso = (...xs) => xs.filter(Boolean).reduce((a, b) => (ms(b) > ms(a) 
 
 export function plain(text) {
   return String(text ?? "")
+    // The app's references to sessions and other items read as their labels.
+    .replace(/<copilot-ref\b[^>]*?\blabel="([^"]*)"[^>]*?\/>/g, "$1")
+    .replace(/<copilot-ref\b[^>]*>([\s\S]*?)<\/copilot-ref>/g, "$1")
+    .replace(/<copilot-ref\b[^>]*\/?>/g, "")
     .replace(/\[([^\]]+)\]\((?:[^)]+)\)/g, "$1")
     .replace(/\*\*|__|`/g, "")
     .replace(/^#+\s*/gm, "")
@@ -652,6 +656,9 @@ export function buildModel({ views: allViews, app, overlay = null, overrides = {
       status,
       nowLine,
       nowDetail,
+      // What it's doing now while something of it works, even when something else waits on you (the home page).
+      workLine: workingTask ? cut(taskLine(workingTask), 110) : null,
+      workTaskId: workingTask?.id ?? null,
       counts,
       tasksToday,
       tasksWeek,
