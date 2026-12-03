@@ -931,7 +931,8 @@ npm test        # reducer, model, prompts and scopes, Project cards, auth/Origin
   `ghapp://` links to Windows, so the button asks the hub to open the app's
   `ghapp://sessions/<id>` deep link with the OS handler. That works only where the Copilot app
   registered the `ghapp` scheme. If the hub can't open it, the page falls back to following the
-  link itself.
+  link itself, which an app canvas blocks. Every open, and why one was refused or failed, goes to
+  `~/.agent-hub/hub.log`.
 - **Single local user.** There's one shared token per install, and cookies on `127.0.0.1` are
   shared across ports.
 - **Atlas needs to be running.** The hub only wakes a planner session that's loaded in the Copilot

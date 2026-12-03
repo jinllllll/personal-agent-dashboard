@@ -304,8 +304,9 @@ test("flags: one click on an agent or a card; Flagged shows just those; pins fro
   }
 });
 
-test("Open in Copilot: the hub opens ghapp://sessions/<id> only for a session id it knows", async () => {
+test("Open in Copilot: the hub opens ghapp://sessions/<id> only for a session id it knows, and logs every outcome", async () => {
   const opened = [];
+  const logs = [];
   const known = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
   const broken = "11111111-2222-4333-8444-555555555555";
   const openLink = async (url) => {
@@ -328,7 +329,15 @@ test("Open in Copilot: the hub opens ghapp://sessions/<id> only for a session id
     assert.equal(failed.status, 502);
     assert.match(failed.json.error, /ENOENT/);
     assert.deepEqual(opened, [`ghapp://sessions/${known}`], "nothing else was launched");
-  }, { openLink });
+    const opens = logs.filter((l) => l.includes("in Copilot"));
+    assert.equal(opens.filter((l) => l.includes("refused (not a session id)")).length, 5, "bad ids are logged, never echoed");
+    assert.ok(!opens.some((l) => l.includes("calc")));
+    assert.deepEqual(opens.slice(5), [
+      "[agent-hub] open in Copilot refused (00000000-0000-4000-8000-000000000000): unknown session",
+      `[agent-hub] opened ghapp://sessions/${known} in Copilot`,
+      `[agent-hub] open in Copilot failed (${broken}): ENOENT`,
+    ]);
+  }, { openLink, log: (...a) => logs.push(a.join(" ")) });
 });
 
 test("a pending question puts its task in Needs you and the review queue until it completes", async () => {

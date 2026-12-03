@@ -1755,17 +1755,25 @@ export async function startHub(options = {}) {
       return sendJson(res, 201, { ok: true, message: store.createMessage(id, "abort", null, null) });
     }
     if (req.method === "POST" && p === "/api/open-in-copilot") {
-      // The hub builds the link itself from a session id it knows; nothing else can be launched through here.
+      // The hub builds the link itself from a session id it knows; nothing else can be launched through here. Every
+      // outcome goes to the log, so an open that didn't happen can be traced.
       const body = await readJson(req, 1000);
       const id = typeof body.session_id === "string" ? body.session_id : "";
-      if (!COPILOT_SESSION_RE.test(id)) fail("session_id must be a Copilot session id (a UUID)");
-      knownSession(id);
+      const refuse = (status, message) => {
+        log(`[agent-hub] open in Copilot refused (${COPILOT_SESSION_RE.test(id) ? id : "not a session id"}): ${message}`);
+        throw new HttpError(status, message);
+      };
+      if (!COPILOT_SESSION_RE.test(id)) refuse(400, "session_id must be a Copilot session id (a UUID)");
+      if (!store.sessions.has(id) && !app.sessions.has(id)) refuse(404, "unknown session");
       const link = `ghapp://sessions/${id}`;
       try {
         await openLink(link);
       } catch (err) {
-        throw new HttpError(502, `Couldn't open the Copilot app (${err?.code || err?.message || err}).`);
+        const why = err?.code || err?.message || String(err);
+        log(`[agent-hub] open in Copilot failed (${id}): ${why}`);
+        throw new HttpError(502, `Couldn't open the Copilot app (${why}).`);
       }
+      log(`[agent-hub] opened ${link} in Copilot`);
       return sendJson(res, 200, { ok: true, url: link });
     }
     if (req.method === "POST" && (m = p.match(/^\/api\/messages\/([^/]+)\/cancel$/))) {
