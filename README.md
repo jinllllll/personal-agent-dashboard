@@ -53,11 +53,20 @@ one session you chose, which **Settings → Atlas** turns off. See [Safety model
   it. That covers its card, its avatar on Today, a pipeline card, a review item or a bell item. It
   opens the session waiting on you if there is one, else a Project's own conversation, else the
   agent's own session. **Details** on a card or row opens its page in the hub instead.
-- **The one-page home** (`#/home`, a preview next to the pages below) puts it all on one page: Atlas's
-  morning note (your top 3 and your meetings), a line for overdue automations, **Needs you**,
-  **Working** (one line per agent you prompted today, marked quiet after 15 minutes without
-  activity), **Done today**, the evening diary and the rest of your list. Every row opens the agent in
-  Copilot; opening a result there counts as reading it, so it moves to Done today.
+- **The one-page home** (`#/home`, the inbox icon in the rail) is an extra page that puts the day on
+  one page, next to the full dashboard:
+  - Atlas's morning note: your top 3, your meetings, and the email and Teams asks for you, one line
+    each with its link.
+  - A line for overdue automations, which expands to the list.
+  - **Needs you:** questions, plans and permissions from any day, and results and PRs from the last
+    48 hours (older ones stay in the Review queue).
+  - **Working:** one line per agent you prompted today, marked quiet after 15 minutes without
+    activity. Agents still on an earlier prompt are behind a line of their own.
+  - **Done today**, the evening diary, and the rest of your list, with earlier days' leftovers newest
+    day first.
+
+  Every row opens the agent in Copilot. Opening a result there counts as reading it, so it moves to
+  Done today. **Full dashboard** leads back.
 - **Today** (the start page, `#/`) is your day: what matters, who's on it, and how it went. See
   [Today](#today-priorities-atlas-nudges-diary) below.
 - **Your AI team** (`#/team`) has three parts:
@@ -789,7 +798,7 @@ The browser uses these with its cookie. Scripts can use the bearer token instead
 
 | Endpoint | What it does |
 | --- | --- |
-| `GET /api/state`, `GET /api/stream` (SSE `state` event) | The whole page model: `{ hub, settings, orchestrator, curator, sessions, model: { agents, tasks, review, scopes, schedule, usage, counts }, planner, home, atlas }`. `scopes.today`, `week`, `flagged` and `all` each list `agents` (keys), `tasks` (card ids) and `moreNeeds`. `planner` is the Today page (priorities, Atlas's plan, carry-overs, diary, week, nudges, settings); `home` is the one-page home (`needs`, `working`, `done`, `overdue`, `note`, `list`; hub/home.mjs); `atlas` is Atlas's session, whether it runs and can take the schedule, and its recent jobs. |
+| `GET /api/state`, `GET /api/stream` (SSE `state` event) | The whole page model: `{ hub, settings, orchestrator, curator, sessions, model: { agents, tasks, review, scopes, schedule, usage, counts }, planner, home, atlas }`. `scopes.today`, `week`, `flagged` and `all` each list `agents` (keys), `tasks` (card ids) and `moreNeeds`. `planner` is the Today page (priorities, Atlas's plan, carry-overs, diary, week, nudges, settings); `home` is the one-page home (`needs`, `olderResults`, `working`, `workingEarlier`, `done`, `overdue`, `note` with its `top`, `meetings` and `asks`, and `list`; hub/home.mjs); `atlas` is Atlas's session, whether it runs and can take the schedule, and its recent jobs. |
 | `POST /api/sessions/{id}/messages` `{ text, mode: "immediate" \| "enqueue" }` | **Steer now** or **Queue** |
 | `POST /api/sessions/{id}/abort` | **Stop** the current turn (live sessions only) |
 | `POST /api/open-in-copilot` `{ session_id }` | **Open in Copilot**: the hub opens `ghapp://sessions/<id>` with the OS handler for the scheme. `400` unless `session_id` is a UUID, `404` unless the hub knows the session, `502` if the handler couldn't be started. |

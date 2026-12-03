@@ -628,7 +628,7 @@
       page = emptyCard("This page hit a snag", String(err?.message || err));
     }
     const main = h("main", { class: `main page-${ui.route.page}`, "data-scroll": `main:${pageKey}` }, page);
-    // The one-page home (a preview for now) has no rail: everything it offers is on the page.
+    // The one-page home has no rail: everything it offers is on the page, and a button leads back.
     const home = ui.route.page === "home";
     app.replaceChildren(h("div", { class: `frame${home ? " home-frame" : ""}${conn.online === false ? " is-offline" : ""}` },
       home ? null : rail(), h("div", { class: "content" }, home ? homeHeader() : header(), banners(), main)));
@@ -801,7 +801,7 @@
         item("schedule", "calendar", "Schedule"),
         item("usage", "usage", "Usage"),
         item("settings", "settings", "Settings"),
-        item("home", "inbox", "Preview: the one-page home")),
+        item("home", "inbox", "One-page home")),
       h("div", { class: "me", title: S.hub.user?.name || S.hub.user?.login || "You" }, initials()));
   }
 
@@ -2081,6 +2081,14 @@
       h("button", { class: "btn sm soft", onclick: (e) => sendDirection(e.currentTarget, "Please draft today's plan now.") }, "Ask it now"));
   }
 
+  // An ask waiting on you in email or Teams, from Atlas's look at the day: who, what, and a link to it.
+  function askRow(a) {
+    return h("div", { class: "ask-row" },
+      h("span", { class: `ask-src t-${a.source === "teams" ? "indigo" : "blue"}` }, icon(a.source === "teams" ? "chat" : "mail")),
+      h("span", { class: "ask-from" }, a.from),
+      h("span", { class: "grow ask-sum", title: a.summary }, a.summary),
+      a.link ? link(a.link, a.source === "teams" ? "Open in Teams" : "Open email") : null);
+  }
   function dayBlockView(d) {
     return h("div", { class: "dayblock" },
       h("div", { class: "dayblock-row" },
@@ -2089,11 +2097,7 @@
         d.meetings?.length ? h("div", { class: "meetings" }, d.meetings.map((m) => h("span", { class: "meeting", title: m.end ? `${hhmm(m.start)} to ${hhmm(m.end)}` : null }, h("b", {}, hhmm(m.start)), m.title))) : null),
       d.asks?.length ? h("div", { class: "asks" },
         h("span", { class: "dayblock-l" }, icon("mail"), `Asks for you · ${d.asks.length}`),
-        d.asks.map((a) => h("div", { class: "ask-row" },
-          h("span", { class: `ask-src t-${a.source === "teams" ? "indigo" : "blue"}` }, icon(a.source === "teams" ? "chat" : "mail")),
-          h("span", { class: "ask-from" }, a.from),
-          h("span", { class: "grow ask-sum" }, a.summary),
-          a.link ? link(a.link, a.source === "teams" ? "Open in Teams" : "Open email") : null))) : null,
+        d.asks.map(askRow)) : null,
       d.notes ? h("div", { class: "muted small dayblock-notes" }, d.notes) : null);
   }
 
@@ -2859,9 +2863,10 @@
           : h("p", { class: "muted" }, "No agent activity recorded for this week.")));
   }
 
-  // ---------- page: the one-page home (preview) ----------
-  // What needs you, who's working and what got done today, under Atlas's morning note. Every row opens the agent in
-  // the Copilot app, where you do the talking; the hub sends nothing from here. The model is hub/home.mjs.
+  // ---------- page: the one-page home ----------
+  // What needs you, who's working and what got done today, under Atlas's morning note: an extra page next to the full
+  // dashboard. Every row opens the agent in the Copilot app, where you do the talking; the hub sends nothing from
+  // here. The model is hub/home.mjs.
 
   const RESULTS_SHOWN = 5;
   const TYPE_TONE = { question: "purple", elicitation: "purple", plan: "purple", permission: "purple", result: "orange", pr: "green", error: "red" };
@@ -2870,14 +2875,13 @@
     const P = S.planner;
     return h("header", { class: "head" },
       h("div", { class: "head-l" },
-        h("div", { class: "crumbs" }, h("span", {}, "Agent Hub"), h("span", { class: "sep" }, "›"), h("span", {}, P ? longDate(P.date) : "Today"),
-          h("span", { class: "tag", title: "The current dashboard stays as it is until you choose" }, "Preview")),
+        h("div", { class: "crumbs" }, h("span", {}, "Agent Hub"), h("span", { class: "sep" }, "›"), h("span", {}, P ? longDate(P.date) : "Today")),
         h("h1", { class: "title" }, greeting())),
       h("div", { class: "head-r" },
         h("button", { class: "ask", onclick: () => openPalette() }, icon("sparkle", "spark"),
           h("span", { class: "ask-text" }, `Ask ${atlasName()}…`), h("kbd", {}, IS_MAC ? "⌘K" : "Ctrl K")),
         h("a", { class: "icon-btn", href: "#/settings", title: "Settings", "aria-label": "Settings" }, icon("settings")),
-        h("a", { class: "btn soft", href: "#/", title: "Back to the current dashboard" }, "Current dashboard")));
+        h("a", { class: "btn soft", href: "#/", title: "Back to the full dashboard" }, "Full dashboard")));
   }
 
   function pageHome() {
@@ -2886,7 +2890,7 @@
     return h("div", { class: "home" },
       homeNote(H.note),
       H.overdue.length ? homeOverdue(H.overdue) : null,
-      homeNeeds(H.needs),
+      homeNeeds(H.needs, H.olderResults || 0),
       homeWorking(H.working, H.workingEarlier),
       homeDone(H.done),
       homeDiary(H.note?.diary),
@@ -2931,6 +2935,7 @@
       ? h("div", { class: "note-meet", title: n.meetings.map((m) => `${hhmm(m.start)}${m.end ? `–${hhmm(m.end)}` : ""} ${m.title}`).join("\n") },
         icon("calendar"), h("span", { class: "note-meet-list" }, n.meetings.map((m, i) => [i ? h("span", { class: "dotsep" }, "·") : null, h("b", {}, hhmm(m.start)), " ", m.title])))
       : n.meetingsKnown ? h("div", { class: "note-meet muted" }, icon("calendar"), "No meetings today") : null;
+    const asks = n.asks?.length ? h("div", { class: "note-asks" }, n.asks.map(askRow)) : null;
     const note = h("section", { class: "card pad home-note" },
       h("div", { class: "home-note-head" }, h("span", { class: "av av-sm c-purple" }, icon("sparkle")),
         h("div", { class: "grow" }, h("h2", { class: "panel-title" }, "Morning note"), h("div", { class: "sub" }, sub)),
@@ -2939,8 +2944,9 @@
           onclick: () => app.querySelector(".home-diary")?.scrollIntoView({ behavior: "smooth", block: "start" }),
         }, "Read tonight's diary", icon("arrowDown")) : null),
       n.top.length ? h("ol", { class: "note-top" }, n.top.map((p) => h("li", { title: p.why ? `${p.text}\n\nWhy: ${p.why}` : p.text },
-        h("span", { class: "note-text" }, p.text), removeFromList(p)))) : h("p", { class: "muted small" }, "Your list is empty."),
-      meetings);
+        h("span", { class: "ntop-text" }, p.text), removeFromList(p)))) : h("p", { class: "muted small" }, "Your list is empty."),
+      meetings,
+      asks);
     return note;
   }
 
@@ -2960,7 +2966,7 @@
       h("div", { class: "home-warn-body" }, list.map(overdueRow)));
   }
 
-  function homeNeeds(rows) {
+  function homeNeeds(rows, older) {
     const blocking = rows.filter((r) => r.blocking);
     const results = rows.filter((r) => !r.blocking);
     const shown = ui.homeMore ? results : results.slice(0, RESULTS_SHOWN);
@@ -2972,7 +2978,9 @@
     return homeSection("Needs you", rows.length, rows.length ? null : "Nothing is waiting on you.",
       blocking.map(needRow), shown.map(needRow),
       more > 0 ? h("button", { class: "home-more", onclick: toggle(true) }, `Show ${plural(more, "more result")}`)
-        : ui.homeMore && results.length > RESULTS_SHOWN ? h("button", { class: "home-more", onclick: toggle(false) }, "Show fewer") : null);
+        : ui.homeMore && results.length > RESULTS_SHOWN ? h("button", { class: "home-more", onclick: toggle(false) }, "Show fewer") : null,
+      // Results and PRs wait here for 48 hours; questions, plans and permissions until they're answered.
+      older ? h("a", { class: "home-older", href: "#/review" }, `${plural(older, "result")} older than 48 hours ${older === 1 ? "is" : "are"} in the Review queue`) : null);
   }
   function needRow(r) {
     // Opening a result counts as reading it: it moves to Done today.
@@ -3021,9 +3029,7 @@
           h("div", { class: "hrow-top" }, h("span", { class: "hrow-name" }, r.name), r.title && r.title !== r.name ? h("span", { class: "hrow-via" }, r.title) : null,
             r.failed ? pill("red", "Failed") : null),
           r.text ? h("div", { class: "hrow-text" }, r.text) : null,
-          r.prs.length ? h("div", { class: "hrow-prs" }, r.prs.map((p) => h("a", {
-            class: "pr-chip", href: p.url, target: "_blank", rel: "noopener noreferrer", title: p.url, onclick: (e) => e.stopPropagation(),
-          }, icon("pr"), prName(p.url), p.state ? ` · ${p.state}` : ""))) : null),
+          r.prs.length ? h("div", { class: "hrow-prs" }, r.prs.map(prLink)) : null),
         h("div", { class: "hrow-meta" }, h("span", {}, clockOnly(r.at)))))
         : h("p", { class: "muted small home-empty" }, "Nothing you prompted today has finished yet. A result moves here once you've opened it."));
   }

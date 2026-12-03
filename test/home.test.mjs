@@ -29,20 +29,24 @@ function projectApp(coord, ...subs) {
 const home = (views, { app = emptyAppInfo(), overrides = {}, planner = null } = {}) =>
   homeView({ model: buildModel({ views, app, overrides, now: NOW }), planner, now: NOW });
 
-test("needs you: one row per card, so a Project is one; questions and plans first, oldest first; a result row says which task to mark read", () => {
-  const { needs } = home([
+test("needs you: one row per card, so a Project is one; questions, plans and permissions from any day, oldest first; results for 48 hours", () => {
+  const { needs, olderResults } = home([
     view("coord", { isCoordinator: true, title: "Release" }),
     view("ui", { title: "Sub ui", ...inProject("coord"), ...asks("p1", "plan", "Here's the plan", -20) }),
     view("db", { title: "Sub db", ...inProject("coord"), ...asks("q1", "question", "Postgres or SQLite?", -8) }),
     view("asker", { title: "Nightly", ...asks("q2", "question", 'Rerun <copilot-ref kind="session" target-id="00000000-0000-4000-8000-000000000001" label="the nightly build" />?', -3) }),
+    view("waiting", { title: "Old question", ...asks("q3", "question", "Still there?", -3 * DAY) }),
     view("fix", { title: "Flaky test", lastUser: { text: "fix it", at: at(-40) }, ...finished("Fixed the flaky test", -30) }),
+    view("stale", { title: "Stale report", lastUser: { text: "write it", at: at(-60 * 60) }, ...finished("Wrote the report", -50 * 60) }),
   ], { app: projectApp("coord", "ui", "db") });
   assert.deepEqual(needs.map((r) => [r.id, r.name, r.type, r.sessionId, r.more, r.via, r.resultTaskId]), [
+    ["waiting", "Old question", "question", "waiting", 0, null, null],
     ["project:coord", "Release", "plan", "ui", 1, "Sub ui", null],
     ["asker", "Nightly", "question", "asker", 0, null, null],
     ["fix", "Flaky test", "result", "fix", 0, null, "fix"],
   ]);
-  assert.equal(needs[1].text, "Rerun the nightly build?", "the app's references read as their labels");
+  assert.equal(needs[2].text, "Rerun the nightly build?", "the app's references read as their labels");
+  assert.equal(olderResults, 1, "the 50-hour-old result stays in the review queue only");
 });
 
 test("working: the agents you prompted today, a Project as one row that opens its own conversation, quiet after 15 minutes", () => {
@@ -75,13 +79,25 @@ test("done today: what you prompted today and finished today, newest first, with
   assert.deepEqual(needs, [], "results you've read don't wait on you");
 });
 
-test("the morning note: the top 3 of the open list in its order, the rest after with what earlier days left, the diary only in the evening", () => {
+test("the morning note: the top 3 of the open list in its order and the asks for you; the rest after, earlier days' leftovers newest day first; the diary only in the evening", () => {
   const planner = {
     date: "2026-06-10",
     weekend: false,
     evening: false,
     settings: { atlas_plan_at: "08:00" },
-    plan: { revision: 1, at: at(-420), day: { summary: null, meetings: [{ start: "09:30", end: "10:00", title: "Standup" }], asks: [], notes: null } },
+    plan: {
+      revision: 1,
+      at: at(-420),
+      day: {
+        summary: null,
+        meetings: [{ start: "09:30", end: "10:00", title: "Standup" }],
+        asks: [
+          { source: "email", from: "Your manager", summary: "Review the deck", link: "https://example.com/mail/1" },
+          { source: "teams", from: "A teammate", summary: "Can you join the call?", link: null },
+        ],
+        notes: null,
+      },
+    },
     priorities: [
       { id: "p3", text: "Third", why: null, position: 3, status: "open" },
       { id: "p1", text: "First", why: "Due today", position: 1, status: "open" },
@@ -89,13 +105,24 @@ test("the morning note: the top 3 of the open list in its order, the rest after 
       { id: "p4", text: "Fourth", why: null, position: 5, status: "open" },
       { id: "p2", text: "Second", why: null, position: 4, status: "blocked" },
     ],
-    carryovers: [{ id: "c1", text: "Left from Monday", fromLabel: "Monday" }],
+    // As the planner lists them: oldest day first, each day in its own order.
+    carryovers: [
+      { id: "c1", text: "Left on Monday", fromDate: "2026-06-08", fromLabel: "Monday" },
+      { id: "c2", text: "Yesterday's first", fromDate: "2026-06-09", fromLabel: "Yesterday" },
+      { id: "c3", text: "Yesterday's second", fromDate: "2026-06-09", fromLabel: "Yesterday" },
+      { id: "c4", text: "Yesterday's third", fromDate: "2026-06-09", fromLabel: "Yesterday" },
+    ],
     diary: { markdown: "### Today\n- Shipped it", source: "hub", draftedAt: null, editedAt: null },
   };
   let h = home([], { planner });
   assert.deepEqual(h.note.top.map((p) => p.id), ["p1", "p3", "p2"]);
-  assert.deepEqual(h.list.map((p) => [p.id, p.carried, p.from]), [["p4", false, null], ["c1", true, "Monday"]]);
+  assert.deepEqual(h.list.map((p) => [p.id, p.carried, p.from]), [
+    ["p4", false, null], ["c2", true, "Yesterday"], ["c3", true, "Yesterday"], ["c4", true, "Yesterday"], ["c1", true, "Monday"],
+  ]);
   assert.deepEqual([h.note.byAtlas, h.note.meetingsKnown, h.note.meetings.map((m) => m.title), h.note.diary], [true, true, ["Standup"], null]);
-  h = home([], { planner: { ...planner, evening: true, plan: { revision: 0, at: null, day: null } } });
-  assert.deepEqual([h.note.byAtlas, h.note.meetingsKnown, h.note.diary?.markdown], [false, false, "### Today\n- Shipped it"]);
+  assert.deepEqual(h.note.asks, planner.plan.day.asks, "one line each, with its link");
+  // Before Atlas plans the day, yesterday's leftovers lead, in yesterday's order.
+  h = home([], { planner: { ...planner, priorities: [], evening: true, plan: { revision: 0, at: null, day: null } } });
+  assert.deepEqual([h.note.top.map((p) => p.id), h.list.map((p) => p.id)], [["c2", "c3", "c4"], ["c1"]]);
+  assert.deepEqual([h.note.byAtlas, h.note.meetingsKnown, h.note.asks, h.note.diary?.markdown], [false, false, [], "### Today\n- Shipped it"]);
 });
