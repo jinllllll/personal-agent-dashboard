@@ -13,14 +13,16 @@
   const COLUMNS = [
     { id: "queued", label: "Queued", tone: "grey", empty: "Nothing scheduled in the next 24 hours" },
     { id: "working", label: "Working", tone: "blue", empty: "No agent is working right now" },
-    { id: "review", label: "Review", tone: "orange", empty: "Nothing waiting for review" },
+    { id: "review", label: "To review", tone: "orange", empty: "Nothing to review" },
     { id: "needs", label: "Needs you", tone: "purple", empty: "Nothing needs you" },
     { id: "done", label: "Done", tone: "green", empty: "Nothing finished in this range" },
   ];
   const COLUMN_LABEL = Object.fromEntries(COLUMNS.map((c) => [c.id, c.label]));
   const COLUMN_ORDER = { needs: 0, working: 1, review: 2, queued: 3, done: 4 };
-  const TONE = { needs: "purple", working: "blue", review: "orange", idle: "grey", done: "green", queued: "grey" };
-  const STATUS_LABEL = { needs: "Needs you", working: "Working", review: "Review", idle: "Idle", done: "Done", queued: "Queued" };
+  // UX's colour map: one state, one word and one tone on every page. Purple is only for what waits on you (Needs you),
+  // orange for results to review, red for failures, yellow (with an icon) for warnings; unread dots and flags are ink.
+  const TONE = { needs: "purple", working: "blue", review: "orange", idle: "grey", done: "green", queued: "grey", failed: "red", warning: "yellow" };
+  const STATUS_LABEL = { needs: "Needs you", working: "Working", review: "To review", idle: "Idle", done: "Done", queued: "Queued", failed: "Failed" };
   const NEED_LABEL = { question: "Question", elicitation: "Input request", plan: "Plan", permission: "Permission" };
   const TYPE_LABEL = { question: "Question", elicitation: "Input request", permission: "Permission", plan: "Plan", result: "Result", pr: "Pull request", error: "Error" };
   const BLOCKING = new Set(["question", "plan", "permission", "elicitation"]);
@@ -41,10 +43,10 @@
   ];
   // What the overview shows: agents you prompted today or this week, what you flagged, or everything in view.
   const SCOPES = [
-    { id: "today", label: "Today", sub: "you prompted today", empty: ["You haven't prompted an agent today", "Agents you message today, in Copilot or from here, show up in Today. Switch to This week or All to see the rest."] },
-    { id: "week", label: "This week", sub: "you prompted this week", empty: ["You haven't prompted an agent this week", "Agents you message show up here for 7 days. Switch to All to see everything in view."] },
-    { id: "flagged", label: "Flagged", sub: "flagged", empty: ["Nothing is flagged", "Flag an agent or a task with its flag button to keep it here, whenever you last touched it."] },
-    { id: "all", label: "All", sub: "in view", empty: ["No agents in view yet", "Projects, automations, workflows and sessions show up here as soon as they do something."] },
+    { id: "today", label: "Today", sub: "you prompted today", word: "today", empty: ["You haven't prompted an agent today", "Agents you message today, in Copilot or from here, show up in Today. Switch to This week or All to see the rest."] },
+    { id: "week", label: "This week", sub: "you prompted this week", word: "this week", empty: ["You haven't prompted an agent this week", "Agents you message show up here for 7 days. Switch to All to see everything in view."] },
+    { id: "flagged", label: "Flagged", sub: "flagged", word: "flagged", empty: ["Nothing is flagged", "Flag an agent or a task with its flag button to keep it here, whenever you last touched it."] },
+    { id: "all", label: "All", sub: "in view", word: "in view", empty: ["No agents in view yet", "Projects, automations, workflows and sessions show up here as soon as they do something."] },
   ];
 
   // ---------- DOM ----------
@@ -251,9 +253,52 @@
     const m = GHAPP_SESSION.exec(url);
     if (!m) return;
     e.preventDefault();
-    const opened = await act(e.currentTarget, () => api("POST", "/api/open-in-copilot", { session_id: m[1] }), "Opened in the Copilot app");
-    if (!opened) window.location.href = url;
+    if (!(await openThroughHub(m[1], e.currentTarget))) window.location.href = url;
   }
+
+  // ---------- the four atoms ----------
+  // Pages build their status words, rows, empty or health lines and Copilot links from these, so one state has one
+  // word and one tone everywhere (B1 converts the pages it touches; later batches the rest).
+
+  // 1. The status pill (statusPill above) and an item's pill: purple names a request (it waits on you), orange a
+  //    result to review, red a failure.
+  function itemPill(i) {
+    if (i.type === "error") return pill("red", "Failed");
+    if (BLOCKING.has(i.type)) return pill("purple", TYPE_LABEL[i.type] || "Needs you");
+    return pill("orange", i.type === "pr" ? "PR to review" : "To review");
+  }
+
+  // 2. The row: avatar, name and pill, one line of text, a time on the right. The whole row opens the session in
+  //    Copilot (Enter too); without a session it opens `fallback`, the hub's own page.
+  function itemRow({ agent, name, pill: tag = null, via = null, text = null, meta = null, sessionId, fallback = null, cls = "", extra = null, before = null }) {
+    const open = (e) => {
+      before?.();
+      openSession(e, sessionId, fallback);
+    };
+    return h("div", {
+      class: `hrow${cls ? ` ${cls}` : ""}`,
+      role: "button",
+      tabindex: "0",
+      title: sessionId ? "Open in Copilot" : "Open its page",
+      onclick: open,
+      onkeydown: (e) => e.target === e.currentTarget && onEnter(open)(e),
+    },
+    avatar(agent, "sm"),
+    h("div", { class: "hrow-body" },
+      h("div", { class: "hrow-top" }, h("span", { class: "hrow-name" }, name), tag, via ? h("span", { class: "hrow-via" }, via) : null),
+      text ? h("div", { class: "hrow-text" }, text) : null,
+      extra),
+    h("div", { class: "hrow-meta" }, meta),
+    icon("external", "hrow-go"));
+  }
+
+  // 3. The empty or health line: a flat icon and one line, with an optional action.
+  function infoLine(text, { ic = "checks", tone = "green", action = null, cls = "" } = {}) {
+    return h("div", { class: `info-line t-${tone}${cls ? ` ${cls}` : ""}` }, icon(ic), h("span", { class: "grow" }, text), action);
+  }
+
+  // 4. The Copilot link: a click opens the session in the Copilot app, where you act, and reads its result (it leaves
+  //    To review, and the toast's Undo puts it back). "Details" (detailsLink) is the sibling link to the hub's page.
   function openInCopilot(sessionId, cls = "btn ghost", label = "Open in Copilot") {
     if (!sessionId) return null;
     const url = `ghapp://sessions/${enc(sessionId)}`;
@@ -269,6 +314,17 @@
     }, icon("external"), label);
   }
   const SESSION_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+  async function openThroughHub(sessionId, btn = null) {
+    const res = await act(btn, () => api("POST", "/api/open-in-copilot", { session_id: sessionId }));
+    if (!res) return false;
+    if (res.read) {
+      toast("Opened in the Copilot app. Its result left To review.", "ok", {
+        label: "Undo",
+        run: () => act(null, () => api("POST", `/api/tasks/${enc(res.read)}/review`, { action: "reopen" }), "Back in To review"),
+      });
+    } else toast("Opened in the Copilot app");
+    return true;
+  }
   /**
    * One click into the Copilot app: opens the session through the hub. Without a session, or when the hub can't open
    * it, the hub's own page opens instead (an app canvas blocks ghapp:// links, so following one wouldn't help).
@@ -276,9 +332,7 @@
   async function openSession(e, sessionId, fallback) {
     e?.preventDefault();
     e?.stopPropagation();
-    if (sessionId && SESSION_UUID.test(sessionId)) {
-      if (await act(null, () => api("POST", "/api/open-in-copilot", { session_id: sessionId }), "Opened in the Copilot app")) return true;
-    }
+    if (sessionId && SESSION_UUID.test(sessionId) && (await openThroughHub(sessionId))) return true;
     if (fallback) go(fallback);
     return false;
   }
@@ -424,6 +478,7 @@
 
   const orchName = () => S?.settings?.orchestrator_name || S?.orchestrator?.name || "Atlas";
   const isBlocking = (i) => BLOCKING.has(i.type);
+  const needsText = (n) => `${n} need${n === 1 ? "s" : ""} you`;
   const isSent = (id) => Date.now() - (sent.get(id) || 0) < 120_000;
   const theme = () => localStorage.getItem("agenthub.theme") || "light";
   function effectiveTheme() {
@@ -474,11 +529,19 @@
     return data;
   }
 
-  function toast(text, tone = "ok") {
-    const el = h("div", { class: `toast toast-${tone}`, role: "status" }, text);
+  function toast(text, tone = "ok", action = null) {
+    const el = h("div", { class: `toast toast-${tone}`, role: "status" }, h("span", {}, text),
+      action ? h("button", {
+        class: "toast-act",
+        onclick: () => {
+          el.remove();
+          action.run();
+        },
+      }, action.label) : null);
     toastBox.append(el);
-    setTimeout(() => el.classList.add("out"), tone === "error" ? 6000 : 3500);
-    setTimeout(() => el.remove(), tone === "error" ? 6500 : 4000);
+    const life = action ? 8000 : tone === "error" ? 6000 : 3500;
+    setTimeout(() => el.classList.add("out"), life);
+    setTimeout(() => el.remove(), life + 500);
   }
 
   /** Runs a user action: disables its button meanwhile and reports success or the hub's error. */
@@ -739,10 +802,10 @@
 
   // ---------- scope and flags ----------
 
-  /** The overview's current scope: its agents, pipeline cards, and the needs-you items it leaves out. */
+  /** The overview's current scope: its agents, pipeline cards, its share of Needs you and To review, and what it leaves out. */
   function scopeNow() {
     const s = S.model.scopes?.[ui.scope] || S.model.scopes?.all;
-    return { agents: new Set(s?.agents || []), tasks: new Set(s?.tasks || []), moreNeeds: s?.moreNeeds || 0 };
+    return { agents: new Set(s?.agents || []), tasks: new Set(s?.tasks || []), needs: s?.needs ?? 0, review: s?.review ?? 0, moreNeeds: s?.moreNeeds || 0 };
   }
   function setScope(id) {
     ui.scope = id;
@@ -781,11 +844,13 @@
     const page = ui.route.page;
     const c = S.model.counts;
     const P = S.planner;
-    const badge = c.needs ? h("span", { class: "badge t-purple", title: `${c.needs} need you` }, c.needs)
-      : c.review ? h("span", { class: "badge t-orange", title: `${c.review} to review` }, c.review) : null;
-    // Today asks for attention when it's time to plan or wrap up, a nudge is unread, or a priority's agent needs you.
+    // The review queue's badge: purple when something needs you, else orange for results to review; its label has both.
+    const both = `${needsText(c.needs)} · ${c.review} to review`;
+    const badge = c.needs ? h("span", { class: "badge t-purple", title: both }, c.needs)
+      : c.review ? h("span", { class: "badge t-orange", title: both }, c.review) : null;
+    // Today's dot: purple when a priority's agent needs you; ink when it's time to plan or wrap up, or a nudge is unread.
     const todayDot = P && (P.attention || P.nudges.unread || P.counts.needs)
-      ? h("i", { class: `rail-dot ${P.counts.needs ? "t-purple" : "t-orange"}` }) : null;
+      ? h("i", { class: `rail-dot ${P.counts.needs ? "t-purple" : "t-ink"}` }) : null;
     const item = (id, ic, label, extra, href = `#/${id}`, on = page === id) => h("a", {
       class: `rail-item${on ? " on" : ""}`,
       href,
@@ -797,7 +862,7 @@
       h("div", { class: "rail-items" },
         item("today", "sun", "Today", todayDot, "#/", page === "today" || page === "week"),
         item("team", "grid", "Your AI team", null, "#/team", page === "overview" || page === "agent"),
-        item("review", "review", "Review queue", badge),
+        item("review", "review", `Review queue: ${both}`, badge),
         item("schedule", "calendar", "Schedule"),
         item("usage", "usage", "Usage"),
         item("settings", "settings", "Settings"),
@@ -827,16 +892,16 @@
 
   function header() {
     const [crumbs, title] = titles();
-    const needs = S.model.counts.needs;
-    const nudges = S.planner?.nudges?.unread || 0;
-    const label = needs ? `${needs} need you` : nudges ? `${plural(nudges, "new nudge")}` : "Nothing needs you";
+    const { needs, review } = S.model.counts;
+    // The bell's dot means only what waits on you. Results to review and nudges are listed inside, quietly.
+    const label = needs ? needsText(needs) : "Nothing needs you";
     return h("header", { class: "head" },
       h("div", { class: "head-l" }, h("div", { class: "crumbs" }, crumbs), h("h1", { class: "title" }, title)),
       h("div", { class: "head-r" },
         h("button", { class: "ask", onclick: () => openPalette() }, icon("sparkle", "spark"),
           h("span", { class: "ask-text" }, `Ask ${orchName()} anything…`), h("kbd", {}, IS_MAC ? "⌘K" : "Ctrl K")),
-        h("button", { class: "icon-btn bell", title: label, "aria-label": `Needs you and nudges: ${label}`, onclick: toggleBell },
-          icon("bell"), needs || nudges ? h("i", { class: "bell-dot" }) : null)));
+        h("button", { class: "icon-btn bell", title: `${label} · ${review} to review`, "aria-label": `${label}. ${review} to review.`, onclick: toggleBell },
+          icon("bell"), needs ? h("i", { class: "bell-dot" }) : null)));
   }
 
   function banners() {
@@ -932,7 +997,14 @@
     by.needs.sort((a, b) => ms(a.needs[0]?.since) - ms(b.needs[0]?.since));
     by.done.sort((a, b) => ms(b.doneAt) - ms(a.doneAt));
     const count = COLUMNS.reduce((n, c) => n + by[c.id].length, 0);
-    const needs = by.needs.length;
+    // The scope's share of the two totals every page shows, saying which is which when they differ.
+    const all = S.model.counts;
+    const scoped = (n, total) => (n === total ? `${total}` : `${n} ${scope.word} · ${total} in all`);
+    // A result to review can sit on a card that's in another column (a Project that also waits on you): it still
+    // counts under To review, with a line saying where it is.
+    const onBoard = new Set(COLUMNS.flatMap((c) => by[c.id].map((t) => t.id)));
+    const inReview = new Set(by.review.map((t) => t.id));
+    const elsewhere = S.model.review.items.filter((i) => !isBlocking(i) && onBoard.has(i.cardId) && !inReview.has(i.cardId));
     const agentSelect = h("label", { class: "chip" }, icon("people"),
       h("select", {
         class: "chip-select",
@@ -946,19 +1018,24 @@
     return h("section", { class: "panel pipeline" },
       h("div", { class: "panel-head" },
         h("div", {}, h("h2", { class: "panel-title" }, "Task pipeline"),
-          h("div", { class: "sub" }, `${plural(count, "task")} ${scope.sub} · ${needs} need${needs === 1 ? "s" : ""} you`)),
+          h("div", { class: "sub" }, `${plural(count, "task")} ${scope.sub} · Needs you ${scoped(sc.needs, all.needs)} · To review ${scoped(sc.review, all.review)}`)),
         h("div", { class: "row gap" }, agentSelect,
           h("button", { class: "btn primary", onclick: () => openNewTask(ui.agent === "all" ? null : ui.agent) }, icon("plus"), "New task"))),
-      h("div", { class: "kanban" }, COLUMNS.map((c) => column(c, by[c.id]))));
+      h("div", { class: "kanban" }, COLUMNS.map((c) => column(c, by[c.id], c.id === "review" ? elsewhere : []))));
   }
 
-  function column(col, list) {
+  function column(col, list, elsewhere = []) {
     const shown = list.slice(0, 40);
+    // Needs you counts requests (a card can hold more than one), like every other page; the rest count cards.
+    const n = col.id === "needs" ? list.reduce((x, t) => x + (t.needs?.length || 0), 0) : list.length + elsewhere.length;
+    const where = elsewhere.length ? h("a", { class: "kmore", href: "#/review", title: "Open them in the review queue" },
+      `+${plural(elsewhere.length, "result")} on ${elsewhere.length === 1 ? "a card" : "cards"} in another column`) : null;
     return h("div", { class: `kcol k-${col.id}` },
-      h("div", { class: "kcol-head" }, h("i", { class: `pdot t-${col.tone}` }), h("span", {}, col.label), h("span", { class: "kcount" }, list.length)),
+      h("div", { class: "kcol-head" }, h("i", { class: `pdot t-${col.tone}` }), h("span", {}, col.label), h("span", { class: "kcount" }, n)),
       h("div", { class: "kcol-body", "data-scroll": `col:${col.id}` },
-        shown.length ? shown.map(taskCard) : h("div", { class: "kempty" }, col.empty),
-        list.length > shown.length ? h("div", { class: "kempty" }, `+${list.length - shown.length} more`) : null));
+        shown.length ? shown.map(taskCard) : elsewhere.length ? null : h("div", { class: "kempty" }, col.empty),
+        list.length > shown.length ? h("div", { class: "kempty" }, `+${list.length - shown.length} more`) : null,
+        where));
   }
 
   function taskCard(t) {
@@ -969,10 +1046,12 @@
     let right;
     if (t.column === "queued") right = t.startsAt ? `Starts ${timeLabel(t.startsAt)}` : "Requested";
     else if (t.column === "working") right = t.progressPct != null ? h("b", {}, `${t.progressPct}%`) : null;
-    else if (t.column === "review") right = `Ready ${agoText(t.readyAt)}`;
+    else if (t.column === "review") right = h("span", { title: `To review since ${timeLabel(t.readyAt)}` }, agoText(t.readyAt));
     else if (t.column === "needs") right = stopped ? h("span", { class: "tc-stopped", title: "Its session isn't running any more" }, icon("stop"), `Not running · ${ago(need?.since)}`)
-      : `${NEED_LABEL[need?.kind] || "Needs you"} · ${ago(need?.since)}`;
-    else right = h("span", { class: "done-at" }, icon("check"), timeLabel(t.doneAt));
+      : `${NEED_LABEL[need?.kind] || "Needs you"}${t.needs.length > 1 ? ` +${t.needs.length - 1}` : ""} · ${ago(need?.since)}`;
+    // A result that aged out of To review unopened says so, instead of a check that looks handled.
+    else if (t.reviewed?.unread) right = h("span", { class: "done-at unread", title: "It left To review after the cutoff without being opened" }, "Not opened");
+    else right = h("span", { class: "done-at", title: t.reviewed?.resolution || null }, icon("check"), timeLabel(t.doneAt));
     const line = project ? t.oneLiner : t.column === "needs" ? need?.text : t.column === "working" || t.column === "queued" ? t.oneLiner : null;
     // A Project's card names the sub-session it's about, where other cards name their agent.
     const meta = project
@@ -1359,11 +1438,15 @@
   }
 
   function reviewList(r, items, tab, sel) {
-    const blockingCount = r.items.filter(isBlocking).length;
+    const { needs, review } = S.model.counts;
+    const asks = items.filter(isBlocking);
+    const results = items.filter((i) => !isBlocking(i));
+    // The queue isn't scoped: its two groups are the totals every page shows.
+    const group = (title, list) => (list.length ? [h("div", { class: "label rq-group" }, `${title} · ${list.length}`), list.map((i) => reviewRow(i, sel))] : null);
     return h("section", { class: "card col rq" },
       h("div", { class: "rq-head" },
-        h("div", {}, h("h2", { class: "col-title" }, "Waiting for review"),
-          h("div", { class: "sub" }, r.items.length ? `${plural(r.items.length, "item")} · oldest ${ago(r.oldestAt)}${blockingCount ? ` · ${blockingCount} blocking` : ""}` : "All clear")),
+        h("div", {}, h("h2", { class: "col-title" }, "Waiting for you"),
+          h("div", { class: "sub" }, r.items.length ? `${needsText(needs)} · ${review} to review · oldest ${ago(r.oldestAt)}` : "All clear")),
         h("button", { class: "round-btn", title: "Mark every result and PR reviewed", "aria-label": "Mark all reviewed", onclick: (e) => markAll(e.currentTarget) }, icon("checks"))),
       h("div", { class: "tabs" }, REVIEW_TABS.map((x) => {
         const n = x.types ? r.items.filter((i) => x.types.includes(i.type)).length : r.items.length;
@@ -1377,7 +1460,8 @@
         }, x.label, h("span", { class: "tab-n" }, n));
       })),
       h("div", { class: "rq-items", "data-scroll": "rq-items" },
-        items.length ? items.map((i) => reviewRow(i, sel)) : h("div", { class: "kempty" }, tab.id === "all" ? "Nothing is waiting for you." : "Nothing here.")),
+        items.length ? [group("Needs you", asks), group("To review", results)]
+          : infoLine(tab.id === "all" ? "Nothing is waiting for you." : "Nothing here.", { cls: "rq-empty" })),
       reviewedToday(r),
       r.paceClearAt ? h("div", { class: "pace" }, h("span", { class: "note-ic" }, icon("sparkle")), `At this pace the queue is clear by ${clockOnly(r.paceClearAt)}.`) : null);
   }
@@ -1393,24 +1477,28 @@
       isSent(i.id) ? pill("blue", "Sent") : h("span", { class: "rq-age" }, ago(i.since)));
   }
 
+  // Answers and reads from today. A result read here (opened, marked, replied to) can go back to To review.
   function reviewedToday(r) {
     if (!r.reviewedToday.length) return null;
+    const RESULT_KINDS = new Set(["handoff", "task_complete", "message", "error", "result", "pr"]);
     return h("div", { class: "rq-done", "data-scroll": "rq-done" },
       h("div", { class: "label" }, `Reviewed today · ${r.reviewedToday.length}`),
-      r.reviewedToday.slice(0, 12).map((x) => h("div", { class: "rq-done-row" }, avatar(D.agents.get(x.agentKey), "xs"),
-        h("div", { class: "rq-body" }, h("div", { class: "rq-title small" }, x.title), h("div", { class: "rq-sub" }, `${x.resolution} · ${clockOnly(x.at)}`)),
-        h("span", { class: "ok" }, icon("check")))));
+      r.reviewedToday.slice(0, 12).map((x) => {
+        const t = D.tasks.get(x.taskId);
+        const reopen = RESULT_KINDS.has(x.kind) && t?.column === "done" ? h("button", {
+          class: "link-btn",
+          title: "Put it back in To review",
+          onclick: (e) => act(e.currentTarget, () => api("POST", `/api/tasks/${enc(x.taskId)}/review`, { action: "reopen" }), "Back in To review"),
+        }, icon("undo"), "Reopen") : null;
+        return h("div", { class: "rq-done-row" }, avatar(D.agents.get(x.agentKey), "xs"),
+          h("div", { class: "rq-body" }, h("div", { class: "rq-title small" }, x.title), h("div", { class: "rq-sub" }, `${x.resolution} · ${clockOnly(x.at)}`, reopen)),
+          h("span", { class: "ok" }, icon("check")));
+      }));
   }
 
   function markAll(btn) {
     if (!window.confirm("Mark every waiting result and pull request as reviewed? Questions and plans stay in the queue.")) return;
     act(btn, () => api("POST", "/api/review/mark-all", {}), (res) => `Marked ${plural(res.count || 0, "item")} reviewed`);
-  }
-
-  function typePill(i) {
-    if (i.type === "error") return pill("red", "Failed");
-    if (isBlocking(i)) return pill("purple", TYPE_LABEL[i.type]);
-    return pill("orange", "Needs review");
   }
 
   function reviewDetail(i) {
@@ -1428,7 +1516,7 @@
     const head = h("div", { class: "rd-head" }, avatar(a, "md"),
       h("div", { class: "rd-titles" }, h("h2", { class: "col-title" }, i.title),
         h("div", { class: "sub" }, `${asked ? "From" : "Written by"} ${i.sub ? `a sub-session of ${a?.name || "a Project"}` : a?.name || "an agent"} · ${asked ? "asked" : "ready"} ${agoText(i.since)}`)),
-      typePill(i),
+      itemPill(i),
       // Flags the pipeline card this item belongs to (a Project's card for its sub-sessions).
       flagTask(i.cardId || i.taskId, i.flagged, D.tasks.get(i.cardId)?.title || i.title, "round-btn flag-round"),
       h("a", { class: "round-btn", href: agentHref(i.agentKey, i.taskId), title: "Open the task on its agent page", "aria-label": "Open task" }, icon("forward")),
@@ -2864,12 +2952,11 @@
   }
 
   // ---------- page: the one-page home ----------
-  // What needs you, who's working and what got done today, under Atlas's morning note: an extra page next to the full
-  // dashboard. Every row opens the agent in the Copilot app, where you do the talking; the hub sends nothing from
-  // here. The model is hub/home.mjs.
+  // What needs you, what's to review, who's working and what got done today, under Atlas's morning note: an extra page
+  // next to the full dashboard. Every row opens the agent in the Copilot app, where you do the talking; the hub sends
+  // nothing from here. The model is hub/home.mjs; its section counts are the totals every page shows.
 
   const RESULTS_SHOWN = 5;
-  const TYPE_TONE = { question: "purple", elicitation: "purple", plan: "purple", permission: "purple", result: "orange", pr: "green", error: "red" };
 
   function homeHeader() {
     const P = S.planner;
@@ -2890,28 +2977,18 @@
     return h("div", { class: "home" },
       homeNote(H.note),
       H.overdue.length ? homeOverdue(H.overdue) : null,
-      homeNeeds(H.needs, H.olderResults || 0),
+      homeNeeds(H.needs, H.totals?.needs ?? 0),
+      homeToReview(H.toReview || [], H.totals?.review ?? 0, H.olderResults || 0),
       homeWorking(H.working, H.workingEarlier),
       homeDone(H.done),
       homeDiary(H.note?.diary),
       homeList(H.list));
   }
 
-  // A whole-row click target (Enter works too) that opens the agent in Copilot.
-  function homeRow(cls, open, ...kids) {
-    return h("div", {
-      class: `hrow${cls ? ` ${cls}` : ""}`,
-      role: "button",
-      tabindex: "0",
-      title: "Open in Copilot",
-      onclick: open,
-      onkeydown: (e) => e.target === e.currentTarget && onEnter(open)(e),
-    }, kids, icon("external", "hrow-go"));
-  }
   function homeSection(title, count, empty, ...body) {
     return h("section", { class: "card pad home-sec" },
       h("div", { class: "home-sec-head" }, h("h2", { class: "panel-title" }, title), count ? h("span", { class: "kcount" }, count) : null),
-      empty ? h("p", { class: "muted small home-empty" }, empty) : null,
+      empty ? infoLine(empty, { cls: "home-empty" }) : null,
       body);
   }
   // A <details> that stays open or closed across re-renders.
@@ -2966,35 +3043,40 @@
       h("div", { class: "home-warn-body" }, list.map(overdueRow)));
   }
 
-  function homeNeeds(rows, older) {
-    const blocking = rows.filter((r) => r.blocking);
-    const results = rows.filter((r) => !r.blocking);
-    const shown = ui.homeMore ? results : results.slice(0, RESULTS_SHOWN);
-    const more = results.length - shown.length;
+  // Needs you: questions, plans, forms and permissions from any day, one row per card (a Project is one row).
+  function homeNeeds(rows, total) {
+    return homeSection("Needs you", total, rows.length ? null : "Nothing needs you.",
+      rows.map((r) => itemRow({
+        agent: r.agent,
+        name: r.name,
+        pill: itemPill(r),
+        via: r.via ? `in ${r.via}` : null,
+        text: `${r.stopped ? "Not running · " : ""}${r.text}`,
+        meta: [h("span", { title: timeLabel(r.since) }, ago(r.since)),
+          r.more ? h("span", { class: "hrow-more", title: `${plural(r.more, "more request")} waiting here` }, `+${r.more}`) : null],
+        sessionId: r.sessionId,
+        cls: "blocking",
+      })));
+  }
+
+  // To review: results and PRs from the last 48 hours, newest first. The older ones are counted and stay in the queue.
+  function homeToReview(rows, total, older) {
+    const shown = ui.homeMore ? rows : rows.slice(0, RESULTS_SHOWN);
+    const more = rows.length - shown.length;
     const toggle = (on) => () => {
       ui.homeMore = on;
       rerender();
     };
-    return homeSection("Needs you", rows.length, rows.length ? null : "Nothing is waiting on you.",
-      blocking.map(needRow), shown.map(needRow),
+    return homeSection("To review", total, total ? null : "Nothing to review.",
+      shown.map((r) => itemRow({ agent: r.agent, name: r.name, pill: itemPill(r), text: r.text, meta: h("span", { title: timeLabel(r.since) }, ago(r.since)), sessionId: r.sessionId })),
       more > 0 ? h("button", { class: "home-more", onclick: toggle(true) }, `Show ${plural(more, "more result")}`)
-        : ui.homeMore && results.length > RESULTS_SHOWN ? h("button", { class: "home-more", onclick: toggle(false) }, "Show fewer") : null,
-      // Results and PRs wait here for 48 hours; questions, plans and permissions until they're answered.
-      older ? h("a", { class: "home-older", href: "#/review" }, `${plural(older, "result")} older than 48 hours ${older === 1 ? "is" : "are"} in the Review queue`) : null);
-  }
-  function needRow(r) {
-    // Opening a result counts as reading it: it moves to Done today.
-    const open = async (e) => {
-      if (await openSession(e, r.sessionId) && r.resultTaskId) act(null, () => api("POST", `/api/tasks/${enc(r.resultTaskId)}/review`, { action: "opened" }));
-    };
-    return homeRow(r.blocking ? "blocking" : null, open,
-      avatar(r.agent, "sm"),
-      h("div", { class: "hrow-body" },
-        h("div", { class: "hrow-top" }, h("span", { class: "hrow-name" }, r.name), pill(TYPE_TONE[r.type] || "grey", TYPE_LABEL[r.type] || r.type),
-          r.via ? h("span", { class: "hrow-via" }, `in ${r.via}`) : null),
-        h("div", { class: "hrow-text" }, r.text)),
-      h("div", { class: "hrow-meta" }, h("span", { title: timeLabel(r.since) }, ago(r.since)),
-        r.more ? h("span", { class: "hrow-more", title: `${plural(r.more, "more item")} waiting here` }, `+${r.more}`) : null));
+        : ui.homeMore && rows.length > RESULTS_SHOWN ? h("button", { class: "home-more", onclick: toggle(false) }, "Show fewer") : null,
+      older ? infoLine(`${plural(older, "result")} older than 48 hours ${older === 1 ? "is" : "are"} in the Review queue`, {
+        ic: "inbox",
+        tone: "grey",
+        cls: "home-older",
+        action: h("a", { class: "link-btn", href: "#/review" }, "Open", icon("forward")),
+      }) : null);
   }
 
   function homeWorking(rows, earlier = []) {
@@ -3012,10 +3094,7 @@
     const when = r.stopped ? h("span", { class: "hrow-quiet", title: "The Copilot app says it isn't running" }, "Not running")
       : r.quiet ? h("span", { class: "hrow-quiet", title: "No activity for a while: it may be stuck, or running a long command" }, `Quiet · ${ago(r.lastAt)}`)
       : h("span", { title: timeLabel(r.lastAt) }, agoText(r.lastAt) || "just now");
-    return homeRow(r.quiet || r.stopped ? "quiet" : null, (e) => openSession(e, r.sessionId),
-      avatar(r.agent, "sm"),
-      h("div", { class: "hrow-body" }, h("div", { class: "hrow-top" }, h("span", { class: "hrow-name" }, r.name)), h("div", { class: "hrow-text" }, r.line)),
-      h("div", { class: "hrow-meta" }, when));
+    return itemRow({ agent: r.agent, name: r.name, text: r.line, meta: when, sessionId: r.sessionId, cls: r.quiet || r.stopped ? "quiet" : "" });
   }
 
   function homeDone(rows) {
@@ -3023,15 +3102,17 @@
     return homeFold("card pad home-sec home-done", "homeDone",
       h("div", { class: "home-sec-head" }, h("h2", { class: "panel-title" }, "Done today"), rows.length ? h("span", { class: "kcount" }, rows.length) : null,
         prs ? h("span", { class: "sub" }, plural(prs, "PR")) : null),
-      rows.length ? rows.map((r) => homeRow(null, (e) => openSession(e, r.sessionId),
-        avatar(r.agent, "sm"),
-        h("div", { class: "hrow-body" },
-          h("div", { class: "hrow-top" }, h("span", { class: "hrow-name" }, r.name), r.title && r.title !== r.name ? h("span", { class: "hrow-via" }, r.title) : null,
-            r.failed ? pill("red", "Failed") : null),
-          r.text ? h("div", { class: "hrow-text" }, r.text) : null,
-          r.prs.length ? h("div", { class: "hrow-prs" }, r.prs.map(prLink)) : null),
-        h("div", { class: "hrow-meta" }, h("span", {}, clockOnly(r.at)))))
-        : h("p", { class: "muted small home-empty" }, "Nothing you prompted today has finished yet. A result moves here once you've opened it."));
+      rows.length ? rows.map((r) => itemRow({
+        agent: r.agent,
+        name: r.name,
+        via: r.title && r.title !== r.name ? r.title : null,
+        pill: r.failed ? pill("red", "Failed") : null,
+        text: r.text,
+        extra: r.prs.length ? h("div", { class: "hrow-prs" }, r.prs.map(prLink)) : null,
+        meta: clockOnly(r.at),
+        sessionId: r.sessionId,
+      }))
+        : infoLine("Nothing you prompted today has finished yet. A result moves here once you've opened it or replied.", { cls: "home-empty" }));
   }
 
   function homeList(items) {
@@ -3371,23 +3452,31 @@
   }
   function paintBell() {
     if (!bell.close || !S) return;
-    const items = S.model.review.items.filter(isBlocking);
+    const { needs, review } = S.model.counts;
+    const items = S.model.review.items;
+    const asks = items.filter(isBlocking);
+    const results = items.filter((i) => !isBlocking(i)).slice(0, 5);
     const nudges = S.planner?.nudges?.recent || [];
+    const row = (i) => itemRow({
+      agent: D.agents.get(i.agentKey),
+      name: i.title,
+      pill: itemPill(i),
+      via: i.sub ? "in a sub-session" : null,
+      text: `${i.stopped ? "Not running · " : ""}${cut(i.text, 140)}`,
+      meta: ago(i.since),
+      sessionId: i.sessionId,
+      fallback: reviewHref(i.id),
+      before: closeBell,
+    });
+    const more = (n, what) => (n > 0 ? h("a", { class: "pop-more", href: "#/review", onclick: () => closeBell() }, `${n} more ${what} in the review queue`) : null);
     bell.pop.replaceChildren(
-      h("div", { class: "pop-head" }, h("b", {}, "Needs you"), h("span", { class: "muted small" }, items.length ? plural(items.length, "item") : "")),
-      items.length ? h("div", { class: "pop-list" }, items.slice(0, 8).map((i) => h("a", {
-        class: "pop-item",
-        href: reviewHref(i.id),
-        title: "Open in Copilot",
-        onclick: (e) => {
-          closeBell();
-          openSession(e, i.sessionId, reviewHref(i.id));
-        },
-      },
-        avatar(D.agents.get(i.agentKey), "sm"),
-        h("div", { class: "rq-body" }, h("div", { class: "rq-title" }, i.title), h("div", { class: "pop-text" }, `${i.sub ? `Sub-session ${String(TYPE_LABEL[i.type]).toLowerCase()}` : TYPE_LABEL[i.type]}${i.stopped ? " · not running" : ""}: ${cut(i.text, 140)}`)),
-        h("span", { class: "rq-age" }, ago(i.since)))))
-        : h("div", { class: "pop-empty" }, icon("checks"), h("span", {}, "Nothing needs you right now.")),
+      // Only Needs you lights the bell. Results to review and nudges follow, quietly.
+      h("div", { class: "pop-head" }, h("b", {}, "Needs you"), h("span", { class: "muted small" }, needs ? needsText(needs) : "")),
+      asks.length ? h("div", { class: "pop-list" }, asks.slice(0, 8).map(row), more(asks.length - 8, "requests"))
+        : infoLine("Nothing needs you right now.", { cls: "pop-empty" }),
+      results.length ? h("div", { class: "pop-sec" },
+        h("div", { class: "pop-head" }, h("b", {}, "To review"), h("span", { class: "muted small" }, `${review} in all`)),
+        h("div", { class: "pop-list" }, results.map(row), more(review - results.length, "results"))) : null,
       nudges.length ? h("div", { class: "pop-sec" },
         h("div", { class: "pop-head" }, h("b", {}, "Nudges today"), S.planner.muted ? h("span", { class: "muted small" }, "muted") : null),
         h("div", { class: "pop-list" }, nudges.slice(0, 4).map((n) => {

@@ -16,6 +16,8 @@ export const AGENT_ICONS = [
 ];
 export const AGENT_COLORS = ["green", "purple", "orange", "slate", "blue", "yellow", "pink", "teal", "red", "indigo"];
 const KIND_ICON = { project: "briefcase", automation: "clock", workflow: "repeat", other: "chat", curated: "sparkle" };
+// What waits on the user: questions, plans, permissions and forms (elicitations). Results are To review.
+export const BLOCKING = new Set(["question", "plan", "permission", "elicitation"]);
 const STATUS_RANK = { needs: 0, working: 1, review: 2, idle: 3 };
 const DAY_MS = 24 * 3600_000;
 const QUEUE_AHEAD_MS = 24 * 3600_000;
@@ -247,9 +249,11 @@ function defaultDescription(agent, counts) {
  */
 export function buildModel({ views: allViews, app, overlay = null, overrides = {}, outbox = [], reviews = [], settings = {}, now = Date.now(), cutoffMs = 3 * DAY_MS }) {
   const curatorId = settings.curatorSessionId || null;
+  // A session that waits on the user is never left out (see "nothing that waits on the user is out of sight" below).
+  const waits = (v) => v.state === "needs_input" && v.waiting?.length > 0;
   // The planner's wake-up runs are plumbing, so their sessions are left out of everything (see atlasWakeUps).
   const wake = atlasWakeUps(app, settings.plannerSessionId || curatorId);
-  const views = wake.sessionIds.size ? allViews.filter((v) => !wake.sessionIds.has(v.id)) : allViews;
+  const views = wake.sessionIds.size ? allViews.filter((v) => !wake.sessionIds.has(v.id) || waits(v)) : allViews;
   const byId = new Map(views.map((v) => [v.id, v]));
   const nowIso = new Date(now).toISOString();
   const today = dayKey(nowIso);
@@ -357,15 +361,21 @@ export function buildModel({ views: allViews, app, overlay = null, overrides = {
   }
 
   const sessionAgent = new Map();
+  // Sessions the model would leave out but keeps while they wait on the user: nothing that waits on the user is out of
+  // sight. They join "Other sessions" until they're answered.
+  const keptWaiting = [];
   for (const v of views) {
-    if (v.id === curatorId) continue;
-    if (v.type === "general_chat" && !coordinators.has(v.id)) continue;
-    let key = assigned.get(v.id) ?? null;
+    // Atlas's own session, and a chat that no Project coordinates (the app creates many Project sub-sessions as chats,
+    // and those belong to their Project), aren't agents' work. A wake-up run isn't either (see above).
+    const outside = v.id === curatorId || wake.sessionIds.has(v.id) || (v.type === "general_chat" && !projectKeyOf(v.id));
+    if (outside && !waits(v)) continue;
+    let key = outside ? "other" : assigned.get(v.id) ?? null;
     if (key && key !== "other" && !agents.has(key)) key = null;
     if (!key) {
       const run = runOfSession.get(v.id);
       key = projectKeyOf(v.id) || automationAgentOf.get(v.id) || (run && agents.has(`workflow:${run.workflowId}`) ? `workflow:${run.workflowId}` : null) || "other";
     }
+    if (outside) keptWaiting.push(v.id);
     if (key === "other") addAgent("other", { kind: "other", baseName: "Other sessions" });
     sessionAgent.set(v.id, key);
     agents.get(key).sessionIds.push(v.id);
@@ -403,13 +413,25 @@ export function buildModel({ views: allViews, app, overlay = null, overrides = {
     }));
     const result = resultOf(v, app, run);
     const superseded = !!run && ms(latestRunStart.get(run.workflowId)) > ms(run.startedAt);
-    const replied = !!result && ms(v.lastUser?.at) > ms(result.at);
+    // A result is read once it's opened from the hub or marked reviewed (both overrides), once the user types to the
+    // session after it (promptedAt: their own words, never an agent's, a run's or the app's message), or once the
+    // session's own PR merges or closes. Reopen undoes all of these for this result.
+    const reopenedAt = tov.reopenedAt && result && ms(tov.reopenedAt) >= ms(result.at) ? tov.reopenedAt : null;
     const reviewedAt = tov.reviewedAt && result && ms(tov.reviewedAt) >= ms(result.at) ? tov.reviewedAt : null;
+    const typedAt = prompted.get(v.id) ?? null;
+    const replied = !!result && ms(typedAt) > Math.max(ms(result.at), ms(reopenedAt));
+    const ownPr = result && !reopenedAt ? app.prs?.get?.(v.id) : null;
+    const prEnded = ownPr && /^(merged|closed)$/i.test(ownPr.state || "") ? String(ownPr.state).toLowerCase() : null;
+    const read = reviewedAt ? { at: reviewedAt, resolution: tov.resolution || "Reviewed" }
+      : replied ? { at: typedAt, resolution: "Replied in Copilot" }
+      : prEnded ? { at: null, resolution: prEnded === "merged" ? "PR merged" : "PR closed" }
+      : superseded ? { at: null, resolution: "Superseded by a newer run" }
+      : null;
 
     let column;
     if (needs.length && v.state !== "offline") column = "needs";
     else if (v.state === "working") column = "working";
-    else if (result && !reviewedAt && !replied && !superseded && recent(result.at)) column = "review";
+    else if (result && !read && recent(result.at)) column = "review";
     else column = "done";
     const lastAt = latestIso(v.lastEventAt, result?.at);
     // A flagged session (or the coordinator of a flagged Project card) stays in view however long it's been quiet.
@@ -436,10 +458,11 @@ export function buildModel({ views: allViews, app, overlay = null, overrides = {
       startedAt: taskStart(v),
       lastEventAt: lastAt,
       readyAt: column === "review" ? result.at : null,
-      doneAt: column === "done" ? reviewedAt || (replied ? v.lastUser.at : null) || result?.at || v.lastEventAt : null,
+      doneAt: column === "done" ? read?.at || result?.at || v.lastEventAt : null,
       needs,
       result: result ? { kind: result.kind, preview: cut(plain(result.text), 280), at: result.at, prs: result.prs, failed: result.failed } : null,
-      reviewed: reviewedAt ? { at: reviewedAt, resolution: tov.resolution || "Reviewed" } : replied ? { at: v.lastUser.at, resolution: "Replied in Copilot" } : superseded ? { at: null, resolution: "Superseded by a newer run" } : null,
+      // How its result left To review. One that aged out unread says so instead of looking handled.
+      reviewed: read ?? (result && column === "done" ? { at: null, resolution: "Not opened", unread: true } : null),
       // The pipeline card that shows this task: itself, or its Project's card (set below).
       cardId: v.id,
       promptedAt: prompted.get(v.id) ?? null,
@@ -516,22 +539,28 @@ export function buildModel({ views: allViews, app, overlay = null, overrides = {
     const own = tasks.filter((t) => t.agentKey === agent.key && t.kind === "session");
     for (const t of own) t.cardId = cardId;
     const parts = own.filter((t) => !t.hidden);
-    if (!parts.length) continue;
+    // A request from a sub-session the user hid still puts the card in Needs you: nothing that waits on them is hidden.
+    const asking = own.filter((t) => t.column === "needs");
+    if (!parts.length && !asking.length) continue;
     const tov = ov(`task:${cardId}`);
     const coord = parts.find((t) => t.role === "coordinator") || null;
     const subs = parts.filter((t) => t.role !== "coordinator");
-    const needs = parts
-      .filter((t) => t.column === "needs")
+    const needs = asking
       .flatMap((t) => t.needs.map((n) => ({ ...n, via: t.role === "coordinator" ? null : t.title })))
       .sort((a, b) => ms(a.since) - ms(b.since));
     // The session the card is about now: a working sub-session (one with todo progress first), else the coordinator.
     const working = parts
       .filter((t) => t.column === "working")
       .sort((a, b) => (a.role === "coordinator") - (b.role === "coordinator") || (b.progressPct != null) - (a.progressPct != null) || ms(b.lastEventAt) - ms(a.lastEventAt));
+    // While anything in the Project works, the coordinator's latest message is an interim note: the card's line, not a
+    // result to review. It becomes the Project's result once nothing works any more.
+    const interim = working.length && coord && coord.column !== "working" && coord.result && !coord.result.failed
+      && ms(coord.result.at) >= ms(coord.promptedAt) ? coord.result : null;
+    if (interim) coord.interim = true;
     const column = needs.length ? "needs" : working.length ? "working" : coord?.column === "review" ? "review" : "done";
     const finished = subs.filter((t) => t.column === "done" || t.column === "review").length;
     const latest = [...parts].sort((a, b) => ms(b.lastEventAt) - ms(a.lastEventAt))[0];
-    const focus = column === "needs" ? parts.find((t) => t.id === needs[0].taskId)
+    const focus = column === "needs" ? own.find((t) => t.id === needs[0].taskId)
       : column === "working" ? working[0]
       : column === "review" ? coord
       : latest;
@@ -540,10 +569,10 @@ export function buildModel({ views: allViews, app, overlay = null, overrides = {
       return plain(t.todo?.current || byId.get(t.sessionId)?.intent || "") || "Coordinating";
     };
     const oneLiner = column === "needs" ? `${needs[0].via ? "Sub-session needs you: " : ""}${plain(needs[0].text)}`
-      : column === "working" ? doing(focus)
+      : column === "working" ? (interim ? interim.preview : doing(focus))
       : column === "review" ? coord.oneLiner
       : subs.length ? `${finished} of ${subs.length} sub-session${subs.length === 1 ? "" : "s"} finished` : coord?.oneLiner;
-    const lastEventAt = parts.reduce((a, t) => latestIso(a, t.lastEventAt), null);
+    const lastEventAt = (parts.length ? parts : asking).reduce((a, t) => latestIso(a, t.lastEventAt), null);
     tasks.push({
       id: cardId,
       kind: "project",
@@ -552,8 +581,9 @@ export function buildModel({ views: allViews, app, overlay = null, overrides = {
       role: "project",
       title: tov.title || ov(`agent:${agent.key}`).name || curatedAgents.get(agent.key)?.name || agent.baseName,
       oneLiner: cut(oneLiner || "", 240) || null,
-      // The raw text behind the line (the focused session's latest intent or message), shown on hover.
-      detail: focus?.oneLiner ?? null,
+      // The raw text behind the line (the coordinator's interim note, or the focused session's latest intent or
+      // message), shown on hover.
+      detail: (interim && column === "working" ? interim.preview : focus?.oneLiner) ?? null,
       focus: focus ? { taskId: focus.id, title: focus.title, role: focus.role } : null,
       column,
       state: column === "working" ? "working" : column === "needs" ? "needs_input" : "idle",
@@ -692,27 +722,31 @@ export function buildModel({ views: allViews, app, overlay = null, overrides = {
   const visibleAgents = new Set(agentList.filter((a) => a.visible).map((a) => a.key));
   const shownTasks = tasks.filter((t) => !t.hidden && visibleAgents.has(t.agentKey));
 
-  // ---------- review queue ----------
-  // The overview's scope doesn't apply here. A Project's sub-sessions bring their questions, plans and permissions, but
-  // not their results: those go to the coordinator, whose own result is the Project's.
+  // ---------- what waits on the user: Needs you and To review ----------
+  // Computed once here; every page shows these two lists and their counts.
+  // - Needs you: every question, plan, form and permission, each once, from any session, hidden or not, whatever the
+  //   scope. A Project's sub-sessions bring theirs to the Project's card. Only these raise alerts.
+  // - To review: the results of the cards in view (a Project's is its coordinator's, unless the Project still works).
   const cardOf = new Map(tasks.map((t) => [t.id, t]));
-  const items = [];
-  for (const t of shownTasks) {
-    if (t.kind === "project") continue;
+  const needsYou = [];
+  const toReview = [];
+  for (const t of tasks) {
+    if (t.kind !== "session") continue;
     const sub = t.cardId !== t.id && t.role !== "coordinator";
     const base = { taskId: t.id, cardId: t.cardId, agentKey: t.agentKey, sessionId: t.sessionId, title: t.title, sub, flagged: !!cardOf.get(t.cardId)?.flagged };
     if (t.column === "needs") {
       for (const n of t.needs) {
         const type = n.kind === "elicitation" && n.answerable ? "question" : n.kind;
-        items.push({ id: `${t.id}#${n.requestId}`, ...base, type, requestId: n.requestId, text: n.text, since: n.since, answerable: n.answerable, answerNote: n.answerNote, stopped: !!t.stopped });
+        needsYou.push({ id: `${t.id}#${n.requestId}`, ...base, type, requestId: n.requestId, text: n.text, since: n.since, answerable: n.answerable, answerNote: n.answerNote, stopped: !!t.stopped });
       }
-    } else if (t.column === "review" && t.result && !sub) {
+    } else if (t.column === "review" && t.result && !sub && !t.interim && !t.hidden && visibleAgents.has(t.agentKey)) {
       const type = t.result.failed ? "error" : t.result.prs.length ? "pr" : "result";
-      items.push({ id: `${t.id}#result`, ...base, type, requestId: null, text: t.result.preview, since: t.readyAt, answerable: false });
+      toReview.push({ id: `${t.id}#result`, ...base, type, requestId: null, text: t.result.preview, since: t.readyAt, answerable: false });
     }
   }
-  const blocking = (i) => ["question", "plan", "permission", "elicitation"].includes(i.type);
-  items.sort((a, b) => blocking(b) - blocking(a) || (blocking(a) ? ms(a.since) - ms(b.since) : ms(b.since) - ms(a.since)));
+  needsYou.sort((a, b) => ms(a.since) - ms(b.since));
+  toReview.sort((a, b) => ms(b.since) - ms(a.since));
+  const items = [...needsYou, ...toReview];
   const reviewedToday = reviews
     .filter((r) => dayKey(r.ts) === today)
     .sort((a, b) => ms(b.ts) - ms(a.ts))
@@ -757,8 +791,8 @@ export function buildModel({ views: allViews, app, overlay = null, overrides = {
 
   // ---------- overview scopes ----------
   // The overview shows one scope: what you prompted today or in the last 7 days, what you flagged, or everything in view
-  // (active within the cutoff, plus flags). Each lists its agents and pipeline cards, and counts the needs-you items it
-  // leaves out, so nothing that needs you is hidden without a trace.
+  // (active within the cutoff, plus flags). Each lists its agents and pipeline cards, how much of Needs you and To review
+  // it shows, and the requests it leaves out, so nothing that needs you is hidden without a trace.
   const cards = shownTasks.filter((t) => t.cardId === t.id);
   const shownAgents = agentList.filter((a) => a.visible);
   const flaggedAgents = new Set(shownAgents.filter((a) => a.flagged).map((a) => a.key));
@@ -770,7 +804,9 @@ export function buildModel({ views: allViews, app, overlay = null, overrides = {
     return {
       agents: shownAgents.filter((a) => agentIn(a) || withCards.has(a.key)).map((a) => a.key),
       tasks: [...ids],
-      moreNeeds: items.filter((i) => blocking(i) && !ids.has(i.cardId)).length,
+      needs: needsYou.filter((i) => ids.has(i.cardId)).length,
+      review: toReview.filter((i) => ids.has(i.cardId)).length,
+      moreNeeds: needsYou.filter((i) => !ids.has(i.cardId)).length,
     };
   };
   const scopes = {
@@ -781,13 +817,18 @@ export function buildModel({ views: allViews, app, overlay = null, overrides = {
   };
 
   const counts = {
-    needs: items.filter(blocking).length,
-    review: items.filter((i) => !blocking(i)).length,
+    // The two totals every page shows: Needs you (requests, each once) and To review (results).
+    needs: needsYou.length,
+    review: toReview.length,
     working: cards.filter((t) => t.column === "working").length,
     queued: cards.filter((t) => t.column === "queued").length,
     tasksToday: agentList.filter((a) => a.visible).reduce((n, a) => n + a.tasksToday, 0),
     agents: visibleAgents.size,
   };
+  // A check that nothing waiting is out of sight: every session waiting on the user has a task (Needs you lists it).
+  const tasked = new Set(tasks.map((t) => t.sessionId));
+  const waitingIds = allViews.filter(waits).map((v) => v.id);
+  const reconcile = { waiting: waitingIds.length, notShown: waitingIds.filter((id) => !tasked.has(id)).length, keptOutside: keptWaiting.length };
 
   return {
     generatedAt: nowIso,
@@ -799,6 +840,7 @@ export function buildModel({ views: allViews, app, overlay = null, overrides = {
     schedule,
     usage,
     counts,
+    reconcile,
     atlasSends,
   };
 }

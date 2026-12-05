@@ -109,17 +109,18 @@ test("a Project is one card: sub-sessions' questions surface on it and in the qu
   assert.deepEqual(m.scopes.all.tasks, ["project:coord"], "sub-sessions aren't cards of their own");
   assert.deepEqual(m.review.items.map((i) => [i.id, i.agentKey, i.sub, i.cardId]), [
     ["db#q1", "project:coord", true, "project:coord"],
-    ["coord#result", "project:coord", false, "project:coord"],
-  ], "the sub-session's question is the Project's; the handoff from docs isn't an item of its own, the coordinator's reply is");
+  ], "the sub-session's question is the Project's; the handoff from docs isn't an item of its own, nor the coordinator's note while api works");
   assert.equal(m.agents.find((a) => a.key === "project:coord").nowLine, "Sub-session needs you: Postgres or SQLite?");
 
   const quiet = { ...db, state: "idle", waiting: [] };
   m = build([coord, api, quiet, docs]);
-  assert.deepEqual([card(m).column, card(m).oneLiner, card(m).progressPct], ["working", "Sub api", 50], "the active sub-session's title and todos");
+  assert.deepEqual([card(m).column, card(m).oneLiner, card(m).progressPct], ["working", "All three are running.", 50],
+    "while the Project works, the coordinator's note is its line");
+  assert.deepEqual(m.review.items, [], "and not a result to review");
 
   const idle = [coord, { ...api, state: "idle", todos: null }, quiet, docs];
   m = build(idle);
-  assert.deepEqual([card(m).column, card(m).oneLiner], ["review", "All three are running."]);
+  assert.deepEqual([card(m).column, card(m).oneLiner], ["review", "All three are running."], "once nothing works, it's the Project's result");
   m = build(idle, { "task:coord": { reviewedAt: at(-1) } });
   assert.deepEqual([card(m).column, card(m).oneLiner, card(m).progressPct], ["done", "3 of 3 sub-sessions finished", 100]);
   assert.deepEqual(m.review.items, []);
@@ -239,13 +240,16 @@ test("workflow runs are tasks of the workflow; a newer run supersedes an older r
   assert.deepEqual(m.review.items.map((i) => i.taskId), ["run2"]);
 });
 
-test("columns: needs beats everything; reviewed or replied-to results are done", () => {
+test("columns: needs beats everything; a result is read once reviewed, or once the user types to it afterwards", () => {
+  const typed = (minutes) => ({ prompts: { first: null, firstAutopilot: false, last: at(minutes), scanned: true } });
   const m = buildModel({
     views: [
       view("q", { state: "needs_input", live: true, waiting: [{ requestId: "r1", kind: "question", text: "Which one?", since: at(-3) }] }),
       view("r", done("Built it", -10)),
       view("rev", done("Built it", -10)),
-      view("rep", { ...done("Built it", -10), lastUser: { text: "thanks", at: at(-5) } }),
+      view("rep", { ...done("Built it", -10), ...typed(-5), lastUser: { text: "thanks", at: at(-5) } }),
+      // A coordinator's or the app's message after the result is in lastUser too, but it isn't the user's reply.
+      view("fwd", { ...done("Built it", -10), lastUser: { text: "Next step from your coordinator", at: at(-5) } }),
     ],
     app: emptyAppInfo(),
     overrides: { "task:rev": { reviewedAt: at(-1), resolution: "Marked reviewed" } },
@@ -257,8 +261,66 @@ test("columns: needs beats everything; reviewed or replied-to results are done",
   assert.equal(task(m, "rev").column, "done");
   assert.equal(task(m, "rev").reviewed.resolution, "Marked reviewed");
   assert.equal(task(m, "rep").reviewed.resolution, "Replied in Copilot");
-  assert.deepEqual(m.review.items.map((i) => [i.type, i.taskId]), [["question", "q"], ["result", "r"]]);
-  assert.deepEqual([m.counts.needs, m.counts.review], [1, 1]);
+  assert.equal(task(m, "fwd").column, "review", "an agent's message after the result doesn't read it");
+  assert.deepEqual(m.review.items.map((i) => [i.type, i.taskId]), [["question", "q"], ["result", "r"], ["result", "fwd"]]);
+  assert.deepEqual([m.counts.needs, m.counts.review], [1, 2]);
+});
+
+test("a Project's chat sub-session waiting on a plan reaches Needs you; a lone chat or Atlas's session shows only while it waits", () => {
+  const app = emptyAppInfo();
+  app.coordinators.add("coord");
+  for (const id of ["chat-sub", "chat-busy"]) app.coordinatorOf.set(id, "coord");
+  const waitingOn = (requestId, kind, text, minutes) => ({ state: "needs_input", live: true, waiting: [{ requestId, kind, text, since: at(minutes) }] });
+  const m = buildModel({
+    views: [
+      view("coord", { isCoordinator: true, title: "Study guide" }),
+      // The app creates many Project sub-sessions as chats: they belong to their Project.
+      view("chat-sub", { type: "general_chat", title: "Outline", ...waitingOn("p1", "plan", "Approve the outline?", -60) }),
+      view("chat-busy", { type: "general_chat", title: "Draft", state: "working" }),
+      view("lone", { type: "general_chat", title: "Wombat chat" }),
+      view("lone-asks", { type: "general_chat", title: "Asking chat", ...waitingOn("q1", "question", "Which file?", -5) }),
+      view("atlas", { title: "Planner", ...waitingOn("q2", "permission", "Run a command?", -2) }),
+    ],
+    app,
+    settings: { curatorSessionId: "atlas" },
+    now: NOW,
+  });
+  const card = task(m, "project:coord");
+  assert.deepEqual([card.column, card.needs[0].via, card.sessions.total], ["needs", "Outline", 2]);
+  assert.deepEqual(m.agents.find((a) => a.key === "project:coord").sessionIds.sort(), ["chat-busy", "chat-sub", "coord"]);
+  assert.deepEqual(m.review.items.map((i) => [i.id, i.type, i.agentKey]), [
+    ["chat-sub#p1", "plan", "project:coord"],
+    ["lone-asks#q1", "question", "other"],
+    ["atlas#q2", "permission", "other"],
+  ], "every request, oldest first: a chat outside any Project and Atlas's own session wait under Other sessions");
+  assert.ok(!m.tasks.some((t) => t.sessionId === "lone"), "a lone chat that waits on nothing stays out");
+  assert.deepEqual([m.counts.needs, m.reconcile], [3, { waiting: 3, notShown: 0, keptOutside: 2 }]);
+});
+
+test("a result is also read when its session's own PR merges or closes; Reopen undoes; one that ages out unread says Not opened", () => {
+  const DAY = 24 * 60;
+  const app = emptyAppInfo();
+  const pr = (n, state) => ({ url: `https://github.com/octo/app/pull/${n}`, state, number: n, repo: "octo/app" });
+  app.prs.set("merged", pr(1, "merged"));
+  app.prs.set("closed", pr(2, "closed"));
+  app.prs.set("open", pr(3, "open"));
+  app.prs.set("reopened", pr(4, "merged"));
+  const m = buildModel({
+    views: ["merged", "closed", "open", "reopened"].map((id) => view(id, done(`Opened a PR (${id})`, -30))).concat(view("old", done("Wrote the report", -5 * DAY))),
+    app,
+    overrides: { "task:reopened": { reopenedAt: at(-10) } },
+    now: NOW,
+  });
+  const state = (id) => [task(m, id).column, task(m, id).reviewed?.resolution ?? null];
+  assert.deepEqual(["merged", "closed", "open", "reopened", "old"].map(state), [
+    ["done", "PR merged"],
+    ["done", "PR closed"],
+    ["review", null],
+    ["review", null],
+    ["done", "Not opened"],
+  ]);
+  assert.equal(task(m, "old").reviewed.unread, true, "it was never opened: not shown as handled");
+  assert.deepEqual(m.review.items.map((i) => [i.taskId, i.type]), [["open", "pr"], ["reopened", "pr"]]);
 });
 
 test("the curator can group sessions and rename tasks, but the user's overrides win", () => {

@@ -17,6 +17,7 @@
     "enable": "node scripts/kill-switch.mjs off",
     "curator": "node scripts/settings.mjs curator",
     "orchestrator": "node scripts/settings.mjs orchestrator",
+    "stats": "node scripts/stats.mjs",
     "test": "node --test"
   }
 }

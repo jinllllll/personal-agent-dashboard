@@ -1,22 +1,23 @@
-// The one-page home: what needs you, who's working, what got done today, Atlas's note, and the rest of your list.
-// Pure (no I/O): built from the model (model.mjs) and the planner's view (planner.mjs), so it's easy to test.
+// The one-page home: what needs you, what's to review, who's working, what got done today, Atlas's note, and the rest
+// of your list. Pure (no I/O): built from the model (model.mjs) and the planner's view (planner.mjs), so it's easy to
+// test.
 //
-// "Today" follows the user's rule: the sessions they prompted today (the model's today scope), plus anything that
-// needs them: a question, plan or permission whenever it was asked, a result from the last 48 hours. Every row opens
-// in the Copilot app; nothing here sends a message.
+// Needs you and To review are the model's own two lists, whose counts every page shows, one row per card (a Project
+// is one row). Needs you holds questions, plans, forms and permissions from any day; To review lists results from the
+// last 48 hours, and a line counts the older ones. Working and Done today follow the user's rule for "today": the
+// sessions they prompted today (the model's today scope). Every row opens in the Copilot app; nothing here sends a
+// message.
 import { cut, dayKey } from "./reducer.mjs";
-import { plain } from "./model.mjs";
+import { BLOCKING, plain } from "./model.mjs";
 
 /** A working agent with no activity for this long is marked quiet: it may be stuck, or running a long command. */
 export const QUIET_MS = 15 * 60_000;
-/** Results and PRs wait on you this long; older ones stay in the review queue only. */
+/** Home lists results from this long; the rest of To review is a line that leads to the review queue. */
 export const RESULTS_MS = 48 * 3600_000;
-const BLOCKING = new Set(["question", "plan", "permission", "elicitation"]);
 // Still on the list: not done, dropped, pushed or given up on.
 const ON_LIST = new Set(["open", "blocked"]);
 const TOP = 3;
 const ms = (iso) => Date.parse(iso || "") || 0;
-const latest = (list) => list.filter(Boolean).reduce((a, b) => (ms(b) > ms(a) ? b : a), null);
 
 /**
  * @param {object} p
@@ -32,9 +33,16 @@ export function homeView({ model, planner = null, now = Date.now() }) {
   };
   const cards = new Map(model.tasks.filter((t) => t.cardId === t.id).map((t) => [t.id, t]));
   const scope = { agents: new Set(model.scopes?.today?.agents || []), tasks: new Set(model.scopes?.today?.tasks || []) };
+  const items = model.review?.items || [];
+  const results = items.filter((i) => !BLOCKING.has(i.type));
+  const fresh = (i) => now - ms(i.since) <= RESULTS_MS;
   return {
-    ...needsRows(model, cards, who, now),
-    ...workingRows(model, cards, scope, who, now),
+    // The totals every page shows.
+    totals: { needs: model.counts.needs, review: model.counts.review },
+    needs: rowsByCard(items.filter((i) => BLOCKING.has(i.type)), cards, who),
+    toReview: rowsByCard(results.filter(fresh), cards, who),
+    olderResults: results.filter((i) => !fresh(i)).length,
+    ...workingRows(model, agents, cards, scope, who, now),
     done: doneRows(model, cards, scope, who, model.today),
     overdue: (model.schedule || []).filter((s) => s.overdue),
     ...noteAndList(planner),
@@ -45,28 +53,20 @@ export function homeView({ model, planner = null, now = Date.now() }) {
 const isBucket = (agent) => agent.kind === "other";
 
 /**
- * Everything waiting on you, one row per pipeline card, so a Project is one row. The row's item is the one to act on:
- * a question, plan or permission before any result, oldest first; then results, newest first (the review queue's order).
- * Questions, plans and permissions count whenever they were asked; results and PRs for 48 hours. `olderResults` counts
- * the ones left out, which the review queue still lists.
+ * One row per pipeline card, in the model's order (requests oldest first, results newest first). A row is about its
+ * card's first item, and counts the rest.
  */
-function needsRows(model, cards, who, now) {
+function rowsByCard(items, cards, who) {
   const groups = new Map();
-  let olderResults = 0;
-  for (const item of model.review?.items || []) {
-    if (!BLOCKING.has(item.type) && now - ms(item.since) > RESULTS_MS) {
-      olderResults += 1;
-      continue;
-    }
+  for (const item of items) {
     const key = item.cardId || item.taskId;
     if (groups.has(key)) groups.get(key).push(item);
     else groups.set(key, [item]);
   }
-  const needs = [...groups].map(([cardId, items]) => {
-    const first = items[0];
+  return [...groups].map(([cardId, list]) => {
+    const first = list[0];
     const agent = who(first.agentKey);
     const title = cards.get(cardId)?.title || first.title || null;
-    const blocking = BLOCKING.has(first.type);
     return {
       id: cardId,
       agent,
@@ -76,59 +76,51 @@ function needsRows(model, cards, who, now) {
       text: cut(plain(first.text), 240),
       since: first.since,
       sessionId: first.sessionId,
-      blocking,
       // Asked in a Project's sub-session: that session's title.
       via: first.sub ? first.title : null,
       stopped: !!first.stopped,
-      // Opening a result in Copilot counts as reading it, so it moves to Done today.
-      resultTaskId: blocking ? null : first.taskId,
-      more: items.length - 1,
+      more: list.length - 1,
     };
   });
-  return { needs, olderResults };
 }
 
 /**
- * One row per agent with something working, a bucket's sessions a row each: `working` for those you prompted today,
+ * One row per agent whose card is working (a bucket's sessions a row each): `working` for those you prompted today,
  * and `workingEarlier` for the rest (last night's run that's still going, a scheduled one), so nothing at work is
- * hidden without a trace.
+ * hidden without a trace. A card that waits on you is under Needs you instead, never in both.
  */
-function workingRows(model, cards, scope, who, now) {
-  const sessions = model.tasks.filter((t) => t.kind === "session" && t.column === "working" && !t.hidden);
-  const row = (id, agentKey, name, line, sessionId, mine, fallbackAt, today) => {
-    const lastAt = latest(mine.map((t) => t.lastEventAt)) || fallbackAt || null;
+function workingRows(model, agents, cards, scope, who, now) {
+  const row = (id, agent, name, line, card, today) => {
+    const lastAt = card.lastEventAt || null;
     return {
       id,
-      agent: who(agentKey),
+      agent,
       name,
       line: line || "Working",
-      sessionId,
+      // A Project's card opens its own conversation; another agent's, the session it's working in.
+      sessionId: card.sessionId,
       lastAt,
       quiet: !!lastAt && now - ms(lastAt) > QUIET_MS,
-      // The app says none of them is running: the turn ended without the hub hearing about it.
-      stopped: mine.length > 0 && mine.every((t) => t.stopped),
+      // The app says it isn't running: the turn ended without the hub hearing about it.
+      stopped: !!card.stopped,
       today,
     };
   };
   const rows = [];
   for (const a of model.agents) {
     if (!a.visible) continue;
+    const agent = who(a.key);
     if (isBucket(a)) {
       for (const card of cards.values()) {
         if (card.agentKey !== a.key || card.column !== "working" || card.hidden) continue;
-        rows.push(row(card.id, a.key, card.title || a.name, card.oneLiner, card.sessionId, sessions.filter((t) => t.id === card.id), card.lastEventAt, scope.tasks.has(card.id)));
+        rows.push(row(card.id, agent, card.title || a.name, card.oneLiner, card, scope.tasks.has(card.id)));
       }
       continue;
     }
-    // Its sessions at work. A Project's card shows what waits on you first, so look past it to the sessions.
-    const mine = sessions.filter((t) => t.agentKey === a.key);
-    const card = cards.get(a.workTaskId) || null;
-    if (!mine.length && !card) continue;
-    const busy = [...mine].sort((x, y) => (x.role === "coordinator") - (y.role === "coordinator") || ms(y.lastEventAt) - ms(x.lastEventAt))[0];
-    const line = a.workLine || (busy && ((busy.role !== "coordinator" && busy.title) || busy.oneLiner));
-    // A Project opens its own conversation; another agent, the session it's working in.
-    const sessionId = (a.kind === "project" && a.targetSessionId) || card?.sessionId || busy?.sessionId || null;
-    rows.push(row(`agent:${a.key}`, a.key, a.name, line, sessionId, mine, card?.lastEventAt, scope.agents.has(a.key)));
+    // The card the agent works on now (the model's pick); a Project has one card.
+    const card = cards.get(a.workTaskId);
+    if (!card || card.column !== "working") continue;
+    rows.push(row(`agent:${a.key}`, agent, a.name, a.workLine, card, scope.agents.has(a.key)));
   }
   rows.sort((x, y) => ms(y.lastAt) - ms(x.lastAt));
   return { working: rows.filter((r) => r.today), workingEarlier: rows.filter((r) => !r.today) };

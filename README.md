@@ -52,35 +52,40 @@ one session you chose, which **Settings → Atlas** turns off. See [Safety model
 - **One click into Copilot:** clicking an agent opens it in the Copilot app, where you interact with
   it. That covers its card, its avatar on Today, a pipeline card, a review item or a bell item. It
   opens the session waiting on you if there is one, else a Project's own conversation, else the
-  agent's own session. **Details** on a card or row opens its page in the hub instead.
+  agent's own session. **Details** on a card or row opens its page in the hub instead. Opening a
+  session from any page reads its result: it leaves **To review**, and **Undo** in the notice puts
+  it back (see [Needs you and To review](#needs-you-and-to-review)).
 - **The one-page home** (`#/home`, the inbox icon in the rail) is an extra page that puts the day on
   one page, next to the full dashboard:
   - Atlas's morning note: your top 3, your meetings, and the email and Teams asks for you, one line
     each with its link.
   - A line for overdue automations, which expands to the list.
-  - **Needs you:** questions, plans and permissions from any day, and results and PRs from the last
-    48 hours (older ones stay in the Review queue).
+  - **Needs you:** questions, plans, forms and permissions from any day, one row per card.
+  - **To review:** results and PRs from the last 48 hours. A line counts the older ones, which stay
+    in the Review queue. Both headings show the totals every page shows.
   - **Working:** one line per agent you prompted today, marked quiet after 15 minutes without
-    activity. Agents still on an earlier prompt are behind a line of their own.
+    activity. Agents still on an earlier prompt are behind a line of their own. A card that waits
+    on you is under Needs you, never also here.
   - **Done today**, the evening diary, and the rest of your list, with earlier days' leftovers newest
     day first.
 
-  Every row opens the agent in Copilot. Opening a result there counts as reading it, so it moves to
-  Done today. **Full dashboard** leads back.
+  Every row opens the agent in Copilot. **Full dashboard** leads back.
 - **Today** (the start page, `#/`) is your day: what matters, who's on it, and how it went. See
   [Today](#today-priorities-atlas-nudges-diary) below.
 - **Your AI team** (`#/team`) has three parts:
   - A **scope** control: **Today** (agents you prompted today, the default), **This week** (in the
     last 7 days), **Flagged** and **All** (everything active within the cutoff, plus flags). It
-    applies to the agent row, the pipeline and the counts. Anything that needs you but falls
-    outside the scope shows as a link, such as **1 more needs you**, that opens the review queue.
+    applies to the agent row, the pipeline and the counts, which say when they're a share of the
+    total ("To review 9 today · 20 in all"). Anything that needs you but falls outside the scope
+    shows as a link, such as **1 more needs you**, that opens the review queue.
   - A row of agent cards. Each card shows the agent's icon, a status pill (Working, Needs you,
-    Review or Idle), one line on what it's doing now, its tasks today, and a progress bar. For a
+    To review or Idle), one line on what it's doing now, its tasks today, and a progress bar. For a
     working agent, the line is its active task's title (the curator's title when there is one).
     Hover the line to see the latest raw message.
-  - The **task pipeline**, with columns **Queued, Working, Review, Needs you and Done**. A Project
-    is one card that sums up its coordinator and sub-sessions. You can filter the pipeline by agent.
-    **+ New task** gives a task to an agent or to the orchestrator.
+  - The **task pipeline**, with columns **Queued, Working, To review, Needs you and Done**. A Project
+    is one card that sums up its coordinator and sub-sessions. **Needs you** counts requests, like
+    every other page. A result that left To review unopened shows **Not opened** under Done. You can
+    filter the pipeline by agent. **+ New task** gives a task to an agent or to the orchestrator.
 - **Flags:** the flag button on an agent card, a pipeline card, the agent page or a review item
   flags it with one click. Flagged agents and cards show under **Flagged** and stay in view past
   the cutoff. Flags replaced pins in 0.4, and existing pins became flags.
@@ -92,9 +97,10 @@ one session you chose, which **Settings → Atlas** turns off. See [Safety model
     tokens), the latest message, and a message box with **Steer now** and **Queue**. For a Project,
     the task switcher lists its coordinator (**Project conversation**) and each sub-session.
   - **Activity:** a live feed. **Highlights** hides routine tool calls, and **All** shows them.
-- **Review queue** lists everything waiting for you, oldest first for blocking items. It isn't
-  scoped. You can filter it to Questions, Plans, Results or PRs. The detail pane depends on the
-  item type:
+- **Review queue** lists everything waiting for you in two groups: **Needs you** (oldest first)
+  and **To review** (newest first). It isn't scoped. You can filter it to Questions, Plans, Results
+  or PRs. Under **Reviewed today**, a result you read can go back with **Reopen**. The detail pane
+  depends on the item type:
   - **Questions:** pick a choice or type an answer.
   - **Plans:** read the plan, then approve it with one of its actions or send it back with feedback.
   - **Results and PRs:** read the rendered result, then **Mark reviewed**, or **Send back** with
@@ -115,7 +121,8 @@ one session you chose, which **Settings → Atlas** turns off. See [Safety model
   notifications, the cutoff and the theme, lists hidden and flagged items, and shows hub status.
 - **Ask anything** (`Ctrl+K` or `⌘K`) searches agents and tasks. **Enter** sends your text to the
   orchestrator ("Atlas") as a message, and shows its reply inline.
-- **The bell** lists everything that needs you, and today's nudges. A red **Hub offline** banner
+- **The bell's** dot means only that something needs you. It lists what needs you, the five newest
+  results to review, and today's nudges (unread ones marked in ink). A red **Hub offline** banner
   appears if the hub stops.
 
 ## Today: priorities, Atlas, nudges, diary
@@ -234,30 +241,54 @@ An **agent** is a long-lived unit of work:
 | A curated agent | any key the curator picks | the sessions the curator assigns to it |
 
 If an automation's session belongs to a Project, the schedule is attached to the Project instead
-of creating a separate agent. The curator's session and general chats are never agents, and neither
-is Atlas's wake-up automation (see [Waking Atlas](#waking-atlas)).
+of creating a separate agent. The curator's session, general chats that no Project coordinates (the
+app creates many Project sub-sessions as chats, and those belong to their Project) and Atlas's
+wake-up automation (see [Waking Atlas](#waking-atlas)) aren't agents. If one of them waits on you,
+it shows under **Other sessions** until you answer.
 
 Each **task** is one session, one scheduled run, or one dashboard request that hasn't been picked up
 yet. Tasks sit in one column, checked in this order:
 
 1. **Needs you:** the session has a pending question, plan approval, form or permission request.
 2. **Working:** the session is busy. Progress is its todo list as done out of total.
-3. **Review:** it produced a result you haven't reviewed and haven't replied to, within the cutoff.
-   A result is a child handoff, a `task_complete` summary, a final message, an error or a failed
-   workflow run. A newer run of the same workflow supersedes an older run's result.
-4. **Done:** you reviewed it, replied in Copilot, or it finished with nothing to review. Done
-   tasks stay for 7 days.
+3. **To review:** it produced a result you haven't read, within the cutoff. A result is a child
+   handoff, a `task_complete` summary, a final message, an error or a failed workflow run. A newer
+   run of the same workflow supersedes an older run's result.
+4. **Done:** you read it, or it finished with nothing to review. A result that aged out unread says
+   **Not opened**. Done tasks stay for 7 days.
 5. **Queued:** scheduled runs due in the next 24 hours from unpaused automations and enabled
    workflows, plus dashboard requests waiting for their session. Overdue schedules aren't queued;
    they show under **Schedule**.
 
-An agent is visible if it's flagged, has anything in Needs you, Working, Review or Queued, or has
+An agent is visible if it's flagged, has anything in Needs you, Working, To review or Queued, or has
 had activity within the cutoff (`item_cutoff_days`, default 3). You can hide an agent, but it comes
 back if it needs you.
 
 **Precedence:** your overrides win over the curator overlay, which wins over the automatic
 baseline. Live signals always win over a curated snapshot. A pending question still puts the task
 in **Needs you**, whatever the curator wrote.
+
+### Needs you and To review
+
+The hub works out two lists once, and every page shows them and their counts: the rail, the bell,
+the tab title, Today, Your AI team, the review queue and the one-page home.
+
+- **Needs you:** every question, plan, form and permission a session waits on you for, each once,
+  from any session, hidden or not, whatever the scope. Only these light the bell and the tab title.
+- **To review:** the results of the cards in view. A Project's result is its coordinator's.
+
+A result leaves To review when you **read** it:
+
+- you open its session in Copilot from any hub page (it shows as **Opened in Copilot**; the notice's
+  **Undo** puts it back);
+- you type to that session after it (your own words: an agent's, a run's or the app's messages
+  don't count);
+- you **Mark reviewed** it or **Send back** feedback; or
+- the session's own pull request merges or closes.
+
+**Reopen** puts a result back in To review, past any of those, until a newer result arrives. A
+result that ages out of To review unread shows **Not opened**, not as handled. While a Project still
+works, its coordinator's latest message is the card's line, not a result to review.
 
 ### A Project is one card
 
@@ -266,9 +297,11 @@ Their own tasks stay in the model (each with `cardId` set to the Project's card)
 page, answers and the review queue.
 
 - **Column:** **Needs you** if the coordinator or any sub-session needs you ("Sub-session needs
-  you: …" when it's a sub-session). Otherwise **Working** if any of them is busy, then **Review**
-  if the coordinator has a result you haven't reviewed, else **Done**.
-- **Line:** what it's doing now: the active sub-session's title, or the coordinator's intent.
+  you: …" when it's a sub-session). Otherwise **Working** if any of them is busy, then **To review**
+  if the coordinator has a result you haven't read, else **Done**.
+- **Line:** what it's doing now. While anything in it works, that's the coordinator's latest
+  message (an interim note, not a result to review); else the active sub-session's title, or the
+  coordinator's intent.
 - **Progress:** the active session's todos, or sub-sessions finished out of total.
 - **Review queue:** sub-session results (handoffs) aren't separate items, because they go to the
   coordinator. Sub-session questions, plans and permissions still are, attributed to the Project.
@@ -288,8 +321,9 @@ The overview shows one scope at a time. Each one picks agents and pipeline cards
 | **All** | every visible agent | everything active within the cutoff, plus flagged cards |
 
 For a Project, prompting its coordinator or any of its sessions counts. A dashboard request counts
-from the moment you send it. The review queue and the bell aren't scoped. Needs-you items that the
-scope leaves out are counted (`moreNeeds`), and the overview links them to the queue.
+from the moment you send it. The review queue and the bell aren't scoped. Each scope counts its
+share of Needs you and To review (`needs`, `review`), and the requests it leaves out (`moreNeeds`),
+which the overview links to the queue.
 
 ### Who prompted it
 
@@ -345,7 +379,7 @@ Requires Node 22.13 or later (built and tested on Node 26). From your clone:
 
 ```powershell
 npm run install-extension    # copies the sidecar to ~/.copilot/extensions/agent-hub and turns on auto-start
-npm start                    # or let a sidecar start it; prints a one-time login link
+npm start                    # or let a sidecar start it; in a terminal, prints a one-time login link
 ```
 
 1. Open the `http://127.0.0.1:7788/login?token=…` link once. It sets a cookie for this browser.
@@ -358,6 +392,11 @@ npm start                    # or let a sidecar start it; prints a one-time logi
    npm run curator -- <session-id>         # receives "Refresh" requests
    node scripts/settings.mjs               # shows the current settings
    ```
+
+`npm run stats` prints, read-only, the numbers the improvement plan tracks: what needs you and what's
+to review, whether every session that waits on you is shown, how results left To review in the last
+7 days (opened, replied to, reviewed, PR ended, or not opened), and whether the hub's logs hold its
+token.
 
 To try the sidecar in one session first, run
 `node scripts/install-extension.mjs --session <copilot-session-id>`, then reload extensions in that
@@ -380,7 +419,9 @@ The hub comes back by itself whenever any Copilot session with the sidecar is ru
   absolute path of `hub/server.mjs` and the port.
 - **Trigger:** when a sidecar can't reach the hub, it starts `node hub/server.mjs` as a hidden
   background process. Output goes to `~/.agent-hub/hub.log`, or `hub.autostart.log` if
-  `hub.log` is locked.
+  `hub.log` is locked. The log never holds the token: the sign-in link only goes to a terminal, and
+  the log names the token by an 8-character fingerprint. At start the hub replaces any copy of the
+  token an older hub logged, and it keeps `hub.log` under 1 MB (the rest moves to `hub.log.1`).
 - **Who starts it:** only sidecars that have been running for at least 20 seconds start the hub,
   so short-lived helper sessions don't host it.
 - **Single instance:** while the hub starts, a lock file (`~/.agent-hub/autostart.lock`) holds the
@@ -467,6 +508,7 @@ Returns a compact snapshot for an LLM. Fields are snake_case, and timestamps are
     "suggestion_types": ["agent", "task", "start_agent", "only_you"],
     "cant_reasons": ["blocked", "someone_else", "no_time"]
   },
+  "counts": { "needs_you": 2, "to_review": 9 },   // the totals every page shows (0.7)
   "today": { … },                           // the user's day (0.5): see "Atlas and the day" below
   "due": { … },                             // what to write now
   "week": { … },                            // only while a weekly review is due
@@ -798,10 +840,10 @@ The browser uses these with its cookie. Scripts can use the bearer token instead
 
 | Endpoint | What it does |
 | --- | --- |
-| `GET /api/state`, `GET /api/stream` (SSE `state` event) | The whole page model: `{ hub, settings, orchestrator, curator, sessions, model: { agents, tasks, review, scopes, schedule, usage, counts }, planner, home, atlas }`. `scopes.today`, `week`, `flagged` and `all` each list `agents` (keys), `tasks` (card ids) and `moreNeeds`. `planner` is the Today page (priorities, Atlas's plan, carry-overs, diary, week, nudges, settings); `home` is the one-page home (`needs`, `olderResults`, `working`, `workingEarlier`, `done`, `overdue`, `note` with its `top`, `meetings` and `asks`, and `list`; hub/home.mjs); `atlas` is Atlas's session, whether it runs and can take the schedule, and its recent jobs. |
+| `GET /api/state`, `GET /api/stream` (SSE `state` event) | The whole page model: `{ hub, settings, orchestrator, curator, sessions, model: { agents, tasks, review, scopes, schedule, usage, counts, reconcile }, planner, home, atlas }`. `counts.needs` and `counts.review` are the Needs you and To review totals every page shows; `review.items` lists them, requests first. `scopes.today`, `week`, `flagged` and `all` each list `agents` (keys), `tasks` (card ids), their share of the totals (`needs`, `review`) and the requests they leave out (`moreNeeds`). `reconcile` counts the sessions waiting on you and any not shown (`notShown`, always 0). `planner` is the Today page (priorities, Atlas's plan, carry-overs, diary, week, nudges, settings); `home` is the one-page home (`totals`, `needs`, `toReview`, `olderResults`, `working`, `workingEarlier`, `done`, `overdue`, `note` with its `top`, `meetings` and `asks`, and `list`; hub/home.mjs); `atlas` is Atlas's session, whether it runs and can take the schedule, and its recent jobs. |
 | `POST /api/sessions/{id}/messages` `{ text, mode: "immediate" \| "enqueue" }` | **Steer now** or **Queue** |
 | `POST /api/sessions/{id}/abort` | **Stop** the current turn (live sessions only) |
-| `POST /api/open-in-copilot` `{ session_id }` | **Open in Copilot**: the hub opens `ghapp://sessions/<id>` with the OS handler for the scheme. `400` unless `session_id` is a UUID, `404` unless the hub knows the session, `502` if the handler couldn't be started. |
+| `POST /api/open-in-copilot` `{ session_id }` | **Open in Copilot**: the hub opens `ghapp://sessions/<id>` with the OS handler for the scheme, and reads that session's result if it's in To review. Returns `{ ok, url, read }`, where `read` is the task id it marked (for Undo), or `null`. `400` unless `session_id` is a UUID, `404` unless the hub knows the session, `502` if the handler couldn't be started. |
 | `POST /api/messages/{id}/cancel` | Cancel a queued message |
 
 **Agents**
@@ -818,7 +860,7 @@ The browser uses these with its cookie. Scripts can use the bearer token instead
 | --- | --- |
 | `POST /api/tasks` `{ text, agent_key: <key> \| "orchestrator" \| null, repo? }` | **New task**. It goes to the agent's target session, or to the orchestrator. |
 | `GET /api/tasks/{id}` | Task detail: steps, results, pending prompts and activity |
-| `POST /api/tasks/{id}/review` `{ action: "reviewed" \| "opened" \| "reopen" \| "hide" \| "unhide" \| "rename", title? }` | Review actions (`opened`: the home page opened the result in Copilot) |
+| `POST /api/tasks/{id}/review` `{ action: "reviewed" \| "opened" \| "reopen" \| "hide" \| "unhide" \| "rename", title? }` | Review actions. `opened`: a page opened the result in Copilot some other way. `reopen` puts a result back in To review, past a later prompt or the PR's end, until a newer result. A Project card's id stands for its coordinator's task. |
 | `POST /api/tasks/{id}/flag` `{ flagged }` | Flag or unflag a pipeline card (a Project's card is `project:<coordinator id>`) |
 | `POST /api/tasks/{id}/send-back` `{ feedback }` | Queues "Changes requested…" with your feedback, and marks the task reviewed |
 | `POST /api/review/mark-all` `{ types? }` | Marks results and PRs reviewed (never questions or plans) |
@@ -903,7 +945,7 @@ The `response` shape depends on `kind`:
 ## Develop
 
 ```powershell
-npm test        # reducer, model, prompts and scopes, Project cards, auth/Origin/Host checks, outbox, liveness, flags, answers, review, curator API, planner, Atlas
+npm test        # reducer, model, prompts and scopes, Project cards, Needs you and To review (one count, read rules), auth/Origin/Host checks, outbox, liveness, flags, answers, review, the hub log, curator API, planner, Atlas
 ```
 
 | Path | Purpose |
@@ -946,8 +988,9 @@ npm test        # reducer, model, prompts and scopes, Project cards, auth/Origin
 - **"Who prompted it" is inferred from message metadata.** It relies on the runtime's `source`
   field and a few known patterns (see [Who prompted it](#who-prompted-it)). Answering a question or
   approving a plan isn't a prompt. A typed first message in an interactive CLI session started in
-  autopilot mode looks like a headless run's kickoff, so it doesn't count. General chats still
-  aren't agents, so they never show in a scope.
+  autopilot mode looks like a headless run's kickoff, so it doesn't count. General chats outside any
+  Project aren't agents, so they never show in a scope (they show under Other sessions while they
+  wait on you).
 - **Right after an upgrade, the scopes fill in over a minute or so.** The one-time scan reads every
   session log in view, and a very large log (hundreds of MB) takes a few seconds.
 - **"Steer now" is best effort.** It lands after any running tool call, and joins the queue if the

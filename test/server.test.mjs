@@ -286,7 +286,7 @@ test("flags: one click on an agent or a card; Flagged shows just those; pins fro
     assert.deepEqual([...m.scopes.flagged.tasks].sort(), ["s1", "s2"], "a flagged agent brings its cards");
     await flag("s1", false);
     await request(port, { method: "POST", path: "/api/agents/other/override", headers: browser, body: { flagged: false } });
-    assert.deepEqual((await state()).model.scopes.flagged, { agents: [], tasks: [], moreNeeds: 0 });
+    assert.deepEqual((await state()).model.scopes.flagged, { agents: [], tasks: [], needs: 0, review: 0, moreNeeds: 0 });
     // Queued cards are replaced when they start, so a flag on one would be lost.
     const queued = await request(port, { method: "POST", path: "/api/sessions/s2/messages", headers: browser, body: { text: "Later: tidy up", mode: "enqueue" } });
     assert.equal((await flag(`msg:${queued.json.message.id}`, true)).status, 409);
@@ -338,6 +338,41 @@ test("Open in Copilot: the hub opens ghapp://sessions/<id> only for a session id
       `[agent-hub] open in Copilot failed (${broken}): ENOENT`,
     ]);
   }, { openLink, log: (...a) => logs.push(a.join(" ")) });
+});
+
+test("opening a session from any hub page reads its result; Reopen brings it back, past a later prompt", async () => {
+  const sid = "2b3c4d5e-6f70-4182-9a3b-4c5d6e7f8091";
+  const pause = () => new Promise((r) => setTimeout(r, 5));
+  await withHub(async ({ port, bearer, browser, state }) => {
+    await ingest(port, bearer, sid, [e("user.message", { content: "write the report" })]);
+    await pause();
+    await ingest(port, bearer, sid, [e("session.task_complete", { summary: "Wrote the report", success: true })]);
+    const task = async () => (await state()).model.tasks.find((t) => t.id === sid);
+    const open = () => request(port, { method: "POST", path: "/api/open-in-copilot", headers: browser, body: { session_id: sid } });
+    assert.deepEqual([(await task()).column, (await state()).model.counts.review], ["review", 1]);
+
+    const first = await open();
+    assert.deepEqual([first.status, first.json.read], [200, sid], "the reply says which result it read, for Undo");
+    const s = await state();
+    assert.deepEqual([(await task()).column, (await task()).reviewed.resolution, s.model.counts.review], ["done", "Opened in Copilot", 0]);
+    assert.equal(s.model.review.reviewedToday[0].resolution, "Opened in Copilot");
+    assert.equal((await open()).json.read, null, "nothing left to read");
+
+    // Reopen: back in To review. A prompt typed before the reopen doesn't read it again; one typed after does. (Each
+    // message here ends its turn without a new result.)
+    const say = (data) => ingest(port, bearer, sid, [e("user.message", data), e("assistant.turn_end", {}), e("session.idle", {})]);
+    await pause();
+    await say({ content: "thanks" });
+    await pause();
+    await request(port, { method: "POST", path: `/api/tasks/${sid}/review`, headers: browser, body: { action: "reopen" } });
+    assert.equal((await task()).column, "review");
+    await pause();
+    await say({ content: "one more thing", source: "agent-9d8c7b6a-5f4e-4d3c-8b2a-1f0e9d8c7b6a" });
+    assert.equal((await task()).column, "review", "another agent's message isn't the user's reply");
+    await pause();
+    await say({ content: "ok, ship it" });
+    assert.deepEqual([(await task()).column, (await task()).reviewed?.resolution], ["done", "Replied in Copilot"]);
+  }, { openLink: async () => {} });
 });
 
 test("a pending question puts its task in Needs you and the review queue until it completes", async () => {
@@ -414,9 +449,9 @@ test("review actions: mark reviewed, reopen, and send back with feedback", async
     assert.equal(model.review.reviewedToday[0].resolution, "Marked reviewed");
     await review("reopen");
     assert.equal(await column(), "review");
-    // The home page lists it, and opening it in Copilot from there counts as reading it.
-    const row = (await state()).home.needs[0];
-    assert.deepEqual([row.type, row.sessionId, row.resultTaskId], ["pr", "s3", "s3"]);
+    // The home page lists it under To review, not Needs you, and a page that opens it some other way can say so.
+    const home = (await state()).home;
+    assert.deepEqual([home.needs.length, home.toReview.map((r) => [r.type, r.sessionId]), home.totals], [0, [["pr", "s3"]], { needs: 0, review: 1 }]);
     assert.equal((await review("opened")).status, 200);
     const opened = (await state()).model.tasks.find((t) => t.id === "s3");
     assert.deepEqual([opened.column, opened.reviewed.resolution], ["done", "Opened in Copilot"]);
@@ -481,6 +516,7 @@ test("curator overlay v3: validated, groups sessions, renames tasks, and never b
     const c = ctx.agents.find((a) => a.key === "backend");
     assert.deepEqual([c.name, c.auto_name, c.flagged, c.user_overrides.name], ["My backend", "Backend", true, "My backend"]);
     assert.equal(ctx.sessions.find((s) => s.id === "s2").question, "Which DB?");
+    assert.deepEqual(ctx.counts, { needs_you: 1, to_review: 0 }, "the totals every page shows");
     assert.ok(ctx.allowed.icons.includes("code"));
   });
 });

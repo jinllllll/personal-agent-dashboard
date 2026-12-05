@@ -21,6 +21,17 @@ at `GET /api/atlas/instructions`, so read it again whenever a job asks you to.
   (`atlas_sends`).
 - Write only through the endpoints in the README (**Curator API**, and **Atlas and the day**).
 
+## Needs you and To review
+
+Use the dashboard's two words, and its numbers, in the plan, the diary and your replies:
+
+- **Needs you:** a question, plan, form or permission a session waits on the user for (a task's
+  `needs`, in column `needs`). Only these block an agent.
+- **To review:** a result the user hasn't read yet (column `review`). It isn't "needs you", even
+  when it ends with a question.
+
+`counts.needs_you` and `counts.to_review` in the context are the totals every page shows.
+
 ## The jobs
 
 - **plan:** draft today's plan with `PUT /api/plan/draft` while `due.plan` is set.

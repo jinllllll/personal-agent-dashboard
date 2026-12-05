@@ -13,6 +13,7 @@ import { STATE_PRIORITY, cut } from "./reducer.mjs";
 import { buildModel, taskDetail, answerBlock, promptedAt, atlasWakeUps, OVERDUE_MS, AGENT_ICONS, AGENT_COLORS, plain, ms } from "./model.mjs";
 import { Planner, PlannerError, CANT_REASONS, MAX_PLAN_ITEMS, cleanDayBlock, isDate, weekStart } from "./planner.mjs";
 import { homeView } from "./home.mjs";
+import { rotateLog, startupLines, tidyLogs } from "./hublog.mjs";
 import { windowsToast } from "./notify.mjs";
 
 const PUBLIC_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), "public");
@@ -808,6 +809,8 @@ export async function startHub(options = {}) {
         .filter((x) => new Date(ms(x.at)).toDateString() === new Date(clock()).toDateString())
         .map((x) => ({ session_id: x.sessionId, title: x.title, at: x.at, text: x.text })),
       allowed: { icons: AGENT_ICONS, colors: AGENT_COLORS, note_action_types: NOTE_ACTIONS, suggestion_types: SUGGESTION_TYPES, cant_reasons: Object.keys(CANT_REASONS) },
+      // The two totals every page shows: requests waiting on the user, and results they haven't read.
+      counts: { needs_you: model.counts.needs, to_review: model.counts.review },
       // The user's day: today's priorities, what's due from the curator now, and the week while its review is due.
       ...planner.context(model),
       agents: model.agents.map((a) => ({
@@ -1014,6 +1017,20 @@ export async function startHub(options = {}) {
     const task = current().model.tasks.find((t) => t.id === id);
     if (!task) throw new HttpError(404, "unknown task");
     return task;
+  }
+
+  /**
+   * Opening a session from any hub page reads its result: it leaves To review as "Opened in Copilot", and Reopen
+   * brings it back. A Project's coordinator holds the Project's result, so opening the Project reads that. Returns the
+   * task id it marked, or null.
+   */
+  function recordOpened(sessionId) {
+    const task = current().model.tasks.find((t) => t.kind === "session" && t.sessionId === sessionId && t.column === "review" && t.result);
+    if (!task) return null;
+    store.setOverride(`task:${task.id}`, { reviewedAt: new Date().toISOString(), resolution: "Opened in Copilot" });
+    store.logReview({ taskId: task.id, agentKey: task.agentKey, title: task.title, kind: task.result.kind, resolution: "Opened in Copilot" });
+    touchModel();
+    return task.id;
   }
 
   const COLUMN_ORDER = { needs: 0, working: 1, review: 2, queued: 3, done: 4 };
@@ -1789,7 +1806,7 @@ export async function startHub(options = {}) {
         throw new HttpError(502, `Couldn't open the Copilot app (${why}).`);
       }
       log(`[agent-hub] opened ${link} in Copilot`);
-      return sendJson(res, 200, { ok: true, url: link });
+      return sendJson(res, 200, { ok: true, url: link, read: recordOpened(id) });
     }
     if (req.method === "POST" && (m = p.match(/^\/api\/messages\/([^/]+)\/cancel$/))) {
       const result = store.cancel(idParam(m[1], MESSAGE_ID_RE));
@@ -1898,17 +1915,20 @@ export async function startHub(options = {}) {
       });
     }
     if (req.method === "POST" && (m = p.match(/^\/api\/tasks\/([^/]+)\/review$/))) {
-      const task = findTask(idParam(m[1], TASK_ID_RE));
+      let task = findTask(idParam(m[1], TASK_ID_RE));
       const body = await readJson(req, 4000);
+      // A Project's result is its coordinator's.
+      if (task.kind === "project" && ["reviewed", "opened", "reopen"].includes(body.action)) task = findTask(task.sessionId);
       const key = `task:${task.id}`;
       if (body.action === "reviewed" || body.action === "opened") {
         if (task.kind !== "session" || !task.result) throw new HttpError(409, "This task has no result to review.");
-        // "opened": the home page opened the result in Copilot, which counts as reading it.
+        // "opened": a page opened the result in Copilot without the hub's opener, which counts as reading it.
         const resolution = body.action === "opened" ? "Opened in Copilot" : "Marked reviewed";
         store.setOverride(key, { reviewedAt: new Date().toISOString(), resolution });
         store.logReview({ taskId: task.id, agentKey: task.agentKey, title: task.title, kind: task.result.kind, resolution });
       } else if (body.action === "reopen") {
-        store.setOverride(key, { reviewedAt: null, resolution: null });
+        // Back to To review, also past a later prompt or the PR's end, until a newer result arrives.
+        store.setOverride(key, { reviewedAt: null, resolution: null, reopenedAt: new Date().toISOString() });
       } else if (body.action === "hide" || body.action === "unhide") {
         store.setOverride(key, { hidden: body.action === "hide" });
       } else if (body.action === "rename") {
@@ -2168,6 +2188,13 @@ async function main() {
     console.log(`http://127.0.0.1:${port}/login?token=${token}`);
     return;
   }
+  // Output that isn't a terminal is the log a sidecar opened (hub.log): it never gets the token, and it's kept small.
+  const toTerminal = !!process.stdout.isTTY;
+  if (!toTerminal) {
+    try {
+      tidyLogs(home, loadOrCreateToken(home));
+    } catch {}
+  }
   let hub;
   try {
     hub = await startHub({ notify: process.platform === "win32" ? windowsToast : null });
@@ -2180,8 +2207,7 @@ async function main() {
   }
   const installed = fs.existsSync(path.join(extensionInstallDir(), "extension.mjs"));
   const disabled = fs.existsSync(path.join(home, "disabled"));
-  console.log(`Agent Hub ${VERSION} listening on ${hub.url}${process.env.AGENT_HUB_AUTOSTARTED ? " (started by a sidecar)" : ""}`);
-  console.log(`Open this link once to sign this browser in:\n  ${hub.url}/login?token=${hub.token}`);
+  for (const line of startupLines({ version: VERSION, url: hub.url, token: hub.token, autostarted: !!process.env.AGENT_HUB_AUTOSTARTED, toTerminal })) console.log(line);
   console.log(
     installed
       ? `Sidecar extension: installed (${extensionInstallDir()})`
@@ -2189,6 +2215,7 @@ async function main() {
   );
   if (disabled) console.log(`Kill switch is ON (${path.join(home, "disabled")}): sidecars stay inert. Run \`npm run enable\` to turn it off.`);
   console.log("Press Ctrl+C to stop.");
+  if (!toTerminal) setInterval(() => rotateLog(path.join(home, "hub.log")), 10 * 60_000).unref();
   const shutdown = () => {
     hub.close().finally(() => process.exit(0));
   };
