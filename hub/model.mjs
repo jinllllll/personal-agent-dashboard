@@ -23,6 +23,8 @@ const DAY_MS = 24 * 3600_000;
 const QUEUE_AHEAD_MS = 24 * 3600_000;
 // A schedule this far past its next run without running is overdue.
 export const OVERDUE_MS = 5 * 60_000;
+// A result this soon after the user's own message to its session counts as answered live (P3).
+export const LIVE_ANSWER_MS = 10 * 60_000;
 const NO_HANDOFF = /^The session finished without sending a handoff/i;
 const REQUEST_WRAPPER = /^(New task from the Agent Hub dashboard|Changes requested from review on the Agent Hub dashboard|Repository:)/i;
 const DAY_NAMES = ["Sundays", "Mondays", "Tuesdays", "Wednesdays", "Thursdays", "Fridays", "Saturdays"];
@@ -422,10 +424,14 @@ export function buildModel({ views: allViews, app, overlay = null, overrides = {
     const replied = !!result && ms(typedAt) > Math.max(ms(result.at), ms(reopenedAt));
     const ownPr = result && !reopenedAt ? app.prs?.get?.(v.id) : null;
     const prEnded = ownPr && /^(merged|closed)$/i.test(ownPr.state || "") ? String(ownPr.state).toLowerCase() : null;
+    // A result within 10 minutes of the user's own message to the session was answered live: they most likely watched
+    // it come in. That's inferred, so it says so, stays out of the handled counts, and Reopen undoes it.
+    const live = !!result && !reopenedAt && !!typedAt && ms(result.at) >= ms(typedAt) && ms(result.at) - ms(typedAt) <= LIVE_ANSWER_MS;
     const read = reviewedAt ? { at: reviewedAt, resolution: tov.resolution || "Reviewed" }
       : replied ? { at: typedAt, resolution: "Replied in Copilot" }
       : prEnded ? { at: null, resolution: prEnded === "merged" ? "PR merged" : "PR closed" }
       : superseded ? { at: null, resolution: "Superseded by a newer run" }
+      : live ? { at: result.at, resolution: "Answered live", inferred: true }
       : null;
 
     let column;
@@ -752,6 +758,13 @@ export function buildModel({ views: allViews, app, overlay = null, overrides = {
     .sort((a, b) => ms(b.ts) - ms(a.ts))
     .slice(0, 30)
     .map((r) => ({ at: r.ts, taskId: r.taskId, agentKey: r.agentKey, title: r.title, kind: r.kind, resolution: r.resolution }));
+  // Today's results answered live (inferred), apart from what was reviewed: each can go back to To review.
+  const answeredLive = tasks
+    .filter((t) => t.kind === "session" && t.reviewed?.resolution === "Answered live" && dayKey(t.reviewed.at) === today
+      && (t.cardId === t.id || t.role === "coordinator") && !t.hidden && visibleAgents.has(t.agentKey))
+    .sort((a, b) => ms(b.reviewed.at) - ms(a.reviewed.at))
+    .slice(0, 12)
+    .map((t) => ({ at: t.reviewed.at, taskId: t.id, agentKey: t.agentKey, sessionId: t.sessionId, title: t.title, text: t.result?.preview ?? null }));
   let paceClearAt = null;
   if (reviewedToday.length >= 2 && items.length) {
     const first = Math.min(...reviewedToday.map((r) => ms(r.at)));
@@ -835,7 +848,7 @@ export function buildModel({ views: allViews, app, overlay = null, overrides = {
     today,
     agents: agentList,
     tasks: tasks.sort((a, b) => ms(b.lastEventAt || b.startsAt || b.createdAt) - ms(a.lastEventAt || a.startsAt || a.createdAt)),
-    review: { items, oldestAt: oldest, reviewedToday, paceClearAt },
+    review: { items, oldestAt: oldest, reviewedToday, answeredLive, paceClearAt },
     scopes,
     schedule,
     usage,

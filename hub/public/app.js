@@ -469,6 +469,9 @@
     homeDone: false,
     homeMore: false,
     homeEarlier: false,
+    // Today's leftovers checklist: all of them, or the newest five, and which are ticked to keep.
+    carryAll: false,
+    carrySel: new Set(),
   };
   const drag = { id: null }; // the priority being dragged
   const drafts = new Map(); // text typed into inputs, kept across re-renders
@@ -1462,8 +1465,27 @@
       h("div", { class: "rq-items", "data-scroll": "rq-items" },
         items.length ? [group("Needs you", asks), group("To review", results)]
           : infoLine(tab.id === "all" ? "Nothing is waiting for you." : "Nothing here.", { cls: "rq-empty" })),
-      reviewedToday(r),
+      r.reviewedToday.length || r.answeredLive?.length ? h("div", { class: "rq-done", "data-scroll": "rq-done" }, reviewedToday(r), answeredLive(r)) : null,
       r.paceClearAt ? h("div", { class: "pace" }, h("span", { class: "note-ic" }, icon("sparkle")), `At this pace the queue is clear by ${clockOnly(r.paceClearAt)}.`) : null);
+  }
+
+  // Results that came back within 10 minutes of the user's own message to them: most likely read as they arrived, so
+  // they left To review on their own. That's a guess, so it's kept apart from what was reviewed, and Reopen puts one back.
+  function answeredLive(r) {
+    const list = r.answeredLive || [];
+    if (!list.length) return null;
+    return [
+      h("div", { class: "label" }, `Answered live · ${list.length}`),
+      h("div", { class: "muted small rq-note" }, "Came back within 10 minutes of your message, so they left To review on their own."),
+      list.map((x) => h("div", { class: "rq-done-row" }, avatar(D.agents.get(x.agentKey), "xs"),
+        h("div", { class: "rq-body" }, h("div", { class: "rq-title small" }, x.title),
+          h("div", { class: "rq-sub" }, `Answered live (a guess) · ${clockOnly(x.at)}`,
+            h("button", {
+              class: "link-btn",
+              title: "Put it back in To review",
+              onclick: (e) => act(e.currentTarget, () => api("POST", `/api/tasks/${enc(x.taskId)}/review`, { action: "reopen" }), "Back in To review"),
+            }, icon("undo"), "Reopen"))))),
+    ];
   }
 
   function reviewRow(i, sel) {
@@ -1481,7 +1503,7 @@
   function reviewedToday(r) {
     if (!r.reviewedToday.length) return null;
     const RESULT_KINDS = new Set(["handoff", "task_complete", "message", "error", "result", "pr"]);
-    return h("div", { class: "rq-done", "data-scroll": "rq-done" },
+    return [
       h("div", { class: "label" }, `Reviewed today · ${r.reviewedToday.length}`),
       r.reviewedToday.slice(0, 12).map((x) => {
         const t = D.tasks.get(x.taskId);
@@ -1493,7 +1515,8 @@
         return h("div", { class: "rq-done-row" }, avatar(D.agents.get(x.agentKey), "xs"),
           h("div", { class: "rq-body" }, h("div", { class: "rq-title small" }, x.title), h("div", { class: "rq-sub" }, `${x.resolution} · ${clockOnly(x.at)}`, reopen)),
           h("span", { class: "ok" }, icon("check")));
-      }));
+      }),
+    ];
   }
 
   function markAll(btn) {
@@ -2095,76 +2118,146 @@
 
   function planCard(P) {
     const planning = P.phase === "plan";
-    const proposed = !!P.plan?.proposed;
     const rows = [...P.priorities].sort((a, b) => PRIO_ORDER[a.status] - PRIO_ORDER[b.status] || a.position - b.position);
     const c = P.counts;
     return h("section", { class: `card plan${planning ? " planning" : ""}` },
-      planning
-        ? h("div", { class: "plan-intro" },
-          h("div", { class: "plan-date" }, icon("sun"), longDate(P.date)),
-          h("h2", { class: "plan-q" }, proposed ? "Here's your day" : "What matters today?"),
-          h("p", { class: "plan-sub" }, proposed
-            ? `${atlasName()} drafted this plan. Change, remove or add anything, then accept it. Your changes stay when ${atlasName()} revises it.`
-            : `Add 3 to 5 priorities. ${atlasName()} matches your agents to them, and you get a nudge when something stalls.`))
-        : h("div", { class: "plan-head" },
-          h("div", { class: "grow" }, h("h2", { class: "panel-title" }, "Today's priorities"), h("div", { class: "sub" }, dayLine(c))),
-          P.phase === "day" ? h("button", { class: "btn sm soft", onclick: () => openFinishDay(P) }, icon("moon"), "Finish day") : null),
+      stageHeader(P),
       atlasBar(P),
       P.plan?.day ? dayBlockView(P.plan.day) : null,
       !planning && c.total ? h("div", { class: "plan-bar" }, bar((c.done / c.total) * 100, "green")) : null,
       P.focusGoals.length ? h("div", { class: "focus" }, h("span", { class: "focus-l" }, icon("target"), "This week's focus"), P.focusGoals.map((g) => h("span", { class: "goal" }, g))) : null,
-      phaseCallout(P),
       pendingCallout(P),
+      rows.length ? h("div", { class: "prio-head" }, h("h2", { class: "panel-title" }, "Today's priorities"), h("span", { class: "sub" }, dayLine(c))) : null,
       rows.length ? h("div", { class: "prios" }, rows.map((p) => prioRow(p, P, rows))) : null,
       deferralList(P),
       P.phase === "finished" ? null : addBox(P),
-      directionsBox(P),
       planning && P.priorities.length > 5 ? h("div", { class: "muted small plan-hint" }, "That's more than 5. A short list is easier to finish: push the rest to tomorrow from their ⋯ menu.") : null,
       P.carryovers.length ? carryBox(P) : null,
-      planHistory(P),
-      planning ? h("div", { class: "plan-foot" },
-        h("span", { class: "muted small grow" }, proposed
-          ? `Accepting starts your day. Linking agents and starting new ones still take your click.`
-          : P.priorities.length ? `Starting your day asks ${atlasName()} to match agents to these. Nothing is sent to your agents.`
-          : "Your list is saved as you type. Start the day when it looks right."),
-        h("button", { class: "btn primary", disabled: !P.priorities.length, onclick: (e) => startDay(e.currentTarget) }, proposed ? "Accept plan" : "Start my day", icon("forward"))) : null);
+      P.backlog?.count ? infoLine(`${plural(P.backlog.count, "older item")} ${P.backlog.count === 1 ? "is" : "are"} in the Backlog: nobody touched ${P.backlog.count === 1 ? "it" : "them"} for 3 workdays. The weekly review clears it, and nothing is deleted.`,
+        { ic: "inbox", tone: "grey", cls: "backlog-line", action: h("a", { class: "btn sm soft", href: "#/week" }, "See them") }) : null,
+      directionsBox(P),
+      planHistory(P));
+  }
+
+  // ---------- the day's stages ----------
+  // The header names the stage the day is in (Plan · Work · Wrap up · Diary) with its time, and carries the one next
+  // step. The clock moves the day on: it starts at the plan time once there's a plan and closes itself at night, so the
+  // black button only confirms; it's never disabled and never a gate.
+
+  const STAGES = [["plan", "Plan"], ["work", "Work"], ["wrapup", "Wrap up"], ["diary", "Diary"]];
+
+  function stageHeader(P) {
+    const st = P.stage || { current: P.phase === "finished" ? "diary" : P.phase === "day" ? "work" : P.phase, planAt: P.settings.plan_at, wrapupAt: P.settings.wrapup_at, closeAt: "21:00" };
+    const cur = STAGES.findIndex(([k]) => k === st.current);
+    const time = {
+      plan: `by ${hhmm(st.planAt)}`,
+      work: P.startedAt ? `since ${clockOnly(P.startedAt)}` : `from ${hhmm(st.planAt)}`,
+      wrapup: hhmm(st.wrapupAt),
+      diary: P.finishedAt ? `${st.finishedBy === "night" ? "closed" : "finished"} ${clockOnly(P.finishedAt)}` : `closes ${hhmm(st.closeAt)}`,
+    };
+    return h("div", { class: "stage-head" },
+      h("div", { class: "stage-top" },
+        h("div", { class: "plan-date grow" }, icon("sun"), longDate(P.date)),
+        stageButton(P, st)),
+      P.weekend ? null : h("ol", { class: "stages", "aria-label": "Your day" }, STAGES.map(([k, label], i) => h("li", {
+        class: `stage ${i < cur ? "past" : i === cur ? "now" : "next"}`,
+        "aria-current": i === cur ? "step" : null,
+      }, h("span", { class: "stage-dot" }, i < cur ? icon("check") : null), h("span", { class: "stage-l" }, label), h("span", { class: "stage-t" }, time[k])))),
+      h("p", { class: "stage-sub" }, stageLine(P, st)));
+  }
+
+  /** The day's one next step: never disabled; the clock moves the day on without it. */
+  function stageButton(P, st) {
+    if (st.current === "diary") {
+      return h("button", { class: "btn sm soft", onclick: (e) => act(e.currentTarget, () => api("POST", "/api/planner/reopen-day", {}), "Day reopened") }, icon("undo"), "Reopen");
+    }
+    if (st.current === "wrapup") return h("button", { class: "btn primary", onclick: () => openFinishDay(P) }, icon("moon"), "Finish day");
+    if (!P.priorities.length) {
+      return h("button", {
+        class: "btn primary",
+        onclick: () => {
+          const input = app.querySelector(".plan .addbox-input");
+          input?.focus();
+          toast("Type what matters today and press Enter.");
+        },
+      }, icon("plus"), "Add your first priority");
+    }
+    if (!st.confirmed) return h("button", { class: "btn primary", onclick: (e) => keepPlan(e.currentTarget) }, "Keep this plan", icon("forward"));
+    return h("button", { class: "btn sm soft", onclick: () => openFinishDay(P) }, icon("moon"), "Finish day");
+  }
+
+  /** One line under the stages: where the day is, and what happens next on its own. */
+  function stageLine(P, st) {
+    const name = atlasName();
+    if (P.weekend) return P.priorities.length ? "The weekend: nothing runs on its own." : "The weekend: no plan, no nudges.";
+    if (st.current === "diary") {
+      return st.finishedBy === "night"
+        ? `The day closed itself at ${clockOnly(P.finishedAt)}. What's still open waits as a leftover.`
+        : `You finished the day at ${clockOnly(P.finishedAt)}. What you moved on waits in that day's plan.`;
+    }
+    if (st.current === "wrapup") return `Time to wrap up: tick off what's done and look over the diary, then finish the day. If you don't, it closes itself at ${hhmm(st.closeAt)}.`;
+    if (st.current === "work") {
+      const how = st.startedBy === "clock" ? `It started on its own at ${hhmm(st.planAt)}.` : "You started it.";
+      return st.confirmed ? `${how} Wrap-up at ${hhmm(st.wrapupAt)}.`
+        : `${how} Keep this plan to make it yours: ${name}'s later changes then wait for your Apply.`;
+    }
+    if (!P.priorities.length) {
+      return `What matters today? Add 3 to 5 priorities.${P.plan?.atlasDrafted ? "" : ` If ${name} hasn't drafted a plan by ${hhmm(st.planAt)}, the hub plans from what's waiting.`}`;
+    }
+    return `${P.plan?.proposed ? `${name} drafted this plan; change anything, and your changes stay. ` : ""}The day starts on its own at ${hhmm(st.planAt)}, or now with Keep this plan.`;
+  }
+
+  async function keepPlan(btn) {
+    const r = await act(btn, () => api("POST", "/api/planner/start", {}));
+    if (r) toast(r.curator === "asked" ? `Plan kept. ${atlasName()} is matching agents to your priorities.` : "Plan kept. It's yours now.");
   }
 
   // ---------- Atlas on the plan ----------
 
   const atlasName = () => S.atlas?.name || orchName();
-  const REV_KIND = { draft: "Morning draft", reply: "After your direction", midday: "Midday suggestion" };
+  const REV_KIND = { draft: "Morning draft", reply: "After your direction", midday: "Midday suggestion", fallback: "The hub's plan", chat: "After your message", update: "Atlas's update" };
   const REV_STATE = { applied: "applied", pending: "waiting for you", dismissed: "dismissed", undone: "undone", superseded: "replaced" };
   const TRIGGER_LABEL = { plan: "Plan draft", midday: "Midday re-plan", diary: "Diary draft", weekly: "Weekly review", curate: "Curation", check: "Check", check_workiq: "WorkIQ check" };
 
-  /** Who planned the day: Atlas's proposal and summary, or where Atlas is with it (drafting, offline, not yet). */
+  /** Who planned the day: Atlas's proposal and summary, the hub's fallback, or where Atlas is with it (drafting, offline, not yet). */
   function atlasBar(P) {
     const A = S.atlas;
-    if (!A?.sessionId) return null;
     const name = atlasName();
-    if (P.plan?.revision) {
-      return h("div", { class: "atlas-bar" },
-        h("span", { class: "atlas-badge" }, icon("sparkle"), P.plan.proposed ? `Proposed by ${name}` : `Planned with ${name}`, P.plan.at ? h("span", { class: "atlas-at" }, ` · ${clockOnly(P.plan.at)}`) : null),
-        P.plan.summary ? h("span", { class: "atlas-summary" }, P.plan.summary) : null);
+    const pl = P.plan || {};
+    if (pl.source === "hub") {
+      const why = !A?.sessionId ? "No planner session is chosen, so the hub planned from what was waiting."
+        : pl.fallback?.replaceable ? `${name} hasn't drafted today's plan yet. Its first draft replaces this one while you haven't changed it.`
+        : `${name} hasn't drafted today's plan yet. You've made this one yours, so its draft will wait for your Apply.`;
+      return h("div", { class: "atlas-bar hub-plan" },
+        h("span", { class: "atlas-badge" }, icon("inbox"), "The hub's plan", pl.at ? h("span", { class: "atlas-at" }, ` · ${clockOnly(pl.at)}`) : null),
+        h("span", { class: "atlas-summary grow" }, why),
+        A?.sessionId && !A.live ? openInCopilot(A.sessionId, "btn sm soft", `Open ${name}`) : null);
     }
-    if (P.phase !== "plan") return null;
+    if (!A?.sessionId) return null;
+    if (pl.revision) {
+      return h("div", { class: "atlas-bar" },
+        h("span", { class: "atlas-badge" }, icon("sparkle"), pl.proposed ? `Proposed by ${name}` : `Planned with ${name}`, pl.at ? h("span", { class: "atlas-at" }, ` · ${clockOnly(pl.at)}`) : null),
+        pl.summary ? h("span", { class: "atlas-summary" }, pl.summary) : null);
+    }
+    if (P.phase !== "plan" || P.weekend) return null;
     const t = A.triggers.find((x) => x.kind === "plan" && x.day === P.date);
     if (t?.status === "sent" && !t.stale && !["failed", "expired", "cancelled"].includes(t.messageStatus)) {
       return h("div", { class: "atlas-bar" }, h("span", { class: "atlas-badge" }, h("i", { class: "spinner" }), `${name} is drafting your plan…`));
     }
-    const scheduled = !!P.settings.atlas_triggers && !P.weekend;
+    const scheduled = !!P.settings.atlas_triggers;
     // A plan job Atlas missed still goes out when it's back, until half an hour before the check-in.
-    const catchUp = scheduled && t?.status !== "sent" && P.plan?.planBy && Date.now() < Date.parse(P.plan.planBy);
+    const catchUp = scheduled && t?.status !== "sent" && pl.planBy && Date.now() < Date.parse(pl.planBy);
+    const fallback = !pl.fallback ? ` If there's no plan by ${hhmm(pl.fallbackAt || P.settings.plan_at)}, the hub plans from what's waiting.` : "";
     if (!A.live) {
       return h("div", { class: "callout t-orange atlas-off" }, icon("moon"),
         h("div", { class: "grow" }, h("b", {}, `${name} is offline. `), catchUp
-          ? `When it's back before ${clockOnly(P.plan.planBy)}, it drafts today's plan. Plan here yourself in the meantime.`
-          : `It can't draft today's plan until it's running. Plan here yourself in the meantime.`),
+          ? `When it's back before ${clockOnly(pl.planBy)}, it drafts today's plan.${fallback}`
+          : `It can't draft today's plan until it's running.${fallback}`),
         openInCopilot(A.sessionId, "btn sm soft", "Open in Copilot"));
     }
     return h("div", { class: "atlas-bar" },
       h("span", { class: "atlas-badge" }, icon("sparkle"), t?.status === "missed" ? `No draft from ${name} yet: ${t.reason}`
-        : !scheduled || P.plan?.planDue ? `No plan from ${name} yet today` : `${name} drafts your plan at ${hhmm(P.settings.atlas_plan_at)}`),
+        : !scheduled || pl.planDue ? `No plan from ${name} yet today` : `${name} drafts your plan at ${hhmm(P.settings.atlas_plan_at)}`),
       h("span", { class: "grow" }),
       h("button", { class: "btn sm soft", onclick: (e) => sendDirection(e.currentTarget, "Please draft today's plan now.") }, "Ask it now"));
   }
@@ -2231,7 +2324,7 @@
         h("button", { class: "btn sm ghost", onclick: (e) => act(e.currentTarget, () => api("POST", `/api/plan/revisions/${change.rev}/undo`, {}), "Undone: back to the previous plan") }, icon("undo"), "Undo")) : null);
   }
 
-  /** A revision Atlas offered after the day started: nothing changes until the user applies it. */
+  /** A revision Atlas offered that waits for the user (D7): nothing changes until they apply it. */
   function pendingCallout(P) {
     const pd = P.plan?.pending;
     if (!pd) return null;
@@ -2239,7 +2332,8 @@
     return h("div", { class: "callout t-purple" }, icon("sparkle"),
       h("div", { class: "grow" },
         h("b", {}, `${atlasName()} suggests changes${pd.kind === "midday" ? " for the afternoon" : ""}: `), pd.changes || pd.summary || "a revised plan.",
-        pd.titles?.length ? h("div", { class: "muted small mt" }, pd.titles.join(" · ")) : null),
+        pd.titles?.length ? h("div", { class: "muted small mt" }, pd.titles.join(" · ")) : null,
+        pd.marks ? h("div", { class: "muted small" }, `It also marks ${plural(pd.marks, "item")} done or dropped; each can be undone.`) : null),
       h("button", { class: "btn sm primary", onclick: (e) => run(e.currentTarget, "apply", "Plan updated") }, "Apply"),
       h("button", { class: "btn sm ghost", onclick: (e) => run(e.currentTarget, "dismiss", "Dismissed") }, "Dismiss"));
   }
@@ -2281,26 +2375,6 @@
     return parts.join(" · ");
   }
 
-  function phaseCallout(P) {
-    if (P.phase === "wrapup") {
-      return h("div", { class: "callout t-indigo" }, icon("moon"),
-        h("div", { class: "grow" }, h("b", {}, "Time to wrap up. "), "Tick off what's done and look over the diary, then finish the day: what's left moves to tomorrow or next week, or gets dropped."),
-        h("button", { class: "btn sm primary", onclick: () => openFinishDay(P) }, "Finish day"));
-    }
-    if (P.phase === "finished") {
-      return h("div", { class: "callout t-green" }, icon("check"),
-        h("div", { class: "grow" }, h("b", {}, `Day finished at ${clockOnly(P.finishedAt)}. `), "What you moved on is waiting in that day's plan."),
-        h("button", { class: "btn sm soft", onclick: (e) => act(e.currentTarget, () => api("POST", "/api/planner/reopen-day", {}), "Day reopened") }, icon("undo"), "Reopen"));
-    }
-    return null;
-  }
-
-  async function startDay(btn) {
-    const proposed = !!S.planner?.plan?.proposed;
-    const r = await act(btn, () => api("POST", "/api/planner/start", {}));
-    if (r) toast(proposed ? "Plan accepted. Have a good day." : r.curator === "asked" ? `Day started. ${atlasName()} is matching agents to your priorities.` : "Day started.");
-  }
-
   function prioRow(p, P, rows) {
     const open = p.status === "open";
     return h("div", {
@@ -2315,13 +2389,22 @@
     h("div", { class: "prio-main" },
       ui.editing === p.id ? prioEditor(p) : h("div", { class: "prio-text" },
         h("span", { class: open ? "prio-t editable" : "prio-t", title: open ? "Click to edit" : null, onclick: open ? () => editPrio(p) : null }, p.text),
-        p.carried ? h("span", { class: "tag", title: `Carried over from an earlier day${p.slips > 1 ? `, ${p.slips} times` : ""}` }, p.slips > 1 ? `carried ×${p.slips}` : "carried over") : null),
+        p.carried ? h("span", { class: "tag", title: `From an earlier day${p.origin === "hub" ? "; the hub picked it" : p.origin === "atlas" ? `; ${atlasName()} picked it` : ""}${p.slips > 1 ? `, carried ${p.slips} times` : ""}` }, p.slips > 1 ? `from earlier ×${p.slips}` : "from earlier") : null,
+        p.mark ? markTag(p) : null),
       p.why && ui.editing !== p.id ? h("div", { class: "prio-why" }, p.why) : null,
       prioLine(p),
       open ? suggestionChips(p) : null,
       open && p.live?.status === "working" && partway(p.live.progressPct) ? h("div", { class: "prio-bar" }, bar(p.live.progressPct, "blue")) : null),
     h("div", { class: "prio-right" }, ownerChip(p), prioPill(p),
       h("button", { class: "more-btn", title: "More", "aria-label": `More for “${cut(p.text, 40)}”`, "aria-haspopup": "menu", onclick: (e) => openMenu(e.currentTarget, prioMenu(p, P, rows)) }, icon("more"))));
+  }
+
+  // Atlas marked it done or dropped: from the user's own chat with it, or in a revision they applied. Soft: one click undoes it.
+  function markTag(p) {
+    const name = atlasName();
+    return h("span", { class: "tag mark-tag", title: `${name} marked it ${p.mark.status}${p.mark.from === "chat" ? " after your message in its chat" : " in a change you applied"}` },
+      `${p.mark.status === "done" ? "Done" : "Dropped"} ${p.mark.from === "chat" ? "from your chat" : `by ${name}`}`,
+      h("button", { class: "link-btn", title: "Put it back as it was", onclick: (e) => prioPost(e.currentTarget, p.id, "unmark", {}, "Undone") }, icon("undo"), "Undo"));
   }
 
   function prioCheck(p) {
@@ -2537,33 +2620,66 @@
     return h("label", { class: "addbox" }, icon("plus"), input, h("kbd", {}, "Enter"));
   }
 
+  // Leftovers from earlier days, newest first: a checklist of the newest five (Show all for the rest), Keep selected to
+  // bring the ticked ones into today, Drop for one. What nobody touches for 3 workdays folds into the Backlog.
   function carryBox(P) {
-    const keepAll = async (btn) => {
+    const all = P.carryovers;
+    const sel = ui.carrySel;
+    for (const id of [...sel]) if (!all.some((c) => c.id === id)) sel.delete(id);
+    const list = ui.carryAll ? all : all.slice(0, 5);
+    const keepSelected = async (btn) => {
+      const ids = all.filter((c) => sel.has(c.id)).map((c) => c.id);
+      if (!ids.length) return;
       btn.disabled = true;
-      for (const c of P.carryovers) {
+      let kept = 0;
+      for (const id of ids) {
         try {
-          await api("POST", prioUrl(c.id, "keep"), {});
+          await api("POST", prioUrl(id, "keep"), {});
+          kept += 1;
+          sel.delete(id);
         } catch (err) {
           toast(err.message, "error");
           break;
         }
       }
       btn.disabled = false;
+      if (kept) toast(`${plural(kept, "item")} added to today`);
+      rerender();
     };
     const why = (c) => {
       const when = onDay(c.fromLabel);
       const base = c.reason === "pushed" ? `${c.cant ? `Couldn't do it (${c.cant.toLowerCase()}), pushed` : "Pushed"} ${when}`
         : c.reason === "blocked" ? `Couldn't do it ${when} (${(c.cant || "blocked").toLowerCase()})`
         : `Left open ${when}`;
-      return c.slips ? `${base} · carried over ${plural(c.slips, "time")} before` : base;
+      const slips = c.slips ? ` · carried over ${plural(c.slips, "time")} before` : "";
+      return `${base}${slips}${c.idle === 2 ? " · to the Backlog after today if nobody touches it" : ""}`;
     };
     return h("div", { class: "carry" },
-      h("div", { class: "carry-head" }, icon("inbox"), h("b", { class: "grow" }, `Waiting from earlier · ${P.carryovers.length}`),
-        P.carryovers.length > 1 ? h("button", { class: "btn sm soft", onclick: (e) => keepAll(e.currentTarget) }, "Keep all") : null),
-      P.carryovers.map((c) => h("div", { class: "carry-row" },
-        h("div", { class: "grow" }, h("div", { class: "carry-text" }, c.text), h("div", { class: "sub" }, why(c))),
-        h("button", { class: "btn sm soft", onclick: (e) => prioPost(e.currentTarget, c.id, "keep", {}, "Added to today") }, icon("plus"), "Keep"),
-        h("button", { class: "btn sm ghost", onclick: (e) => prioPost(e.currentTarget, c.id, "discard", {}, "Dropped") }, "Drop"))));
+      h("div", { class: "carry-head" }, icon("inbox"), h("b", { class: "grow" }, `Waiting from earlier · ${all.length}`),
+        all.length > 5 ? h("button", {
+          class: "link-btn",
+          "aria-expanded": ui.carryAll ? "true" : "false",
+          onclick: () => {
+            ui.carryAll = !ui.carryAll;
+            rerender();
+          },
+        }, ui.carryAll ? "Show the newest 5" : `Show all ${all.length}`) : null),
+      list.map((c) => h("div", { class: `carry-row${sel.has(c.id) ? " on" : ""}` },
+        h("label", { class: "carry-pick grow" },
+          h("input", {
+            type: "checkbox",
+            checked: sel.has(c.id),
+            onchange: (e) => {
+              if (e.target.checked) sel.add(c.id);
+              else sel.delete(c.id);
+              rerender();
+            },
+          }),
+          h("span", { class: "grow" }, h("span", { class: "carry-text" }, c.text), h("span", { class: "sub" }, why(c)))),
+        h("button", { class: "btn sm ghost", onclick: (e) => prioPost(e.currentTarget, c.id, "discard", {}, "Dropped") }, "Drop"))),
+      h("div", { class: "carry-foot" },
+        h("span", { class: "muted small grow" }, sel.size ? `${plural(sel.size, "item")} ticked` : "Tick what to bring into today."),
+        h("button", { class: "btn sm soft", disabled: !sel.size, onclick: (e) => keepSelected(e.currentTarget) }, icon("plus"), "Keep selected")));
   }
 
   function diaryCard(P) {
@@ -2905,8 +3021,11 @@
           tile(w.stats.done, `Done · ${w.stats.pct}%`, "green"),
           tile(w.stats.slipped, "Slipped twice or more", "orange"),
           tile(w.stats.blocked, "Couldn't do", "red")),
-        h("div", { class: "wk-days" }, w.days.map((d) => h("div", { class: `wk-day${d.today ? " today" : ""}` },
-          h("div", { class: "wk-day-l" }, d.label),
+        h("div", { class: "wk-days" }, w.days.map((d) => h("div", {
+          class: `wk-day${d.today ? " today" : ""}`,
+          title: d.closedBy === "night" ? "Closed by itself at night" : d.closedBy === "you" ? "You finished this day" : null,
+        },
+          h("div", { class: "wk-day-l" }, d.label, d.closedBy === "night" ? h("span", { class: "wk-closed", "aria-label": "closed by itself at night" }, icon("moon")) : null),
           h("div", { class: "wk-day-n" }, d.planned ? `${d.done}/${d.planned}` : "–"),
           bar(d.planned ? (d.done / d.planned) * 100 : 0, "green"))))),
       h("section", { class: "card pad" },
@@ -2927,6 +3046,7 @@
         w.blocked.length ? h("div", { class: "list" }, h("div", { class: "label" }, "Couldn't do"),
           w.blocked.map((b) => h("div", { class: "slip-row" }, icon("ban"), h("span", { class: "grow" }, b.text, b.note ? h("span", { class: "muted" }, ` · ${b.note}`) : null),
             b.days > 1 ? h("span", { class: "tag" }, `${b.days} days`) : null, h("span", { class: "tag" }, b.reason)))) : null),
+      backlogCard(w, r),
       h("section", { class: "card pad" },
         h("h2", { class: "panel-title" }, w.current ? "Focus for next week" : "Focus for the week after"),
         h("p", { class: "sub" }, `${r.goalsSource === "you" ? "Your goals." : r.goalsSource === "curator" ? `Proposed by ${atlasName()}; edit them freely.` : "Proposed from what's still open; edit them freely."} Accepted goals show on each morning's plan and steer the matching.`),
@@ -2949,6 +3069,25 @@
             h("span", { class: "achip" }, avatar(e, "xs"), h("span", { class: "achip-name" }, e.name)),
             h("span", {}, e.tasks), h("span", {}, e.prs || "–"), h("span", {}, e.tokens ? fmtNum(e.tokens) : "–"))))
           : h("p", { class: "muted" }, "No agent activity recorded for this week.")));
+  }
+
+  // The Backlog (P1): leftovers nobody touched for 3 workdays. Accepting this week's review clears what's still in it;
+  // nothing is deleted, and anything cleared can be brought back to today.
+  function backlogCard(w, r) {
+    const backlog = w.backlog || [];
+    const cleared = w.cleared || [];
+    if (!backlog.length && !cleared.length) return null;
+    const row = (c, isCleared) => h("div", { class: "slip-row backlog-row" }, icon(isCleared ? "check" : "inbox"),
+      h("span", { class: "grow" }, c.text, h("span", { class: "muted" }, ` · from ${shortDate(c.fromDate)}${c.slips ? `, carried ${plural(c.slips, "time")}` : ""}`)),
+      h("button", { class: "btn sm soft", title: "Put it on today's list", onclick: (e) => prioPost(e.currentTarget, c.id, "keep", {}, "Back on today's list") }, icon("plus"), "Bring back"),
+      isCleared ? null : h("button", { class: "btn sm ghost", onclick: (e) => prioPost(e.currentTarget, c.id, "discard", {}, "Dropped") }, "Drop"));
+    return h("section", { class: "card pad" },
+      h("h2", { class: "panel-title" }, w.current ? `Backlog · ${backlog.length}` : "Cleared from the Backlog"),
+      h("p", { class: "sub" }, w.current
+        ? `Leftovers nobody touched for 3 workdays.${r.acceptedAt ? "" : " Accepting the review clears what's still here; nothing is deleted, and you can bring any back."}`
+        : "What this week's review cleared from the Backlog."),
+      backlog.length ? h("div", { class: "list" }, backlog.map((c) => row(c, false))) : null,
+      cleared.length ? h("div", { class: "list" }, h("div", { class: "label" }, `Cleared by this review · ${cleared.length}`), cleared.map((c) => row(c, true))) : null);
   }
 
   // ---------- page: the one-page home ----------
@@ -3005,9 +3144,10 @@
   function homeNote(n) {
     if (!n) return null;
     const who = atlasName();
-    const sub = n.byAtlas ? `${who}'s top 3${n.at ? ` · ${clockOnly(n.at)}` : ""}`
+    const sub = n.source === "atlas" ? `${who}'s top 3${n.at ? ` · ${clockOnly(n.at)}` : ""}`
+      : n.source === "hub" ? `The hub's plan${n.at ? ` · ${clockOnly(n.at)}` : ""}: ${who} hasn't drafted today's yet`
       : n.weekend ? "The weekend: no plan today"
-      : `${who} writes it at ${hhmm(n.planAt || "08:00")} on weekdays. Until then, the top of your list.`;
+      : `${who} writes it at ${hhmm(n.planAt || "08:00")} on weekdays, or the hub at ${hhmm(n.fallbackAt || "09:00")} if ${who} hasn't. Until then, the top of your list.`;
     const meetings = n.meetings.length
       ? h("div", { class: "note-meet", title: n.meetings.map((m) => `${hhmm(m.start)}${m.end ? `–${hhmm(m.end)}` : ""} ${m.title}`).join("\n") },
         icon("calendar"), h("span", { class: "note-meet-list" }, n.meetings.map((m, i) => [i ? h("span", { class: "dotsep" }, "·") : null, h("b", {}, hhmm(m.start)), " ", m.title])))

@@ -155,13 +155,13 @@ function doneRows(model, cards, scope, who, today) {
 }
 
 /**
- * Your list: today's open items in order (Atlas's order once it has planned), then what earlier days left open, newest
- * day first and each day in its own order, so before Atlas plans today yesterday's plan leads.
+ * Your list: today's open items in the plan's order (Atlas's, or the hub's fallback), then what earlier days left open,
+ * newest day first and each day in its own order, so before the day is planned yesterday's plan leads.
  * The morning note shows the first three; the rest are plain lines you can remove.
  */
 function noteAndList(P) {
   if (!P) return { note: null, list: [] };
-  // The planner lists leftovers oldest day first; the sort is stable, so each day keeps its order.
+  // The planner lists leftovers newest day first already; sorting again (stable) keeps each day's order.
   const leftovers = [...(P.carryovers || [])].sort((a, b) => String(b.fromDate || "").localeCompare(String(a.fromDate || "")));
   const items = [
     ...(P.priorities || [])
@@ -174,10 +174,12 @@ function noteAndList(P) {
     note: {
       date: P.date,
       weekend: !!P.weekend,
-      // Atlas has planned today, so the list is in its order; before that, the top of the list stands in.
-      byAtlas: (P.plan?.revision || 0) > 0,
+    // Who planned today: Atlas, the hub's fallback, or nobody yet (the top of the list stands in).
+    source: P.plan?.source ?? null,
+    byAtlas: P.plan?.source === "atlas",
       at: P.plan?.at ?? null,
       planAt: P.settings?.atlas_plan_at ?? null,
+    fallbackAt: P.settings?.plan_at ?? null,
       top: items.slice(0, TOP),
       meetings: (P.plan?.day?.meetings || []).map((m) => ({ start: m.start, end: m.end ?? null, title: m.title })),
       // Atlas told the hub about the day (calendar included), so no meetings means none.

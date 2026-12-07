@@ -1,6 +1,32 @@
 import { DatabaseSync } from "node:sqlite";
 import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 import { newSessionState, applyEvent, activityLine } from "./reducer.mjs";
+
+// hub.db's schema version (PRAGMA user_version). Raise it with every change to the tables here or in planner.mjs; an
+// existing hub.db from before is copied to backups/ first. 0 is every hub.db before Agent Hub 0.8.
+export const SCHEMA_VERSION = 1;
+
+/** "20261207-091500" in local time, for backup names. */
+function stamp(t = Date.now()) {
+  const d = new Date(t);
+  const p = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+}
+
+/**
+ * A consistent copy of an open database (SQLite's "vacuum into", safe in WAL mode) at backups/hub-v<from>-<stamp>.db next to it.
+ * Returns the copy's path. Throws when it can't be written: then nothing is migrated.
+ */
+export function backupDatabase(db, dbPath, from) {
+  const dir = path.join(path.dirname(dbPath), "backups");
+  fs.mkdirSync(dir, { recursive: true });
+  let file = path.join(dir, `hub-v${from}-${stamp()}.db`);
+  for (let i = 2; fs.existsSync(file); i++) file = path.join(dir, `hub-v${from}-${stamp()}-${i}.db`);
+  db.exec(`vacuum into '${file.replace(/'/g, "''")}'`);
+  return file;
+}
 
 export const LIVE_MS = 90_000;
 const SEEN_LIMIT = 4000;
@@ -37,9 +63,20 @@ export class Store {
   constructor(dbPath) {
     this.db = new DatabaseSync(dbPath);
     // busy_timeout first: a second hub starting at the same moment must wait for the lock, not crash on it.
+    this.db.exec("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;");
+    // An existing hub.db at an older schema version is backed up before any table changes (here or in the planner).
+    const from = Number(this.db.prepare("PRAGMA user_version").get()?.user_version) || 0;
+    const existing = this.db.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table'").get().n > 0;
+    this.schema = { from, to: SCHEMA_VERSION, backup: null };
+    if (existing && from < SCHEMA_VERSION) {
+      try {
+        this.schema.backup = backupDatabase(this.db, dbPath, from);
+      } catch (err) {
+        this.db.close();
+        throw new Error(`hub.db needs an update (schema ${from} to ${SCHEMA_VERSION}), but its backup couldn't be written, so nothing was changed: ${err?.message || err}`);
+      }
+    }
     this.db.exec(`
-      PRAGMA busy_timeout = 5000;
-      PRAGMA journal_mode = WAL;
       CREATE TABLE IF NOT EXISTS sessions (
         id TEXT PRIMARY KEY,
         state_json TEXT NOT NULL,
@@ -510,6 +547,11 @@ export class Store {
   pruneActivity() {
     this.q.pruneActivity.run(ACTIVITY_KEEP);
     this.q.pruneReviews.run(new Date(Date.now() - 14 * 24 * 3600_000).toISOString());
+  }
+
+  /** Records the schema version once every table is up to date (the planner calls this after its own changes). */
+  finishMigration() {
+    if (this.schema.from < SCHEMA_VERSION) this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
   }
 
   close() {

@@ -28,19 +28,54 @@ Use the dashboard's two words, and its numbers, in the plan, the diary and your 
 - **Needs you:** a question, plan, form or permission a session waits on the user for (a task's
   `needs`, in column `needs`). Only these block an agent.
 - **To review:** a result the user hasn't read yet (column `review`). It isn't "needs you", even
-  when it ends with a question.
+  when it ends with a question. A result that came within 10 minutes of the user's own message to
+  that session counts as **answered live** (they most likely watched it arrive) and leaves To review
+  on its own.
 
 `counts.needs_you` and `counts.to_review` in the context are the totals every page shows.
 
+## How the day runs
+
+- The day starts at the user's plan time (`plan_at`) once it has a plan, or earlier when they keep
+  the plan. Nobody has to click Start. A day nobody finished closes itself at night.
+- If you haven't drafted by `plan_at`, the hub writes a fallback plan (`today.plan.source` is
+  `"hub"`): up to 5 leftovers, ranked by what waits on the user, slips and age.
+- Leftovers nobody touched for 3 workdays fold into the **Backlog** (`today.backlog`), which the
+  weekly review clears. Don't pick from it unless the user asks.
+- Your own proposals the user never touched don't carry over to the next day. Propose one again if
+  it still matters.
+
+## Writing the plan
+
+- Give every item an `owner`: the agent key of the agent doing it, `"you"` for the user's own work,
+  or `"new_agent"`. Rank by what waits on the user (`inputs.needs_you`), then by what's in flight.
+- Pick at most 5 items the day doesn't have yet: new ones and leftovers. The user's and their
+  agents' own items don't count, and you never remove those.
+- When your revision applies (`today.plan.next_revision` says which):
+  - at once before the day starts;
+  - at once when it's your first draft and the hub's fallback is untouched: yours replaces it;
+  - at once when it's your first revision within 30 minutes of the user's own message to you (your
+    chat, Ask Atlas or a plan direction);
+  - otherwise it waits for the user's Apply.
+- **Done and dropped:** only when the user tells you in chat that items are done or dropped, add
+  `marks` (`[{ "priority_id": "...", "status": "done" | "dropped" }]`, at most 5). They're soft: the
+  dashboard labels them "from your chat", and the user can undo each one. Never mark anything on your
+  own, and never try to delete an item.
+
 ## The jobs
 
-- **plan:** draft today's plan with `PUT /api/plan/draft` while `due.plan` is set.
-- **midday:** suggest changes for the afternoon, only if they're needed (`due.midday`).
+- **plan:** draft today's plan with `PUT /api/plan/draft` while `due.plan` is set, even when the
+  hub's fallback is already there.
+- **midday:** suggest changes for the afternoon, only if they're needed (`due.midday`). They wait
+  for the user's Apply.
 - **diary:** draft the work diary with `PUT /api/curator/diary-draft` (`due.diary`). Include what
   you sent other sessions today (`atlas_sends`).
 - **weekly:** draft the week's review (`due.weekly_review`).
 - **curate:** refresh the overlay with `PUT /api/curator/overlay`, and handle anything else in `due`.
 - **check:** make the one call the message asks for, then stop.
+
+End your reply to every plan, midday, diary and weekly job with a three-line summary, for the user
+who opens your chat in Copilot: what you did, what waits on them, and what's next.
 
 ## Meetings
 

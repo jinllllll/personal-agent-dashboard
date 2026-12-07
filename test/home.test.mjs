@@ -93,9 +93,10 @@ test("the morning note: the top 3 of the open list in its order and the asks for
     date: "2026-06-10",
     weekend: false,
     evening: false,
-    settings: { atlas_plan_at: "08:00" },
+    settings: { atlas_plan_at: "08:00", plan_at: "09:00" },
     plan: {
       revision: 1,
+      source: "atlas",
       at: at(-420),
       day: {
         summary: null,
@@ -128,10 +129,13 @@ test("the morning note: the top 3 of the open list in its order and the asks for
   assert.deepEqual(h.list.map((p) => [p.id, p.carried, p.from]), [
     ["p4", false, null], ["c2", true, "Yesterday"], ["c3", true, "Yesterday"], ["c4", true, "Yesterday"], ["c1", true, "Monday"],
   ]);
-  assert.deepEqual([h.note.byAtlas, h.note.meetingsKnown, h.note.meetings.map((m) => m.title), h.note.diary], [true, true, ["Standup"], null]);
+  assert.deepEqual([h.note.byAtlas, h.note.source, h.note.meetingsKnown, h.note.meetings.map((m) => m.title), h.note.diary], [true, "atlas", true, ["Standup"], null]);
   assert.deepEqual(h.note.asks, planner.plan.day.asks, "one line each, with its link");
+  // The hub's fallback plan says so: Atlas hasn't drafted.
+  h = home([], { planner: { ...planner, plan: { ...planner.plan, source: "hub" } } });
+  assert.deepEqual([h.note.byAtlas, h.note.source, h.note.fallbackAt], [false, "hub", "09:00"]);
   // Before Atlas plans the day, yesterday's leftovers lead, in yesterday's order.
-  h = home([], { planner: { ...planner, priorities: [], evening: true, plan: { revision: 0, at: null, day: null } } });
+  h = home([], { planner: { ...planner, priorities: [], evening: true, plan: { revision: 0, source: null, at: null, day: null } } });
   assert.deepEqual([h.note.top.map((p) => p.id), h.list.map((p) => p.id)], [["c2", "c3", "c4"], ["c1"]]);
   assert.deepEqual([h.note.byAtlas, h.note.meetingsKnown, h.note.asks, h.note.diary?.markdown], [false, false, [], "### Today\n- Shipped it"]);
 });

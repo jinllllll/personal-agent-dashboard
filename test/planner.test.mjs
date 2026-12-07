@@ -3,8 +3,9 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { Store } from "../hub/store.mjs";
-import { Planner, pushTarget, cleanDayBlock, withoutOfficeHours } from "../hub/planner.mjs";
+import { DatabaseSync } from "node:sqlite";
+import { Store, SCHEMA_VERSION } from "../hub/store.mjs";
+import { Planner, pushTarget, cleanDayBlock, withoutOfficeHours, diaryMarkdown, indexModel } from "../hub/planner.mjs";
 
 // November 2026: the 23rd is a Monday, the 27th a Friday, the 28th a Saturday.
 const at = (d, hh, mm = 0) => new Date(2026, 10, d, hh, mm).getTime();
@@ -292,7 +293,7 @@ test("a revision answering the user's direction applies at once and can be undon
     assert.deepEqual([r2.state, r2.kind], ["applied", "reply"]);
     assert.deepEqual(planner.list(day(24)).map((r) => r.text), ["A", "C"]);
     assert.deepEqual(planner.directionsView(day(24)).map((d) => [d.id, d.status, d.appliedRevision]), [["d1", "applied", 2]]);
-    assert.deepEqual(planner.planView(day(24)).last, { rev: 2, at: new Date(at(24, 9, 5)).toISOString(), kind: "reply", changes: "Swapped B for C", inReplyTo: "d1" });
+    assert.deepEqual(planner.planView(day(24)).last, { rev: 2, at: new Date(at(24, 9, 5)).toISOString(), kind: "reply", changes: "Swapped B for C", inReplyTo: "d1", basis: "prompt" });
 
     planner.undo(day(24), 2);
     assert.deepEqual(planner.list(day(24)).map((r) => r.text), ["A", "B"], "back to revision 1");
@@ -359,7 +360,7 @@ test("Atlas's schedule: weekday jobs in their windows, curation only after chang
 
 test("a job Atlas couldn't take stays due while its window is open and goes out once; after the window it stays missed", () => {
   withPlanner(({ planner, set }) => {
-    const due = () => planner.dueTriggers().map((t) => `${t.skip ? "skip " : ""}${t.key}${t.retry ? " (retry)" : ""}`);
+    const due = () => planner.dueTriggers().filter((t) => !t.wait).map((t) => `${t.skip ? "skip " : ""}${t.key}${t.retry ? " (retry)" : ""}`);
     set(24, 8, 0);
     const [plan] = planner.dueTriggers();
     planner.recordTrigger(plan, "missed", "Atlas isn't running");
@@ -406,13 +407,17 @@ test("due.plan and due.midday follow their jobs' windows, so a later turn doesn'
   });
 });
 
-test("the 9:00 nudge says the plan is ready when Atlas drafted one", () => {
+test("the 9:00 nudge names the top three and what their agents are doing, and who planned the day", () => {
   withPlanner(({ planner, set }) => {
     set(24, 8, 0);
-    planner.saveDraft(day(24), { items: [item("A"), item("B")] }, { base: 0 });
+    planner.saveDraft(day(24), { items: [item("A"), item("B", { owner: "you" })] }, { base: 0 });
+    planner.add(day(24), "C", { links: [{ agent_key: "a1" }] });
+    planner.add(day(24), "D");
     set(24, 9, 1);
-    const n = planner.dueNudges(EMPTY).find((x) => x.kind === "plan");
-    assert.deepEqual([n.title, n.body], ["Your plan for today is ready", "Atlas proposed 2 priorities. Change anything you like, then accept the plan."]);
+    const n = planner.dueNudges(model({ agents: [agent("a1", "Agent One", { status: "working" })] })).find((x) => x.kind === "plan");
+    assert.deepEqual([n.title, n.body], ["Your top 3 for today, planned by Atlas", "1. A\n2. B (you)\n3. C (Agent One: working)"]);
+    set(24, 14, 0);
+    assert.equal(planner.dueNudges(EMPTY).find((x) => x.kind === "plan")?.skip, true, "a top three after the check-in would be stale");
   });
 });
 
@@ -439,4 +444,286 @@ test("office hours never make the meeting list: any meeting with \"Office Hour\"
   assert.equal(cleanDayBlock({ meetings: [{ start: "10:00", title: "office hours" }] }), null, "nothing else in the block");
   // A block stored before the rule is filtered when it's read.
   assert.deepEqual(withoutOfficeHours({ meetings: [{ start: "10:00", title: "Office Hours" }], asks: [{ source: "email", from: "x", summary: "y" }] }).meetings, []);
+});
+
+// ---------- the day runs itself (0.8) ----------
+
+const waitingOn = (key, name) => model({
+  agents: [agent(key, name, { status: "needs" })],
+  items: [{ id: "s1#q1", type: "question", agentKey: key, taskId: "s1", cardId: "s1", text: "Which branch?", since: null }],
+});
+
+test("Atlas offline: at plan_at the hub plans up to 5 leftovers (what waits on you, slips, age); yours and your agents' aren't capped, and the day runs without a click", () => {
+  withPlanner(({ planner, set }) => {
+    set(20, 10); // Friday the 20th
+    const old = planner.add(day(20), "Old report");
+    set(23, 10);
+    planner.keep(old.id, day(23));
+    for (const t of ["B", "C", "D", "E", "F"]) planner.add(day(23), t);
+    planner.add(day(23), "G for Agent One", { links: [{ agent_key: "a1" }] });
+    set(24, 8, 0);
+    planner.add(day(24), "Added by an agent", { origin: "agent" });
+    planner.add(day(24), "Mine today");
+    const m = waitingOn("a1", "Agent One");
+    set(24, 8, 59);
+    assert.deepEqual([planner.tick(m).fallback, planner.dayInfo(day(24)).startedAt], [null, null], "nothing before plan_at");
+    set(24, 9, 0);
+    assert.deepEqual(planner.tick(m).fallback, { rev: 1, picks: 5 });
+    assert.deepEqual(planner.list(day(24)).map((r) => r.text), ["Mine today", "G for Agent One", "Old report", "B", "C", "D", "Added by an agent"],
+      "your item, then the picks (an agent waiting on you, the slipped one, then the oldest), then your agent's; nothing of theirs or yours is capped");
+    assert.deepEqual(planner.carryovers(day(24)).map((c) => c.text), ["E", "F"], "the rest wait as leftovers");
+    const v = planner.view(m);
+    assert.deepEqual([v.plan.source, v.plan.fallback.picks, v.plan.fallback.replaceable, v.stage.current, v.stage.startedBy, v.startedAt],
+      ["hub", 5, true, "work", "clock", new Date(at(24, 9, 0)).toISOString()]);
+    assert.equal(planner.tick(m).fallback, null, "once a day");
+    const n = planner.dueNudges(m).find((x) => x.kind === "plan");
+    assert.deepEqual([n.title, n.body], ["Your top 3 for today, planned by the hub", "1. Mine today\n2. G for Agent One (Agent One: needs you)\n3. Old report"]);
+    // Midday, wrap-up and the diary come due though nobody started the day.
+    set(24, 13, 30);
+    assert.ok(planner.dueTriggers().some((t) => t.key === "midday:2026-11-24" && !t.wait && !t.skip));
+    set(24, 17, 0);
+    assert.ok(planner.dueTriggers().some((t) => t.key === "diary:2026-11-24" && !t.wait && !t.skip));
+    set(24, 17, 30);
+    assert.ok(planner.dueNudges(m).some((x) => x.kind === "wrapup" && !x.skip));
+  });
+});
+
+test("a late first draft from Atlas replaces the hub's untouched fallback; once you've touched or kept it, Atlas's draft waits", () => {
+  withPlanner(({ planner, set }) => {
+    set(23, 10);
+    for (const t of ["A", "B", "C"]) planner.add(day(23), t);
+    set(24, 9, 0);
+    planner.tick(EMPTY);
+    const rows = planner.list(day(24));
+    assert.deepEqual(rows.map((r) => [r.text, r.origin]), [["A", "hub"], ["B", "hub"], ["C", "hub"]]);
+    assert.equal(planner.due(EMPTY).plan, day(24), "Atlas's plan job still waits for its own draft");
+    set(24, 10, 30);
+    const r = planner.saveDraft(day(24), { items: [item("B, first", { id: rows[1].id }), item("Write the doc")] }, { base: 1 });
+    assert.deepEqual([r.state, r.kind, r.basis], ["applied", "draft", "replaces"]);
+    assert.deepEqual(planner.list(day(24)).map((x) => x.text), ["B, first", "Write the doc"], "Atlas's plan in its order; the hub's other picks are withdrawn");
+    assert.deepEqual(planner.carryovers(day(24)).map((x) => [x.text, x.status, x.pushedTo]), [["A", "open", null], ["C", "open", null]], "back with the leftovers, as they were");
+    assert.deepEqual([planner.planView(day(24)).source, planner.due(EMPTY).plan], ["atlas", null]);
+
+    // The next day you reword one of the hub's picks first: Atlas's late draft then waits for your Apply.
+    set(25, 9, 0);
+    planner.tick(EMPTY);
+    const first = planner.list(day(25))[0];
+    planner.update(first.id, { text: "Reworded by you" });
+    set(25, 10, 30);
+    const late = planner.saveDraft(day(25), { items: [item("Something else")] }, { base: 1 });
+    assert.deepEqual([late.state, late.basis, planner.list(day(25))[0].text], ["pending", null, "Reworded by you"]);
+
+    // And on the day after, Keep this plan makes the hub's plan yours.
+    set(26, 9, 0);
+    planner.tick(EMPTY);
+    planner.start(day(26));
+    set(26, 10, 30);
+    assert.equal(planner.saveDraft(day(26), { items: [item("Anything")] }, { base: 1 }).state, "pending");
+    assert.deepEqual([planner.dayInfo(day(26)).startedBy, !!planner.dayInfo(day(26)).confirmedAt], ["clock", true]);
+  });
+});
+
+test("D7: only Atlas's first revision within 30 minutes of your own message applies at once; others wait for Apply", () => {
+  withPlanner(({ planner, set }) => {
+    set(24, 8, 0);
+    assert.equal(planner.saveDraft(day(24), { items: [item("A"), item("B")] }, { base: 0 }).basis, "early", "before the day starts");
+    set(24, 10, 0);
+    const asked = at(24, 9, 45);
+    const first = planner.saveDraft(day(24), { changes: "C first", items: [item("C")] }, { base: 1, promptAt: asked });
+    assert.deepEqual([first.state, first.kind, first.basis], ["applied", "chat", "prompt"]);
+    set(24, 10, 5);
+    assert.equal(planner.saveDraft(day(24), { changes: "And D", items: [item("D")] }, { base: 2, promptAt: asked }).state, "pending", "only the first after your message");
+    set(24, 11, 0);
+    assert.equal(planner.saveDraft(day(24), { changes: "E", items: [item("E")] }, { base: 2, promptAt: at(24, 10, 29) }).state, "pending", "31 minutes after your message");
+    assert.equal(planner.saveDraft(day(24), { changes: "F", items: [item("F")] }, { base: 2 }).state, "pending", "nobody asked");
+    set(24, 11, 10);
+    assert.equal(planner.saveDraft(day(24), { changes: "G", items: [item("G")] }, { base: 2, promptAt: at(24, 11, 5) }).state, "applied", "a new message, and the first since");
+    assert.deepEqual(planner.plans(day(24)).map((p) => `${p.rev} ${p.state}`), ["1 applied", "2 applied", "3 superseded", "4 superseded", "5 superseded", "6 applied"]);
+  });
+});
+
+test("Atlas's done and dropped marks are soft: labelled, undoable one by one or with their revision, never a delete", () => {
+  withPlanner(({ planner, set }) => {
+    set(24, 9, 0);
+    const [a, b, c] = ["A", "B", "C"].map((t) => planner.add(day(24), t));
+    set(24, 10, 0);
+    const r = planner.saveDraft(day(24), { changes: "A is done, B dropped", items: [], marks: [{ priorityId: a.id, status: "done" }, { priorityId: b.id, status: "dropped" }] }, { base: 0, promptAt: at(24, 9, 50) });
+    assert.equal(r.state, "applied");
+    assert.deepEqual(planner.view(EMPTY).priorities.map((p) => [p.text, p.status, p.mark?.from ?? null]), [["A", "done", "chat"], ["B", "dropped", "chat"], ["C", "open", null]]);
+    assert.equal(planner.list(day(24)).length, 3, "nothing deleted");
+    planner.unmark(a.id);
+    assert.deepEqual([planner.get(a.id).status, planner.get(a.id).mark], ["open", null]);
+    planner.undo(day(24), r.rev);
+    assert.equal(planner.get(b.id).status, "open", "undoing the revision takes its marks back");
+    // A revision that waits carries its marks until you apply it; then they read as Atlas's, not your chat's.
+    set(24, 11, 0);
+    const later = planner.saveDraft(day(24), { changes: "C is done", items: [], marks: [{ priorityId: c.id, status: "done" }] }, { base: 0 });
+    assert.deepEqual([later.state, planner.get(c.id).status, planner.planView(day(24)).pending.marks], ["pending", "open", 1]);
+    planner.applyPending(day(24), later.rev);
+    assert.deepEqual([planner.get(c.id).status, planner.get(c.id).mark.from], ["done", "atlas"]);
+    planner.update(c.id, { done: false });
+    assert.equal(planner.get(c.id).mark, null, "your own change replaces the mark");
+  });
+});
+
+test("Atlas's proposals you never touched don't carry over or count as planned; what it carried in from earlier still does", () => {
+  withPlanner(({ planner, set }) => {
+    set(23, 10);
+    const old = planner.add(day(23), "Yours from Monday");
+    set(24, 8, 0);
+    planner.saveDraft(day(24), { items: [item("Atlas's idea"), item("Picked up", { id: old.id }), item("Taken up")] }, { base: 0 });
+    planner.update(planner.list(day(24)).find((r) => r.text === "Taken up").id, { text: "Taken up, by you" });
+    set(25, 9, 0);
+    assert.deepEqual(planner.carryovers(day(25)).map((c) => c.text).sort(), ["Picked up", "Taken up, by you"]);
+    assert.equal(planner.weekView("2026-11-23", EMPTY).stats.planned, 2, "the idea nobody took up isn't counted");
+    const md = diaryMarkdown({ day: day(24), rows: planner.list(day(24)), idx: indexModel(EMPTY), today: day(25) });
+    assert.doesNotMatch(md, /Atlas's idea/);
+    assert.match(md, /- 1 suggestion nobody took up/);
+  });
+});
+
+test("P1: leftovers nobody touched for 3 workdays fold into the Backlog however often the hub carries them; the weekly review clears it, nothing is deleted, and any can come back", () => {
+  withPlanner(({ planner, set }) => {
+    set(23, 10);
+    planner.add(day(23), "Stale");
+    planner.add(day(23), "Kept fresh");
+    set(24, 9, 0);
+    planner.tick(EMPTY);
+    set(25, 9, 0);
+    planner.tick(EMPTY);
+    planner.update(planner.list(day(25)).find((r) => r.text === "Kept fresh").id, { text: "Kept fresh, edited" });
+    set(26, 9, 0);
+    planner.tick(EMPTY);
+    assert.deepEqual(planner.list(day(26)).map((r) => r.text).sort(), ["Kept fresh, edited", "Stale"], "carried in by the hub each morning");
+    set(27, 9, 0);
+    planner.tick(EMPTY);
+    assert.deepEqual(planner.list(day(27)).map((r) => r.text), ["Kept fresh, edited"], "touched on Wednesday, so it's still offered");
+    assert.deepEqual(planner.backlog(day(27)).map((r) => [r.text, r.day]), [["Stale", day(26)]], "untouched since Monday: three workdays");
+    assert.deepEqual(planner.view(EMPTY).backlog.count, 1);
+
+    planner.acceptReview("2026-11-23", { markdown: "A week", goals: [] });
+    assert.deepEqual([planner.backlog(day(27)).length, planner.carryovers(day(27)).length], [0, 0], "the review cleared it");
+    const [cleared] = planner.weekView("2026-11-23", EMPTY).cleared;
+    assert.equal(cleared.text, "Stale");
+    assert.ok(planner.get(cleared.id), "nothing is deleted");
+    planner.reopenReview("2026-11-23");
+    assert.equal(planner.backlog(day(27)).length, 1, "reopening the review puts it back");
+    planner.acceptReview("2026-11-23", { markdown: "A week", goals: [] });
+    const back = planner.keep(cleared.id, day(27));
+    assert.deepEqual([back.text, back.day, back.origin, planner.weekView("2026-11-23", EMPTY).cleared.length], ["Stale", day(27), "you", 0]);
+  });
+});
+
+test("a day nobody finished closes itself at night, labelled, keeping the hub's diary as its record; one you reopened stays open", () => {
+  withPlanner(({ planner, set }) => {
+    set(24, 9, 0);
+    const p = planner.add(day(24), "Ship it");
+    set(24, 20, 59);
+    assert.deepEqual(planner.closeDays(EMPTY), []);
+    set(24, 21, 0);
+    assert.deepEqual(planner.closeDays(EMPTY), [day(24)]);
+    const info = planner.dayInfo(day(24));
+    assert.deepEqual([info.finishedBy, info.finishedAt, planner.get(p.id).status], ["night", at(24, 21, 0), "open"], "nothing on the list moves");
+    assert.match(info.recordMd, /- \[ \] Ship it: still open/);
+    assert.deepEqual([planner.view(EMPTY).stage.current, planner.view(EMPTY).stage.finishedBy], ["diary", "night"]);
+    planner.reopenDay(day(24));
+    set(24, 21, 30);
+    assert.deepEqual(planner.closeDays(EMPTY), [], "you reopened it: it stays open");
+    // A night the hub was down: the day closes on its next tick, at that night's time.
+    set(25, 9, 0);
+    planner.add(day(25), "Another");
+    set(26, 8, 0);
+    assert.deepEqual([planner.closeDays(EMPTY), planner.dayInfo(day(25)).finishedAt], [[day(25)], at(25, 21, 0)]);
+    set(26, 9, 0);
+    planner.add(day(26), "Third");
+    set(26, 17, 40);
+    planner.finish(day(26));
+    assert.deepEqual(planner.weekView("2026-11-23", EMPTY).days.filter((d) => d.closedBy).map((d) => [d.label, d.closedBy]), [["Wed", "night"], ["Thu", "you"]]);
+  });
+});
+
+test("Atlas's jobs say why they wait, and a skipped one keeps the real reason; the plan job waits only for Atlas's own draft", () => {
+  withPlanner(({ planner, set }) => {
+    const record = () => {
+      for (const t of planner.dueTriggers()) planner.recordTrigger(t, t.skip ? "skipped" : t.wait ? "waiting" : "missed", t.reason || (t.skip || t.wait ? null : "Atlas isn't running"));
+    };
+    const status = (key) => [planner.trigger(key)?.status, planner.trigger(key)?.reason];
+    set(23, 10);
+    planner.add(day(23), "Left over");
+    set(24, 8, 0);
+    record();
+    set(24, 9, 0);
+    planner.tick(EMPTY);
+    assert.deepEqual(planner.dueTriggers().map((t) => `${t.key}${t.retry ? " (retry)" : ""}`), ["plan:2026-11-24 (retry)"], "the hub's fallback doesn't stop Atlas's plan job");
+    planner.recordTrigger({ key: "plan:2026-11-24", kind: "plan", day: day(24) }, "sent", null, "m-1");
+    planner.saveDraft(day(24), { items: [item("Left over", { id: planner.list(day(24))[0].id })] }, { base: 1 });
+    planner.update(planner.list(day(24))[0].id, { done: true });
+    set(24, 13, 30);
+    record();
+    assert.deepEqual(status("midday:2026-11-24"), ["waiting", "nothing open"]);
+    set(24, 15, 0);
+    record();
+    assert.deepEqual(status("midday:2026-11-24"), ["skipped", "nothing open"], "the real reason, not just that its time passed");
+    // The hub was down for the whole window: the skip says so.
+    set(25, 9, 0);
+    planner.add(day(25), "Open item");
+    set(25, 15, 0);
+    record();
+    assert.match(status("midday:2026-11-25")[1], /never got a turn/);
+  });
+});
+
+test("hub.db: an older database is backed up before its schema changes; a new or current one isn't", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-schema-"));
+  try {
+    const file = path.join(dir, "hub.db");
+    const old = new DatabaseSync(file);
+    old.exec(`CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL); INSERT INTO settings VALUES ('marker', '"from before"');`);
+    old.close();
+    let store = new Store(file);
+    new Planner(store);
+    assert.equal(store.schema.from, 0);
+    assert.ok(store.schema.backup && fs.existsSync(store.schema.backup), "a copy in backups/");
+    const copy = new DatabaseSync(store.schema.backup, { readOnly: true });
+    assert.deepEqual([copy.prepare("SELECT value FROM settings WHERE key = 'marker'").get().value, copy.prepare("PRAGMA user_version").get().user_version], ['"from before"', 0]);
+    copy.close();
+    assert.equal(store.db.prepare("PRAGMA user_version").get().user_version, SCHEMA_VERSION);
+    store.close();
+    store = new Store(file);
+    assert.deepEqual([store.schema.from, store.schema.backup], [SCHEMA_VERSION, null], "already current");
+    store.close();
+    const fresh = new Store(path.join(dir, "fresh.db"));
+    new Planner(fresh);
+    assert.equal(fresh.schema.backup, null, "a new database has nothing to back up");
+    fresh.close();
+    assert.equal(fs.readdirSync(path.join(dir, "backups")).length, 1);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a mark on a pick the revision doesn't list marks it, never withdraws it; carrying today's item into a later day moves it on, so Finish day still works", () => {
+  withPlanner(({ planner, set }) => {
+    set(23, 10);
+    planner.add(day(23), "X report");
+    planner.add(day(23), "Y doc");
+    set(24, 9, 0);
+    planner.tick(EMPTY);
+    const [x, y] = planner.list(day(24));
+    set(24, 10, 0);
+    const r = planner.saveDraft(day(24), { changes: "X is done", items: [item("Y doc", { id: y.id })], marks: [{ priorityId: x.id, status: "done" }] }, { base: 1, promptAt: at(24, 9, 55) });
+    assert.equal(r.state, "applied");
+    assert.deepEqual([planner.get(x.id)?.status, planner.get(x.id)?.mark?.status], ["done", "done"], "marked, not deleted");
+    assert.deepEqual(planner.carryovers(day(24)).map((c) => c.text), [], "and not back with the leftovers");
+
+    // Monday evening Atlas plans Tuesday and carries one of Monday's open items into it.
+    set(30, 9, 0);
+    const a = planner.add(day(30), "A");
+    const b = planner.add(day(30), "B");
+    set(30, 18, 0);
+    planner.saveDraft("2026-12-01", { items: [item("B, tomorrow", { id: b.id })] }, { base: 0 });
+    assert.deepEqual([planner.get(b.id).status, planner.get(b.id).pushedTo], ["pushed", "2026-12-01"], "moved on, as when you keep it");
+    assert.deepEqual(planner.finish(day(30)), { tomorrow: 1, next_week: 0, drop: 0 }, "only A was left to decide");
+    assert.equal(planner.get(a.id).status, "pushed");
+  });
 });

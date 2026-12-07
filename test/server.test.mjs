@@ -65,6 +65,8 @@ const ingest = (port, bearer, sessionId, events, version = "0.3.0") =>
 const ts = () => new Date().toISOString();
 let seq = 0;
 const e = (type, data = {}) => ({ id: `e${++seq}`, type, timestamp: ts(), data });
+// An event from some minutes ago: a prompt whose result comes later than 10 minutes isn't answered live.
+const earlier = (minutes, ev) => ({ ...ev, timestamp: new Date(Date.now() - minutes * 60_000).toISOString() });
 
 // A pid that just exited, standing in for a session runtime that went away.
 const deadPid = () => spawnSync(process.execPath, ["-e", ""]).pid;
@@ -344,7 +346,7 @@ test("opening a session from any hub page reads its result; Reopen brings it bac
   const sid = "2b3c4d5e-6f70-4182-9a3b-4c5d6e7f8091";
   const pause = () => new Promise((r) => setTimeout(r, 5));
   await withHub(async ({ port, bearer, browser, state }) => {
-    await ingest(port, bearer, sid, [e("user.message", { content: "write the report" })]);
+    await ingest(port, bearer, sid, [earlier(20, e("user.message", { content: "write the report" }))]);
     await pause();
     await ingest(port, bearer, sid, [e("session.task_complete", { summary: "Wrote the report", success: true })]);
     const task = async () => (await state()).model.tasks.find((t) => t.id === sid);
@@ -438,7 +440,7 @@ test("dashboard answers: validated against the request, delivered once, never fo
 
 test("review actions: mark reviewed, reopen, and send back with feedback", async () => {
   await withHub(async ({ port, bearer, browser, state }) => {
-    await ingest(port, bearer, "s3", [e("user.message", { content: "build it" }), e("session.task_complete", { summary: "Built it: https://github.com/o/r/pull/7", success: true })]);
+    await ingest(port, bearer, "s3", [earlier(20, e("user.message", { content: "build it" })), e("session.task_complete", { summary: "Built it: https://github.com/o/r/pull/7", success: true })]);
     const column = async () => (await state()).model.tasks.find((t) => t.id === "s3").column;
     let model = (await state()).model;
     assert.deepEqual(model.review.items.map((i) => [i.type, i.taskId]), [["pr", "s3"]]);
@@ -603,7 +605,7 @@ test("planner: starting the day asks the curator once; its suggestions are check
     assert.deepEqual([p.links.map((l) => l.agentKey), p.owner.kind, p.suggestions], [["other"], "agent", []]);
     const ctx = (await request(port, { path: "/api/curator/context", headers: bearer })).json;
     assert.deepEqual([ctx.today.priorities[0].links, ctx.due.matches], [[{ agent_key: "other" }], []]);
-  }, { clock: () => nov(24, 9, 30) });
+  }, { clock: () => nov(24, 8, 30) });
 });
 
 test("planner: the curator's diary and weekly drafts are checked, and the context says what's due", async () => {
@@ -1093,6 +1095,84 @@ test("Atlas's standing instructions are served to it, and every scheduled job po
   for (const kind of ["plan", "midday", "diary", "weekly", "curate"]) {
     assert.ok(triggerText({ kind, day: "2026-11-24" }, 7788).endsWith("Standing instructions: GET /api/atlas/instructions."), kind);
   }
-  assert.match(triggerText({ kind: "plan", day: "2026-11-24" }), /Leave office hours out/);
+  for (const kind of ["plan", "midday", "diary", "weekly"]) {
+    assert.match(triggerText({ kind, day: "2026-11-24" }, 7788), /three-line summary/, `${kind} ends with a summary in Atlas's chat`);
+  }
+  assert.match(triggerText({ kind: "plan", day: "2026-11-24" }), /leave office hours out/i);
   assert.match(triggerText({ kind: "diary", day: "2026-11-24" }), /atlas_sends.*office hours out/);
+});
+
+// ---------- the day runs itself (0.8) ----------
+
+test("PUT /api/plan/draft: at most 5 picks, marks only on today's items, and it applies at once only after the user's own message to Atlas (D7)", async () => {
+  const atlas = "7a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
+  const clock = { now: nov(24, 10, 0) };
+  const iso = (t) => new Date(t).toISOString();
+  await withHub(async ({ port, bearer, browser }) => {
+    await request(port, { method: "PUT", path: "/api/settings", headers: bearer, body: { planner_session_id: atlas } });
+    const add = async (text, headers) => (await request(port, { method: "POST", path: "/api/planner/priorities", headers, body: { text } })).json.id;
+    const mine = await add("Mine", browser);
+    const agents = await add("From an agent", bearer);
+    const ctx = async () => (await request(port, { path: "/api/curator/context", headers: bearer })).json;
+    assert.deepEqual((await ctx()).today.priorities.map((p) => [p.text, p.origin]), [["Mine", "you"], ["From an agent", "agent"]], "the token means one of your agents added it");
+    const put = (body) => request(port, { method: "PUT", path: "/api/plan/draft", headers: bearer, body: { revision: 0, ...body } });
+    const six = ["1", "2", "3", "4", "5", "6"].map((title) => ({ title }));
+    const capped = await put({ priorities: [{ id: mine, title: "Mine" }, ...six.slice(0, 5)] });
+    assert.equal(capped.status, 200, "five picks plus your own item is fine");
+    const tooMany = await put({ priorities: six });
+    assert.deepEqual([tooMany.status, /at most 5 items/.test(tooMany.json.error)], [400, true]);
+    assert.equal((await put({ priorities: [], marks: six.map(() => ({ priority_id: mine, status: "done" })) })).status, 400, "at most 5 marks");
+    assert.equal((await put({ priorities: [], marks: [{ priority_id: mine, status: "deleted" }] })).status, 400, "done or dropped only");
+    assert.deepEqual([capped.json.state, capped.json.applied_because], ["pending", null], "the day started at 9:00 and nobody asked");
+
+    // The user writes to Atlas themselves; its first revision after that applies at once.
+    await ingest(port, bearer, atlas, [{ ...e("user.message", { content: "Agent work is done, mark it" }), timestamp: iso(nov(24, 10, 5)) }]);
+    clock.now = nov(24, 10, 10);
+    const reply = await put({ priorities: [], marks: [{ priority_id: agents, status: "done" }] });
+    assert.deepEqual([reply.json.state, reply.json.applied_because, reply.json.kind], ["applied", "prompt", "chat"]);
+    let p = (await request(port, { path: "/api/planner", headers: browser })).json.priorities.find((x) => x.id === agents);
+    assert.deepEqual([p.status, p.mark.from], ["done", "chat"]);
+    clock.now = nov(24, 10, 12);
+    const again = await put({ revision: reply.json.revision, changes: "Nothing else", priorities: [] });
+    assert.deepEqual([again.json.state, /waits for the user's Apply/.test(again.json.note)], ["pending", true], "only the first");
+    assert.match((await ctx()).today.plan.next_revision.applies, /Apply/);
+    // Undo from the dashboard, one item at a time.
+    assert.equal((await request(port, { method: "POST", path: `/api/planner/priorities/${agents}/unmark`, headers: browser, body: {} })).json.status, "open");
+    // Thirty-one minutes after a message is too late.
+    await ingest(port, bearer, atlas, [{ ...e("user.message", { content: "And one more" }), timestamp: iso(nov(24, 10, 20)) }]);
+    clock.now = nov(24, 10, 51);
+    assert.equal((await put({ revision: reply.json.revision, changes: "Later", priorities: [] })).json.state, "pending");
+  }, { clock: () => clock.now });
+});
+
+test("the hub plans at plan_at when Atlas hasn't, and GET /api/planner/history reads the last workdays for npm run stats", async () => {
+  const clock = { now: nov(23, 10, 0) };
+  await withHub(async ({ hub, port, browser }) => {
+    await request(port, { method: "POST", path: "/api/planner/priorities", headers: browser, body: { text: "Left from Monday" } });
+    clock.now = nov(24, 8, 59);
+    assert.deepEqual(hub.tickPlanner(), { fallback: null, closed: ["2026-11-23"] }, "Monday closed itself overnight; no plan before 9:00");
+    clock.now = nov(24, 9, 0);
+    assert.deepEqual(hub.tickPlanner(), { fallback: { rev: 1, picks: 1 }, closed: [] });
+    const P = (await request(port, { path: "/api/planner", headers: browser })).json;
+    assert.deepEqual([P.plan.source, P.stage.current, P.priorities.map((x) => x.text)], ["hub", "work", ["Left from Monday"]]);
+    const h = (await request(port, { path: "/api/planner/history?days=2", headers: browser })).json;
+    assert.deepEqual(h.days.map((d) => [d.date, d.plan?.by, d.plan?.onTime, d.closed?.by ?? null]), [["2026-11-24", "hub", true, null], ["2026-11-23", "list", false, "night"]]);
+    assert.equal((await request(port, { path: "/api/planner/history?days=0", headers: browser })).status, 400);
+  }, { clock: () => clock.now });
+});
+
+test("a result within 10 minutes of your own message is answered live: it leaves To review on its own, apart from what you reviewed, and Reopen brings it back", async () => {
+  await withHub(async ({ port, bearer, browser, state }) => {
+    await ingest(port, bearer, "s7", [e("user.message", { content: "what's the status?" }), e("session.task_complete", { summary: "All green", success: true })]);
+    let s = await state();
+    const t = s.model.tasks.find((x) => x.id === "s7");
+    assert.deepEqual([t.column, t.reviewed.resolution, t.reviewed.inferred, s.model.counts.review], ["done", "Answered live", true, 0]);
+    assert.deepEqual([s.model.review.answeredLive.map((x) => x.taskId), s.model.review.reviewedToday], [["s7"], []], "a guess isn't a review");
+    await request(port, { method: "POST", path: "/api/tasks/s7/review", headers: browser, body: { action: "reopen" } });
+    s = await state();
+    assert.deepEqual([s.model.tasks.find((x) => x.id === "s7").column, s.model.counts.review, s.model.review.answeredLive.length], ["review", 1, 0]);
+    // Eleven minutes after the message, the result waits in To review.
+    await ingest(port, bearer, "s8", [earlier(11, e("user.message", { content: "write it up" })), e("session.task_complete", { summary: "Wrote it", success: true })]);
+    assert.equal((await state()).model.tasks.find((x) => x.id === "s8").column, "review");
+  });
 });

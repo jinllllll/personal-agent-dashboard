@@ -1,5 +1,5 @@
-// Prints, read-only, the numbers the improvement plan tracks: what waits on you, how results leave To review, and
-// whether the hub's logs are free of its token. Later batches add theirs.
+// Prints, read-only, the numbers the improvement plan tracks: what waits on you, how results leave To review, whether
+// each workday had a plan in time and Atlas's daily jobs ran, and whether the hub's logs are free of its token.
 //   npm run stats
 import fs from "node:fs";
 import path from "node:path";
@@ -51,8 +51,33 @@ const handled = HANDLED.reduce((n, k) => n + (exits.get(k) || 0), 0);
 const unread = exits.get("Not opened") || 0;
 out("How results left To review in the last 7 days");
 if (!exits.size) out("  None yet");
-for (const [how, n] of [...exits].sort((a, b) => b[1] - a[1])) out(`  ${how.padEnd(26)} ${n}`);
+for (const [how, n] of [...exits].sort((a, b) => b[1] - a[1])) out(`  ${how.padEnd(26)} ${n}${how === "Answered live" ? "  (inferred: within 10 minutes of your message; not counted below)" : ""}`);
 if (handled + unread) out(`  Opened, replied to, reviewed or PR ended: ${handled} of ${handled + unread} (${Math.round((100 * handled) / (handled + unread))}%; the goal is 70% or more)`);
+out();
+
+// The day running itself: a plan by plan_at on every workday, and Atlas's daily jobs, with the reasons for skips.
+let history = null;
+try {
+  const res = await fetch(`http://127.0.0.1:${port}/api/planner/history?days=10`, { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(30_000) });
+  if (res.ok) history = await res.json();
+} catch {}
+if (history) {
+  const days = history.days;
+  const onTime = days.filter((d) => d.plan?.onTime).length;
+  const by = (who) => days.filter((d) => d.plan?.onTime && d.plan.by === who).length;
+  const ran = (kind) => days.filter((d) => d.jobs[kind]?.status === "sent").length;
+  out(`The last ${days.length} workdays`);
+  out(`  A plan by ${history.settings.plan_at}: ${onTime} of ${days.length} (Atlas ${by("atlas")}, the hub's fallback ${by("hub")}, your list ${by("list")}; the goal is every workday)`);
+  out(`  Atlas's jobs sent: plan ${ran("plan")}, midday ${ran("midday")}, diary ${ran("diary")}`);
+  out(`  Wrap-up nudges: ${days.filter((d) => d.wrapup?.sent).length} · days you finished: ${days.filter((d) => d.closed?.by === "you").length} · closed themselves: ${days.filter((d) => d.closed?.by === "night").length}`);
+  const word = (j) => (!j ? "-" : j.status === "sent" ? "sent" : `${j.status}${j.reason ? ` (${j.reason})` : ""}`);
+  for (const d of days) {
+    const plan = d.plan ? `${d.plan.by} ${new Date(d.plan.at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}${d.plan.onTime ? "" : " (late)"}` : "no plan";
+    out(`  ${d.date} ${d.weekday.slice(0, 3)}  plan: ${plan} · midday: ${word(d.jobs.midday)} · diary: ${word(d.jobs.diary)}`);
+  }
+} else {
+  out("The last workdays: this hub has no day history (it's older than 0.8).");
+}
 out();
 
 // The token never belongs in a log: people paste logs into chats.
