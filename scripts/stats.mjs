@@ -65,14 +65,24 @@ if (history) {
   const days = history.days;
   const onTime = days.filter((d) => d.plan?.onTime).length;
   const by = (who) => days.filter((d) => d.plan?.onTime && d.plan.by === who).length;
-  const ran = (kind) => days.filter((d) => d.jobs[kind]?.status === "sent").length;
+  const ran = (kind) => days.filter((d) => d.jobs[kind]?.status === "sent" || d.jobs[kind]?.done).length;
   out(`The last ${days.length} workdays`);
   out(`  A plan by ${history.settings.plan_at}: ${onTime} of ${days.length} (Atlas ${by("atlas")}, the hub's fallback ${by("hub")}, your list ${by("list")}; the goal is every workday)`);
-  out(`  Atlas's jobs sent: plan ${ran("plan")}, midday ${ran("midday")}, diary ${ran("diary")}`);
+  out(`  Atlas's jobs sent: plan ${ran("plan")}, midday ${ran("midday")}, diary ${ran("diary")} · done (their drafts landed): plan ${days.filter((d) => d.jobs.plan?.done).length}, midday ${days.filter((d) => d.jobs.midday?.done).length}, diary ${days.filter((d) => d.jobs.diary?.done).length}`);
   out(`  Wrap-up nudges: ${days.filter((d) => d.wrapup?.sent).length} · days you finished: ${days.filter((d) => d.closed?.by === "you").length} · closed themselves: ${days.filter((d) => d.closed?.by === "night").length}`);
-  const word = (j) => (!j ? "-" : j.status === "sent" ? "sent" : `${j.status}${j.reason ? ` (${j.reason})` : ""}`);
+  const word = (j) => (!j ? "-" : j.done ? "done" : j.status === "sent" ? "sent" : `${j.status}${j.reason ? ` (${j.reason})` : ""}`);
+  const dayKey = (t) => `${t.getFullYear()}-${String(t.getMonth() + 1).padStart(2, "0")}-${String(t.getDate()).padStart(2, "0")}`;
+  // When the list was ready the evening before (or earlier), the time alone would read as that morning's.
+  const when = (iso, day) => {
+    const t = new Date(iso);
+    const time = t.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+    if (dayKey(t) === day) return time;
+    const before = new Date(`${day}T12:00`);
+    before.setDate(before.getDate() - 1);
+    return dayKey(t) === dayKey(before) ? `${time} the evening before` : `${t.toLocaleDateString([], { month: "short", day: "numeric" })} ${time}`;
+  };
   for (const d of days) {
-    const plan = d.plan ? `${d.plan.by} ${new Date(d.plan.at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}${d.plan.onTime ? "" : " (late)"}` : "no plan";
+    const plan = d.plan ? `${d.plan.by} ${when(d.plan.at, d.date)}${d.plan.onTime ? "" : " (late)"}` : "no plan";
     out(`  ${d.date} ${d.weekday.slice(0, 3)}  plan: ${plan} · midday: ${word(d.jobs.midday)} · diary: ${word(d.jobs.diary)}`);
   }
 } else {

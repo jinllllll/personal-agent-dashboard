@@ -43,6 +43,10 @@ export function newSessionState(id) {
     prompts: newPromptRecord(),
     // Messages other sessions sent here, newest last: [{ from: sessionId, at, text }].
     fromAgents: [],
+    // The last send_session_message this session made: { at, ok, result } (what the app said about it).
+    lastSend: null,
+    // The newest event applied (lastEventAt is the newest work): the log tail's watermark.
+    appliedAt: null,
   };
 }
 
@@ -155,7 +159,7 @@ export function describeTool(args, max = 160) {
 const BLOCKING_TOOLS = new Set(["ask_user", "exit_plan_mode"]);
 const EDIT_TOOLS = new Set(["edit", "create", "apply_patch", "write", "str_replace_editor", "write_file"]);
 // Tool calls whose results we read to link work: new sessions (handoffs) and pull requests.
-const TRACKED_TOOLS = new Set(["create_session", "create_pull_request"]);
+const TRACKED_TOOLS = new Set(["create_session", "create_pull_request", "send_session_message"]);
 
 function argsObject(args) {
   if (args && typeof args === "object") return args;
@@ -296,6 +300,12 @@ export function applyEvent(s, ev) {
   const d = ev.data && typeof ev.data === "object" ? ev.data : {};
   const ts = typeof ev.timestamp === "string" ? ev.timestamp : new Date().toISOString();
   const root = !ev.agentId;
+  const wasWorking = s.status === "working";
+  // The newest event applied, whatever it was: the log tail skips what it already applied by this. `lastEventAt`
+  // is only the newest work.
+  const noteApplied = () => {
+    if (!ev.type.startsWith("agenthub.") && (!s.appliedAt || ts > s.appliedAt)) s.appliedAt = ts;
+  };
   const setStatus = (st) => {
     if (s.status !== st) {
       s.status = st;
@@ -441,6 +451,11 @@ export function applyEvent(s, ev) {
     }
     case "tool.execution_complete": {
       const tracked = d.toolCallId ? s.callNames[d.toolCallId] : null;
+      // What a tool said, in one line: one that "worked" can still report that nothing happened (a refused send).
+      const said = () => {
+        const text = d.success === false ? String(d.error?.message ?? (typeof d.error === "string" ? d.error : "")) || resultText(d) : resultText(d);
+        return text ? cut(oneLine(text), 240) : null;
+      };
       if (tracked) {
         delete s.callNames[d.toolCallId];
         const text = resultText(d);
@@ -450,6 +465,9 @@ export function applyEvent(s, ev) {
           if (spawn && id) spawn.sessionId = id;
         } else if (tracked === "create_pull_request" && d.success !== false) {
           addPr(s, d.prUrl || findPrLinks(text)[0], ts);
+        } else if (tracked === "send_session_message") {
+          // A wake-up run's send is the hop that matters, whatever the run does after it.
+          s.lastSend = { at: ts, ok: d.success !== false, result: said() };
         }
       }
       if (!s.lastTool || !d.toolCallId || s.lastTool.callId !== d.toolCallId) {
@@ -458,6 +476,7 @@ export function applyEvent(s, ev) {
       }
       s.lastTool.running = false;
       s.lastTool.ok = d.success !== false;
+      s.lastTool.result = said();
       break;
     }
     case "assistant.message": {
@@ -564,15 +583,26 @@ export function applyEvent(s, ev) {
       setStatus("offline");
       break;
     default:
-      if (!ev.type.startsWith("agenthub.") && (!s.lastEventAt || ts > s.lastEventAt)) s.lastEventAt = ts;
+      noteApplied();
+      if (isWork(ev.type, wasWorking) && (!s.lastEventAt || ts > s.lastEventAt)) s.lastEventAt = ts;
       return false;
   }
 
   if (!ev.type.startsWith("agenthub.")) {
     s.lastType = ev.type;
-    if (!s.lastEventAt || ts > s.lastEventAt) s.lastEventAt = ts;
+    noteApplied();
+    if (isWork(ev.type, wasWorking) && (!s.lastEventAt || ts > s.lastEventAt)) s.lastEventAt = ts;
   }
   return changed;
+}
+
+// What the user or the agent did, as opposed to the app's housekeeping (resuming or retitling a session, a model or
+// mode switch, usage records, shutdown): only these move a session's "last active" (`lastEventAt`).
+const WORK_PREFIXES = ["user.", "assistant.", "tool.", "subagent.", "permission.", "user_input.", "elicitation.", "exit_plan_mode."];
+const WORK_SESSION_EVENTS = new Set(["session.task_complete", "session.error", "session.autopilot_stopped", "abort"]);
+export function isWork(type, wasWorking = false) {
+  if (type === "session.idle") return wasWorking;
+  return WORK_SESSION_EVENTS.has(type) || WORK_PREFIXES.some((p) => type.startsWith(p));
 }
 
 function applyContext(s, ctx) {

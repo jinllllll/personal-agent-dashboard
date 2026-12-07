@@ -10,8 +10,8 @@ import { Store, LIVE_MS } from "./store.mjs";
 import { emptyAppInfo, readAppDb, groupFor } from "./appdb.mjs";
 import { Tailer, scanPrompts } from "./tail.mjs";
 import { STATE_PRIORITY, cut } from "./reducer.mjs";
-import { buildModel, taskDetail, answerBlock, promptedAt, atlasWakeUps, OVERDUE_MS, AGENT_ICONS, AGENT_COLORS, plain, ms } from "./model.mjs";
-import { Planner, PlannerError, CANT_REASONS, MAX_PLAN_ITEMS, MAX_PICKS, MAX_MARKS, cleanDayBlock, isDate, weekStart } from "./planner.mjs";
+import { buildModel, taskDetail, answerBlock, promptedAt, atlasWakeUps, wakeOutcomes, BLOCKING, OVERDUE_MS, AGENT_ICONS, AGENT_COLORS, plain, ms } from "./model.mjs";
+import { Planner, PlannerError, CANT_REASONS, MAX_PLAN_ITEMS, MAX_PICKS, MAX_MARKS, cleanDayBlock, isDate, weekStart, clockOf, inQuietHours } from "./planner.mjs";
 import { homeView } from "./home.mjs";
 import { rotateLog, startupLines, tidyLogs } from "./hublog.mjs";
 import { windowsToast } from "./notify.mjs";
@@ -53,6 +53,8 @@ const MISSED_JOB_NOTE = {
   diary: ["to draft your diary", "the diary draft"],
   weekly: ["for the weekly review", "the weekly review draft"],
 };
+// What a request is called in the Needs-you notification.
+const NEEDS_WORD = { question: "Question", elicitation: "Input request", plan: "Plan to approve", permission: "Permission", automation: "Blocked automation" };
 
 /** Whether a sidecar version string is at least `min` (major.minor.patch). */
 export function versionAtLeast(version, min) {
@@ -392,6 +394,8 @@ export async function startHub(options = {}) {
   const pendingViews = new Set();
   let modelDirty = true;
   let modelCache = { json: null, model: null, payload: null };
+  let computedAt = 0;
+  let appTriedAt = null;
   store.onChange((id) => {
     pendingViews.add(id);
     modelDirty = true;
@@ -419,12 +423,19 @@ export async function startHub(options = {}) {
   const curatorSessionId = () => store.getSetting("curator_session_id");
   // Atlas, who plans the day: its own session, or the curator's until one is chosen.
   const plannerSessionId = () => store.getSetting("planner_session_id") || curatorSessionId();
-  const orchestratorSessionId = () => store.getSetting("orchestrator_session_id");
+  // One Atlas (since 0.9): Ask Atlas (Ctrl+K) and "Let Atlas decide" go to the session that plans the day. A separate
+  // orchestrator chosen before is kept only so Settings can say where Ask Atlas used to go.
+  const orchestratorSessionId = () => plannerSessionId();
+  const legacyOrchestrator = () => {
+    const old = store.getSetting("orchestrator_session_id");
+    return old && old !== plannerSessionId() ? old : null;
+  };
   const orchestratorName = () => store.getSetting("orchestrator_name") || "Atlas";
   const settingsView = () => ({
     curator_session_id: curatorSessionId(),
     planner_session_id: store.getSetting("planner_session_id"),
     orchestrator_session_id: orchestratorSessionId(),
+    legacy_orchestrator_session_id: legacyOrchestrator(),
     orchestrator_name: orchestratorName(),
     item_cutoff_days: cutoffDays(),
   });
@@ -503,6 +514,55 @@ export async function startHub(options = {}) {
 
   /** A session is live while its sidecar polls or reports, and its runtime hasn't gone away. */
   const sessionLive = (id, now = Date.now()) => store.isLive(store.sessions.get(id), now) && runtimeAlive(id, now) !== false;
+
+  // When Atlas's sidecar was live over the last week, as [from, to] spans in ms, noted every 15 seconds: a wake-up
+  // worked if Atlas came up within 5 minutes of its run (model.mjs wakeOutcomes). The hub being down reads as not live.
+  const savedSpans = store.getSetting("atlas_live_spans");
+  let atlasLive = {
+    id: typeof savedSpans?.id === "string" ? savedSpans.id : null,
+    spans: Array.isArray(savedSpans?.spans) ? savedSpans.spans.filter((s) => Array.isArray(s) && s.length === 2 && s.every(Number.isFinite)) : [],
+  };
+  let spansSavedAt = 0;
+  function noteAtlasLive() {
+    const id = plannerSessionId();
+    if (!id) return false;
+    if (atlasLive.id !== id) atlasLive = { id, spans: [] };
+    if (!sessionLive(id)) return false;
+    const now = clock();
+    const last = atlasLive.spans.at(-1);
+    const fresh = !last || now - last[1] > 90_000;
+    if (fresh) atlasLive.spans.push([now, now]);
+    else last[1] = now;
+    atlasLive.spans = atlasLive.spans.filter((s) => now - s[1] < 7 * DAY_MS).slice(-500);
+    if (fresh || now - spansSavedAt >= 60_000) {
+      store.setSetting("atlas_live_spans", atlasLive);
+      spansSavedAt = now;
+    }
+    return true;
+  }
+
+  /** How Atlas's wake-up runs went, newest first: woke it, still within its 5 minutes, or didn't, with why. */
+  function wakeView() {
+    const id = plannerSessionId();
+    if (!id) return null;
+    const { workflowIds } = atlasWakeUps(app, id);
+    if (!workflowIds.size) return null;
+    const now = clock();
+    const runs = (app.wakeRuns || []).filter((r) => workflowIds.has(r.workflowId) && ms(r.startedAt) <= now).slice(0, 12);
+    const list = wakeOutcomes({
+      runs,
+      spans: atlasLive.id === id ? atlasLive.spans : [],
+      received: store.sessions.get(id)?.state?.fromAgents || [],
+      // The run's send is the hop that matters; else whatever it did last.
+      lastToolOf: (sid) => {
+        const st = store.sessions.get(sid)?.state;
+        return st?.lastSend ? { name: "send_session_message", ok: st.lastSend.ok, result: st.lastSend.result } : st?.lastTool || null;
+      },
+      now,
+      name: orchestratorName(),
+    });
+    return { last: list[0] ?? null, recent: list, missed: list.filter((x) => x.outcome === "missed").length };
+  }
 
   // ---------- session views ----------
 
@@ -678,6 +738,8 @@ export async function startHub(options = {}) {
     const ask = store.getSetting("orchestrator_last_ask");
     if (!id || !ask?.messageId) return base;
     const msg = store.getMessage(ask.messageId);
+    // The last question went to another session (the orchestrator before there was one Atlas): it isn't this one's.
+    if (msg && msg.sessionId !== id) return base;
     const state = store.sessions.get(id)?.state;
     let reply = msg?.sentMessageId ? state?.replies?.[msg.sentMessageId] : null;
     if (!reply && msg && ["accepted", "delivered"].includes(msg.status) && state?.lastAssistant && ms(state.lastAssistant.at) > msg.updatedAt) {
@@ -711,8 +773,9 @@ export async function startHub(options = {}) {
 
   function statePayload(model) {
     const { generatedAt, ...rest } = model;
-    const all = views();
     const plannerView = planner.view(model);
+    // The session list and the live-sidecar count change with every event, so they stay out of the push: Settings
+    // fetches GET /api/sessions, and the 15-second tick carries the count.
     return {
       hub: {
         version: VERSION,
@@ -720,7 +783,6 @@ export async function startHub(options = {}) {
         pid: process.pid,
         appDb: { ok: app.ok, error: app.error, at: app.at },
         user: app.account,
-        liveSidecars: all.filter((v) => v.live).length,
         killSwitch: fs.existsSync(path.join(home, "disabled")),
         ...launchInfo(),
       },
@@ -732,13 +794,35 @@ export async function startHub(options = {}) {
         overlayGeneratedAt: overlay()?.generated_at ?? null,
         overlayReceivedAt: overlay()?.received_at ?? null,
       },
-      sessions: all
-        .map((v) => ({ id: v.id, title: v.title, state: v.state, live: v.live, lastEventAt: v.lastEventAt }))
-        .sort((a, b) => ms(b.lastEventAt) - ms(a.lastEventAt)),
       model: rest,
       planner: plannerView,
       home: homeView({ model, planner: plannerView }),
       atlas: atlasView(),
+    };
+  }
+
+  /** Every session in view, newest activity first, for Settings' session pickers. Workflow runs are marked. */
+  function sessionsView() {
+    const all = views();
+    const runs = new Set((app.workflowRuns || []).map((r) => r.sessionId).concat((app.wakeRuns || []).map((r) => r.sessionId)).filter(Boolean));
+    return {
+      sessions: all
+        .map((v) => ({ id: v.id, title: v.title, state: v.state, live: v.live, lastEventAt: v.lastEventAt, run: runs.has(v.id) || app.sessions.get(v.id)?.type === "workflow" }))
+        .sort((a, b) => ms(b.lastEventAt) - ms(a.lastEventAt)),
+      liveSidecars: all.filter((v) => v.live).length,
+    };
+  }
+
+  /**
+   * The 15-second heartbeat on the stream: when the model was last computed, how the app's database reads are going,
+   * and the live sidecars. The page shows "Updated hh:mm" from it and reconnects when it stops.
+   */
+  function tickPayload() {
+    return {
+      now: new Date().toISOString(),
+      computedAt: computedAt ? new Date(computedAt).toISOString() : null,
+      appDb: { ok: app.ok, at: app.at, error: app.error ?? null, triedAt: appTriedAt },
+      liveSidecars: views().filter((v) => v.live).length,
     };
   }
 
@@ -762,6 +846,10 @@ export async function startHub(options = {}) {
       triggers,
       check: triggers.find((t) => t.kind === "check") ?? null,
       checkWorkiq: triggers.find((t) => t.kind === "check_workiq") ?? null,
+      wake: wakeView(),
+      // Each daily job over the last 5 workdays (done once its draft landed), and today's curation passes.
+      jobs: planner.history(5),
+      curation: planner.curation(),
     };
   }
 
@@ -769,6 +857,7 @@ export async function startHub(options = {}) {
     if (!modelDirty && !force && modelCache.payload) return modelCache;
     modelDirty = false;
     const model = computeModel();
+    computedAt = Date.now();
     const payload = statePayload(model);
     const json = JSON.stringify(payload);
     if (json !== modelCache.json) {
@@ -892,6 +981,7 @@ export async function startHub(options = {}) {
 
   function refreshApp() {
     if (!appDbPath) return;
+    appTriedAt = new Date().toISOString();
     const next = readAppDb(appDbPath, [...store.sessions.keys()], horizonMs());
     if (next.ok || !app.ok) app = next;
     else app.error = next.error;
@@ -1147,6 +1237,7 @@ export async function startHub(options = {}) {
     });
     res.write("retry: 3000\n\n");
     res.write(`event: state\ndata: ${current().json}\n\n`);
+    res.write(`event: tick\ndata: ${JSON.stringify(tickPayload())}\n\n`);
     sseClients.add(res);
     res.on("close", () => sseClients.delete(res));
   }
@@ -1444,6 +1535,70 @@ export async function startHub(options = {}) {
     }
   }
 
+  // P9: what newly waits on you gets one Windows notification per tick, batched, once it has waited this long (so a
+  // question you're already answering in Copilot doesn't ping you).
+  const NEEDS_TOAST_AFTER_MS = 60_000;
+  /**
+   * One notification for the requests that newly wait on you: questions, plans, forms, permissions and blocked
+   * automations, all new ones together. Never in quiet hours (they're announced at 7), never on a muted day or with
+   * notifications off (they're just noted). Items a priority's nudge already announced are left out. The ids already
+   * seen are kept, so a restart doesn't announce them again; the first run only takes note.
+   */
+  async function tickNeedsToast() {
+    if (closed) return null;
+    const now = clock();
+    const waiting = current().model.review.items.filter((i) => BLOCKING.has(i.type));
+    const seen = store.getSetting("needs_toast_seen");
+    const ready = waiting.filter((i) => now - ms(i.since) >= NEEDS_TOAST_AFTER_MS);
+    if (!Array.isArray(seen)) {
+      store.setSetting("needs_toast_seen", ready.map((i) => i.id));
+      return null;
+    }
+    const known = new Set(seen);
+    const fresh = ready.filter((i) => !known.has(i.id));
+    const quiet = inQuietHours(now);
+    // Seen ids that stopped waiting are forgotten (one that comes back is new again); in quiet hours, new ones wait
+    // for the morning.
+    const waitingIds = new Set(waiting.map((i) => i.id));
+    const next = [...seen.filter((id) => waitingIds.has(id)), ...(quiet ? [] : fresh.map((i) => i.id))];
+    if (next.length !== seen.length || next.some((id, k) => id !== seen[k])) store.setSetting("needs_toast_seen", next);
+    if (!fresh.length || quiet) return null;
+    // A request a priority's nudge announces (already, or as soon as its turn comes) isn't announced twice.
+    const nudged = new Set(planner.dueNudges(current().model).filter((x) => x.kind === "need").map((x) => x.key));
+    const toSay = fresh.filter((i) => !nudged.has(`need:${i.id}`) && !planner.hasNudge(`need:${i.id}`));
+    const day = planner.today();
+    if (!toSay.length || !notify || !planner.settings().notifications || planner.dayInfo(day).muted) return null;
+    const agents = new Map(current().model.agents.map((a) => [a.key, a.name]));
+    // "Other sessions" is a bucket, not one agent: its sessions go by their own titles.
+    const who = (i) => (i.agentKey && i.agentKey !== "other" && agents.get(i.agentKey)) || i.title || "An agent";
+    const what = (i) => `${NEEDS_WORD[i.type] || "Request"}: ${cut(plain(i.text || ""), 110)}`;
+    const one = toSay.length === 1 ? toSay[0] : null;
+    const session = one?.sessionId && COPILOT_SESSION_RE.test(one.sessionId) ? `ghapp://sessions/${one.sessionId}` : null;
+    const dashboard = `${baseUrl()}/${one ? `#/review/${encodeURIComponent(one.id)}` : "#/review"}`;
+    const n = {
+      key: `needs-you:${now}`,
+      kind: "needs-you",
+      day,
+      title: one ? `${who(one)} needs you` : `${toSay.length} new things need you`,
+      body: one ? what(one) : toSay.slice(0, 3).map((i) => `${who(i)}: ${what(i)}`).join("\n") + (toSay.length > 3 ? `\n…and ${toSay.length - 3} more` : ""),
+      link: one ? `#/review/${encodeURIComponent(one.id)}` : "#/review",
+    };
+    planner.recordNudge(n, true);
+    try {
+      await notify({
+        title: n.title,
+        body: n.body,
+        link: session || dashboard,
+        actions: session ? [{ label: "Open in Copilot", link: session }, { label: "Open Agent Hub", link: dashboard }] : undefined,
+        tag: n.key,
+      });
+    } catch (err) {
+      planner.nudgeError(n.key, err?.message || err);
+      log("[agent-hub] notification failed:", err?.message || err);
+    }
+    return n;
+  }
+
   // A changed overdue count goes to the bell once it has held this long, so the catch-up runs when the app starts
   // (several in a row) make one entry, not one each.
   const OVERDUE_SETTLE_MS = 2 * 60_000;
@@ -1662,10 +1817,13 @@ export async function startHub(options = {}) {
     if (!due.length) return;
     const name = orchestratorName();
     const missed = due.map((t) => MISSED_JOB_NOTE[t.kind][1]);
+    // Why Atlas wasn't up: its last wake-up didn't wake it, with what the run's last tool said.
+    const wake = wakeView()?.last;
+    const why = wake?.outcome === "missed" ? ` Its ${clockOf(ms(wake.at))} wake-up didn't wake it: ${cut(wake.reason, 160)}` : "";
     const notes = due.map((t, i) => ({
       key: `atlas-offline:${t.key}`, kind: "atlas", day: t.day, link: "#/",
       title: `Open ${name} ${MISSED_JOB_NOTE[t.kind][0]}`,
-      body: `${name} isn't running, so it missed ${missed[i]}. Open it in Copilot and it catches up${t.kind === "plan" ? ", or plan here yourself" : ""}.`,
+      body: `${name} isn't running, so it missed ${missed[i]}. Open it in Copilot and it catches up${t.kind === "plan" ? ", or plan here yourself" : ""}.${why}`,
     }));
     for (const n of notes) planner.recordNudge(n, true);
     if (!notify || !planner.settings().notifications || planner.dayInfo(planner.today()).muted) return;
@@ -1676,7 +1834,7 @@ export async function startHub(options = {}) {
     try {
       await notify({
         title: one ? notes[0].title : `Open ${name}: it missed ${notes.length} jobs`,
-        body: one ? notes[0].body : `${name} isn't running, so it missed ${missed.slice(0, -1).join(", ")} and ${missed.at(-1)}. Open it in Copilot and it catches up.`,
+        body: one ? notes[0].body : `${name} isn't running, so it missed ${missed.slice(0, -1).join(", ")} and ${missed.at(-1)}. Open it in Copilot and it catches up.${why}`,
         link: atlas || dashboard,
         actions: atlas ? [{ label: `Open ${name}`, link: atlas }, { label: "Open Agent Hub", link: dashboard }] : undefined,
         tag: notes[0].key,
@@ -1945,7 +2103,7 @@ export async function startHub(options = {}) {
       let prompt;
       if (!key || key === "orchestrator") {
         target = orchestratorSessionId();
-        if (!target) throw new HttpError(409, "No orchestrator session is set. Pick one in Settings.");
+        if (!target) throw new HttpError(409, `No session is set for ${orchestratorName()}. Choose its session in Settings.`);
         prompt = `New task from the Agent Hub dashboard. Decide which agent (Project, automation or session) should take it, or start one.${repo ? `\nRepository: ${repo}` : ""}\n\n${text}`;
       } else {
         if (typeof key !== "string" || !AGENT_KEY_RE.test(key)) fail("agent_key is not a valid agent key");
@@ -2029,7 +2187,7 @@ export async function startHub(options = {}) {
       const { model } = current();
       let count = 0;
       for (const item of model.review.items) {
-        if (!types.includes(item.type) || item.requestId) continue;
+        if (!types.includes(item.type) || item.requestId || !item.taskId) continue;
         store.setOverride(`task:${item.taskId}`, { reviewedAt: new Date().toISOString(), resolution: "Marked reviewed" });
         store.logReview({ taskId: item.taskId, agentKey: item.agentKey, title: item.title, kind: item.type, resolution: "Marked reviewed" });
         count += 1;
@@ -2068,7 +2226,7 @@ export async function startHub(options = {}) {
     if (req.method === "POST" && p === "/api/orchestrator/ask") {
       const body = await readJson(req, 64_000);
       const id = orchestratorSessionId();
-      if (!id) throw new HttpError(409, "No orchestrator session is set. Pick one in Settings.");
+      if (!id) throw new HttpError(409, `No session is set for ${orchestratorName()}. Choose its session in Settings.`);
       const text = optString(body.text, MAX_MESSAGE_CHARS, "text");
       if (!text) fail("text is required");
       const message = queuePrompt(id, text);
@@ -2079,13 +2237,25 @@ export async function startHub(options = {}) {
 
     // Settings
     if (req.method === "GET" && p === "/api/settings") return sendJson(res, 200, settingsView());
+    if (req.method === "GET" && p === "/api/sessions") {
+      refreshViews(false);
+      return sendJson(res, 200, sessionsView());
+    }
     if (req.method === "PUT" && p === "/api/settings") {
       const body = await readJson(req, 4000);
-      for (const field of ["curator_session_id", "planner_session_id", "orchestrator_session_id"]) {
-        if (!(field in body)) continue;
+      const sessionField = (field) => {
         const v = body[field];
         if (v !== null && (typeof v !== "string" || !SESSION_ID_RE.test(v))) fail(`${field} must be a session id, or null to clear it`);
-        store.setSetting(field, v);
+        return v;
+      };
+      for (const field of ["curator_session_id", "planner_session_id"]) {
+        if (field in body) store.setSetting(field, sessionField(field));
+      }
+      // There's one Atlas now: an orchestrator id sets Atlas's session, and null forgets the old orchestrator.
+      if ("orchestrator_session_id" in body) {
+        const v = sessionField("orchestrator_session_id");
+        if (v && !("planner_session_id" in body)) store.setSetting("planner_session_id", v);
+        store.setSetting("orchestrator_session_id", null);
       }
       if ("orchestrator_name" in body) store.setSetting("orchestrator_name", optString(body.orchestrator_name, 40, "orchestrator_name"));
       if ("item_cutoff_days" in body) {
@@ -2197,9 +2367,10 @@ export async function startHub(options = {}) {
     setInterval(guard("sweep", () => store.sweep()), 10_000),
     setInterval(guard("persist", () => store.persist()), 2000),
     setInterval(guard("prune", () => store.pruneActivity()), 60_000),
-    setInterval(() => {
-      for (const res of sseClients) res.write(": ping\n\n");
-    }, 15_000),
+    setInterval(guard("tick", () => {
+      noteAtlasLive();
+      if (sseClients.size) emit("tick", JSON.stringify(tickPayload()));
+    }), options.tickIntervalMs ?? 15_000),
   ];
   const nudgeEvery = options.nudgeIntervalMs ?? NUDGE_INTERVAL_MS;
   if (nudgeEvery > 0) {
@@ -2207,6 +2378,7 @@ export async function startHub(options = {}) {
       // The hub's own planning first, so the morning nudge reads the fallback plan.
       guard("planner", tickPlanner)();
       tickNudges().catch((err) => log("[agent-hub] nudges failed:", err?.message || err));
+      tickNeedsToast().catch((err) => log("[agent-hub] Needs-you notification failed:", err?.message || err));
       tickAtlas().catch((err) => log("[agent-hub] Atlas's schedule failed:", err?.message || err));
       guard("overdue automations", tickAutomations)();
     }, nudgeEvery));
@@ -2233,7 +2405,7 @@ export async function startHub(options = {}) {
     store.close();
   }
 
-  return { port, token, url: `http://127.0.0.1:${port}`, store, server, close, state: () => current().payload, scanPrompts: scanAllPrompts, planner, tickPlanner, tickNudges, tickAtlas, tickAutomations };
+  return { port, token, url: `http://127.0.0.1:${port}`, store, server, close, state: () => current().payload, scanPrompts: scanAllPrompts, planner, tickPlanner, tickNudges, tickAtlas, tickAutomations, noteAtlasLive, tickNeedsToast };
 }
 
 function extensionInstallDir() {

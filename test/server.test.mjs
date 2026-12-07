@@ -51,8 +51,9 @@ async function withHub(fn, extra = {}) {
   const bearer = { Authorization: `Bearer ${hub.token}` };
   const browser = { Cookie: `agent_hub=${hub.token}`, Origin: `http://127.0.0.1:${hub.port}` };
   const state = async () => (await request(hub.port, { path: "/api/state", headers: bearer })).json;
+  const sessions = async () => (await request(hub.port, { path: "/api/sessions", headers: bearer })).json;
   try {
-    await fn({ hub, home, port: hub.port, bearer, browser, state });
+    await fn({ hub, home, port: hub.port, bearer, browser, state, sessions });
   } finally {
     await hub.close();
     fs.rmSync(home, { recursive: true, force: true });
@@ -103,6 +104,51 @@ test("the dashboard page is served with a strict CSP", async () => {
   });
 });
 
+/** Reads the event stream until `count` events of `type` have arrived. Returns every event read, parsed. */
+function readStream(port, headers, type, count) {
+  return new Promise((resolve, reject) => {
+    const events = [];
+    let buf = "";
+    const req = http.request({ host: "127.0.0.1", port, path: "/api/stream", headers: { Host: `127.0.0.1:${port}`, ...headers } }, (res) => {
+      res.setEncoding("utf8");
+      res.on("data", (chunk) => {
+        buf += chunk;
+        let cut;
+        while ((cut = buf.indexOf("\n\n")) >= 0) {
+          const block = buf.slice(0, cut);
+          buf = buf.slice(cut + 2);
+          const name = /^event: (.+)$/m.exec(block)?.[1];
+          const data = /^data: (.+)$/m.exec(block)?.[1];
+          if (name && data) events.push({ type: name, data: JSON.parse(data) });
+        }
+        if (events.filter((x) => x.type === type).length >= count) {
+          req.destroy();
+          resolve(events);
+        }
+      });
+    });
+    req.on("error", (err) => (err.code === "ECONNRESET" ? null : reject(err)));
+    req.end();
+  });
+}
+
+test("the state push leaves out the session list; GET /api/sessions has it, and the stream ticks with freshness and the live count", async () => {
+  await withHub(async ({ port, bearer, state, sessions }) => {
+    await ingest(port, bearer, "s1", [e("user.message", { content: "hello" })]);
+    const s = await state();
+    assert.ok(!("sessions" in s) && !("liveSidecars" in s.hub), "the push no longer carries what changes with every event");
+    const list = await sessions();
+    assert.deepEqual([list.liveSidecars, list.sessions.map((x) => [x.id, x.live, x.run])], [1, [["s1", true, false]]]);
+
+    const events = await readStream(port, bearer, "tick", 3);
+    assert.equal(events[0].type, "state", "a new stream starts with the state");
+    const ticks = events.filter((x) => x.type === "tick").map((x) => x.data);
+    assert.equal(ticks[0].liveSidecars, 1);
+    assert.ok(Date.parse(ticks[0].computedAt) <= Date.parse(ticks.at(-1).now), "computedAt says when the model was last computed");
+    assert.deepEqual(Object.keys(ticks[0].appDb).sort(), ["at", "error", "ok", "triedAt"]);
+  }, { tickIntervalMs: 30 });
+});
+
 test("a second hub on the same port fails before it opens its database", async () => {
   await withHub(async ({ port }) => {
     const other = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-test-"));
@@ -116,17 +162,17 @@ test("a second hub on the same port fails before it opens its database", async (
 });
 
 test("the app's internal helper sessions under the Copilot home are hidden, even with a \\\\?\\ path", async () => {
-  await withHub(async ({ home, port, bearer, state }) => {
+  await withHub(async ({ home, port, bearer, sessions }) => {
     const probe = `\\\\?\\${path.join(home, "canvas-catalog-probe")}`;
     await ingest(port, bearer, "probe", [e("session.start", { context: { cwd: probe } }), e("user.message", { content: "probe" })]);
     await ingest(port, bearer, "real", [e("session.start", { context: { cwd: "C:\\repo\\project" } }), e("user.message", { content: "work" })]);
-    const ids = (await state()).sessions.map((s) => s.id);
+    const ids = (await sessions()).sessions.map((s) => s.id);
     assert.deepEqual(ids, ["real"]);
   });
 });
 
 test("a dashboard message is claimed once, then confirmed by the matching user.message", async () => {
-  await withHub(async ({ hub, port, bearer, browser, state }) => {
+  await withHub(async ({ hub, port, bearer, browser, sessions }) => {
     await ingest(port, bearer, "s1", []);
     const created = await request(port, { method: "POST", path: "/api/sessions/s1/messages", headers: browser, body: { text: "please add tests", mode: "immediate" } });
     assert.equal(created.json.message.status, "pending");
@@ -144,7 +190,7 @@ test("a dashboard message is claimed once, then confirmed by the matching user.m
     assert.equal(accepted.json.message.status, "accepted");
     await ingest(port, bearer, "s1", [e("user.message", { content: "please add tests", messageId: "um-1" })]);
     assert.equal(hub.store.getMessage(id).status, "delivered");
-    assert.equal((await state()).sessions.find((s) => s.id === "s1").state, "working");
+    assert.equal((await sessions()).sessions.find((s) => s.id === "s1").state, "working");
   });
 });
 
@@ -180,7 +226,7 @@ test("a sidecar that drops its long-poll goes stale after a short grace period",
 });
 
 test("a sidecar that outlives its runtime doesn't keep the session live or working; its question stays, marked not running", async () => {
-  await withHub(async ({ home, port, bearer, browser, state }) => {
+  await withHub(async ({ home, port, bearer, browser, state, sessions }) => {
     const gone = deadPid();
     inuseLock(home, "w", gone);
     inuseLock(home, "q", gone);
@@ -188,12 +234,13 @@ test("a sidecar that outlives its runtime doesn't keep the session live or worki
     await ingest(port, bearer, "w", [e("user.message", { content: "build it" }), e("assistant.turn_start", { turnId: "1" })]);
     await ingest(port, bearer, "q", [e("assistant.turn_start", { turnId: "1" }), e("user_input.requested", { requestId: "q1", question: "Ship it?" })]);
     const s = await state();
-    const session = (id) => s.sessions.find((x) => x.id === id);
+    const list = await sessions();
+    const session = (id) => list.sessions.find((x) => x.id === id);
     const task = (id) => s.model.tasks.find((t) => t.id === id);
     assert.deepEqual([session("w").live, session("w").state, task("w").column], [false, "idle", "done"]);
     assert.deepEqual([session("q").live, task("q").column, task("q").stopped], [false, "needs", true]);
     assert.deepEqual(s.model.review.items.map((i) => [i.requestId, i.answerable, i.answerNote, i.stopped]), [["q1", false, "not-running", true]]);
-    assert.deepEqual([s.model.counts.working, s.hub.liveSidecars], [0, 0]);
+    assert.deepEqual([s.model.counts.working, list.liveSidecars], [0, 0]);
     assert.equal(s.model.agents.find((a) => a.key === "other").status, "needs");
     const answer = await request(port, { method: "POST", path: "/api/answers", headers: browser, body: { session_id: "q", request_id: "q1", kind: "question", response: { answer: "yes" } } });
     assert.equal(answer.status, 409);
@@ -232,13 +279,13 @@ test("messages wait for a running runtime: an orphaned sidecar can't take them, 
 });
 
 test("a runtime pid seen dead stays dead, even if Windows reuses the number", async () => {
-  await withHub(async ({ hub, home, port, bearer, state }) => {
+  await withHub(async ({ hub, home, port, bearer, sessions }) => {
     // The lock predates the death, so a live process with that pid now is a different process.
     inuseLock(home, "r", process.pid, new Date(Date.now() - 60_000));
     await ingest(port, bearer, "r", []);
     hub.store.noteDeadRuntime("r", process.pid);
     await ingest(port, bearer, "r", [e("assistant.turn_start", { turnId: "1" })]);
-    const r = (await state()).sessions.find((x) => x.id === "r");
+    const r = (await sessions()).sessions.find((x) => x.id === "r");
     assert.deepEqual([r.live, r.state], [false, "idle"]);
   });
 });
@@ -300,6 +347,38 @@ test("flags: one click on an agent or a card; Flagged shows just those; pins fro
     store.close();
     store = new Store(path.join(dir, "hub.db"));
     assert.deepEqual(store.overrides["agent:project:p1"], { name: "Mine", flagged: true });
+    store.close();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("after a restart the log tail skips what it already applied, housekeeping after the last work included", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-store-"));
+  const file = path.join(dir, "hub.db");
+  const t = (m) => new Date(Date.UTC(2030, 0, 2, 9, m)).toISOString();
+  const worked = [
+    { id: "w1", type: "user.message", timestamp: t(0), data: { content: "build the wombat" } },
+    { id: "w2", type: "assistant.turn_end", timestamp: t(5), data: {} },
+    { id: "w3", type: "session.title_changed", timestamp: t(6), data: { title: "Wombat" } },
+    { id: "w4", type: "session.shutdown", timestamp: t(7), data: {} },
+  ];
+  const idle = [
+    { id: "i1", type: "session.start", timestamp: t(1), data: {} },
+    { id: "i2", type: "session.shutdown", timestamp: t(2), data: {} },
+  ];
+  try {
+    let store = new Store(file);
+    store.ingest("worked", worked, "tail");
+    store.ingest("idle", idle, "tail");
+    const rows = (id) => store.activity(id, 300).length;
+    const before = [rows("worked"), rows("idle")];
+    store.close();
+    // The restarted hub doesn't know which event ids it saw, and its tail reads the end of each log again.
+    store = new Store(file);
+    assert.deepEqual([store.ingest("worked", worked, "tail"), store.ingest("idle", idle, "tail")], [false, false]);
+    assert.deepEqual([rows("worked"), rows("idle")], before, "no activity row twice");
+    assert.equal(store.sessions.get("worked").state.lastEventAt, t(5), "while last active stays the last work");
     store.close();
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -378,10 +457,10 @@ test("opening a session from any hub page reads its result; Reopen brings it bac
 });
 
 test("a pending question puts its task in Needs you and the review queue until it completes", async () => {
-  await withHub(async ({ port, bearer, state }) => {
+  await withHub(async ({ port, bearer, state, sessions }) => {
     await ingest(port, bearer, "s1", [e("assistant.turn_start", { turnId: "1" }), e("user_input.requested", { requestId: "q1", question: "Ship it?" })]);
     let s = await state();
-    assert.equal(s.sessions.find((x) => x.id === "s1").state, "needs_input");
+    assert.equal((await sessions()).sessions.find((x) => x.id === "s1").state, "needs_input");
     assert.equal(s.model.tasks.find((t) => t.id === "s1").column, "needs");
     assert.deepEqual(s.model.review.items.map((i) => [i.type, i.text, i.answerable]), [["question", "Ship it?", true]]);
     assert.equal(s.model.counts.needs, 1);
@@ -555,13 +634,39 @@ test("Ask anything goes to the orchestrator, and its reply is matched to the que
   });
 });
 
+test("one Atlas: Ask Atlas and Let Atlas decide go to the session that plans the day; a separate orchestrator from before is only remembered until dismissed", async () => {
+  await withHub(async ({ hub, port, bearer, browser, state }) => {
+    const settings = (body) => request(port, { method: "PUT", path: "/api/settings", headers: bearer, body }).then((r) => r.json);
+    const outbox = async (id) => (await request(port, { path: `/api/outbox/${id}?wait=0`, headers: bearer })).json.messages.map((m) => m.text);
+    // Before 0.9: the curator plans the day, and Ask went to a separate orchestrator, last asked a question there.
+    await settings({ curator_session_id: "atlas-1" });
+    hub.store.setSetting("orchestrator_session_id", "wombat-1");
+    const old = hub.store.createMessage("wombat-1", "prompt", "Old question", "enqueue");
+    hub.store.setSetting("orchestrator_last_ask", { messageId: old.id, text: "Old question", at: new Date().toISOString() });
+
+    const s = (await state()).settings;
+    assert.deepEqual([s.orchestrator_session_id, s.legacy_orchestrator_session_id], ["atlas-1", "wombat-1"]);
+    assert.equal((await state()).orchestrator.ask, null, "the question asked elsewhere isn't shown as Atlas's");
+    await request(port, { method: "POST", path: "/api/orchestrator/ask", headers: browser, body: { text: "What's next?" } });
+    await request(port, { method: "POST", path: "/api/tasks", headers: browser, body: { text: "Tidy the quokka notes" } });
+    const toAtlas = await outbox("atlas-1");
+    assert.deepEqual([toAtlas.length, toAtlas[0], toAtlas[1].endsWith("Tidy the quokka notes")], [2, "What's next?", true]);
+    assert.deepEqual(await outbox("wombat-1"), ["Old question"], "nothing new goes to the old orchestrator");
+
+    assert.equal((await settings({ orchestrator_session_id: null })).legacy_orchestrator_session_id, null, "Dismiss forgets it");
+    assert.equal((await settings({ orchestrator_session_id: "atlas-2" })).planner_session_id, "atlas-2", "an orchestrator id now sets Atlas's session");
+    const after = await settings({ planner_session_id: "atlas-3" });
+    assert.deepEqual([after.planner_session_id, after.orchestrator_session_id, after.legacy_orchestrator_session_id], ["atlas-3", "atlas-3", null]);
+  });
+});
+
 test("Refresh queues one normal message to the curator session, only once it is configured", async () => {
   await withHub(async ({ port, bearer, browser }) => {
     assert.equal((await request(port, { method: "POST", path: "/api/curator/refresh", headers: browser, body: {} })).status, 409);
     const bad = await request(port, { method: "PUT", path: "/api/settings", headers: bearer, body: { item_cutoff_days: 500 } });
     assert.equal(bad.status, 400);
     const set = await request(port, { method: "PUT", path: "/api/settings", headers: bearer, body: { curator_session_id: "cur-1", item_cutoff_days: 2 } });
-    assert.deepEqual(set.json, { curator_session_id: "cur-1", planner_session_id: null, orchestrator_session_id: null, orchestrator_name: "Atlas", item_cutoff_days: 2 });
+    assert.deepEqual(set.json, { curator_session_id: "cur-1", planner_session_id: null, orchestrator_session_id: "cur-1", legacy_orchestrator_session_id: null, orchestrator_name: "Atlas", item_cutoff_days: 2 });
 
     const first = await request(port, { method: "POST", path: "/api/curator/refresh", headers: browser, body: {} });
     assert.equal(first.status, 201);
@@ -871,6 +976,63 @@ test("missed jobs announced together share one notification; with notifications 
   }, { clock: () => clock.now, notify: async (n) => notes.push(n) });
 });
 
+test("what newly needs you gets one notification per tick, batched, once it has waited a minute; never twice, at night or on a muted day (P9)", async () => {
+  const clock = { now: nov(24, 10, 0) };
+  const notes = [];
+  const iso = (t) => new Date(t).toISOString();
+  const [S1, S2, S3] = ["1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d", "2b3c4d5e-6f7a-4b8c-9d0e-1f2a3b4c5d6e", "3c4d5e6f-7a8b-4c9d-8e0f-2a3b4c5d6e7f"];
+  await withHub(async ({ hub, port, bearer, browser }) => {
+    const ask = (id, req, question, t) => ingest(port, bearer, id, [
+      { ...e("assistant.turn_start", { turnId: req }), timestamp: iso(t) },
+      { ...e("user_input.requested", { requestId: req, question }), timestamp: iso(t) },
+    ]);
+    const toast = async (t) => {
+      clock.now = t;
+      await hub.tickNeedsToast();
+      return notes.length;
+    };
+    await ask(S1, "q1", "Keep the old wombat?", nov(24, 9, 0));
+    assert.equal(await toast(nov(24, 10, 0)), 0, "the first run only takes note of what already waits");
+    await ask(S2, "q2", "Which quokka?", nov(24, 10, 0));
+    assert.equal(await toast(nov(24, 10, 0) + 30_000), 0, "not before it has waited a minute");
+    assert.equal(await toast(nov(24, 10, 1) + 1000), 1);
+    assert.deepEqual([notes[0].body, notes[0].link, notes[0].actions[0]], ["Question: Which quokka?", `ghapp://sessions/${S2}`, { label: "Open in Copilot", link: `ghapp://sessions/${S2}` }]);
+    assert.match(notes[0].title, / needs you$/);
+    assert.equal(await toast(nov(24, 10, 2)), 1, "once");
+
+    await ask(S3, "q3", "Ship the numbat?", nov(24, 10, 5));
+    await ask(S1, "q4", "And the bilby?", nov(24, 10, 5));
+    assert.equal(await toast(nov(24, 10, 7)), 2, "two new ones, one notification");
+    assert.equal(notes[1].title, "2 new things need you");
+    assert.equal(notes[1].link, `http://127.0.0.1:${port}/#/review`);
+
+    await request(port, { method: "POST", path: "/api/planner/mute", headers: browser, body: { muted: true } });
+    await ask(S3, "q5", "Muted one?", nov(24, 10, 10));
+    assert.equal(await toast(nov(24, 10, 12)), 2, "muted today");
+    await request(port, { method: "POST", path: "/api/planner/mute", headers: browser, body: { muted: false } });
+    assert.equal(await toast(nov(24, 10, 13)), 2, "and not later either");
+
+    await ask(S2, "q6", "Late one?", nov(24, 22, 0));
+    assert.equal(await toast(nov(24, 22, 5)), 2, "not at night");
+    assert.equal(await toast(nov(25, 7, 0)), 3, "in the morning");
+    assert.equal(notes[2].body, "Question: Late one?");
+
+    // Two requests on an agent linked to today's open priorities, in the same tick: the priorities' nudges announce
+    // them (one per tick), so this notification leaves them out instead of announcing one twice.
+    hub.planner.link(hub.planner.add(hub.planner.today(), "Ask the wombat team").id, { agent_key: "other" });
+    await ask(S1, "q7", "Linked one?", nov(25, 9, 0));
+    await ask(S3, "q8", "Linked two?", nov(25, 9, 0));
+    for (const m of [2, 3, 4]) {
+      clock.now = nov(25, 9, m);
+      await hub.tickNudges();
+      await hub.tickNeedsToast();
+    }
+    const later = notes.slice(3);
+    assert.ok(later.length === 3 && later.every((n) => n.tag.startsWith("need:")), "only the priority's nudges, never also the batched one");
+    assert.ok([`${S1}#q7`, `${S3}#q8`].every((id) => hub.store.getSetting("needs_toast_seen").includes(id)), "and they won't come in a batch later");
+  }, { clock: () => clock.now, notify: async (n) => notes.push(n) });
+});
+
 test("a notification opens only the local dashboard or a Copilot session's deep link", () => {
   const atlas = "ghapp://sessions/5b2e8f0a-7c4d-4e1b-9f3a-2d6c8e0b1a47";
   const dashboard = "http://127.0.0.1:7788/#/";
@@ -913,17 +1075,19 @@ test("the day block takes meetings and asks (email or Teams, https links only), 
 // ---------- the app's automations, from a fake data.db ----------
 
 /** A small data.db with the app's automation tables, made-up rows only. Returns its path. */
-function fakeAppDb(dir, { sessions = [], workflows = [], runs = [], automations = [] }) {
+function fakeAppDb(dir, { sessions = [], workflows = [], runs = [], automations = [], automationRuns = [] }) {
   const file = path.join(dir, "data.db");
   const db = new DatabaseSync(file);
   db.exec(`
     CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT, title_source TEXT, session_type TEXT, archived_at TEXT, updated_at TEXT, is_running INTEGER);
     CREATE TABLE workflows (id TEXT PRIMARY KEY, name TEXT NOT NULL, prompt TEXT NOT NULL, interval TEXT NOT NULL, schedule_hour INTEGER NOT NULL DEFAULT 9,
       schedule_minute INTEGER NOT NULL DEFAULT 0, schedule_day INTEGER NOT NULL DEFAULT 1, enabled INTEGER NOT NULL, cron_expression TEXT, last_run_at TEXT, next_run_at TEXT);
-    CREATE TABLE workflow_runs (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, status TEXT NOT NULL, trigger TEXT NOT NULL, session_id TEXT, started_at TEXT NOT NULL, completed_at TEXT);
+    CREATE TABLE workflow_runs (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, status TEXT NOT NULL, trigger TEXT NOT NULL, session_id TEXT, started_at TEXT NOT NULL, completed_at TEXT,
+      error_message TEXT, blocked_action_count INTEGER);
     CREATE TABLE session_automations (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, prompt TEXT NOT NULL, interval TEXT NOT NULL, every_minutes INTEGER,
       schedule_hour INTEGER NOT NULL DEFAULT 9, schedule_minute INTEGER NOT NULL DEFAULT 0, schedule_day INTEGER NOT NULL DEFAULT 1, cron_expression TEXT, name TEXT,
       paused_at TEXT, execution TEXT NOT NULL DEFAULT 'session', last_run_at TEXT, next_run_at TEXT);
+    CREATE TABLE session_automation_runs (automation_id TEXT PRIMARY KEY, automation_json TEXT NOT NULL, run_json TEXT NOT NULL);
   `);
   const insert = (table, row) => {
     const keys = Object.keys(row);
@@ -933,6 +1097,7 @@ function fakeAppDb(dir, { sessions = [], workflows = [], runs = [], automations 
   for (const r of workflows) insert("workflows", r);
   for (const r of runs) insert("workflow_runs", r);
   for (const r of automations) insert("session_automations", r);
+  for (const r of automationRuns) insert("session_automation_runs", { automation_id: r.id, automation_json: JSON.stringify({ id: r.id }), run_json: JSON.stringify(r.run) });
   db.close();
   return file;
 }
@@ -1028,6 +1193,107 @@ test("overdue automations come from data.db, read-only; a changed count puts one
   }
 });
 
+test("an automation blocked on trust or a permission waits on the user, counted everywhere; one that just failed shows on Schedule with its error and next step", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-appdb-"));
+  const NOTES = "6e8f0a2b-4c6d-4e8f-9a1b-3c5d7e9f1a2b";
+  const LAST = "7f901b3c-5d7e-4f90-8b2c-4d6e8f0a2b3c";
+  const later = new Date(Date.now() + 20 * 3600_000).toISOString();
+  const file = fakeAppDb(dir, {
+    sessions: [{ id: NOTES, title: "wombat notes", updated_at: minutesAgo(30), is_running: 0 }],
+    workflows: [
+      { id: "wf-trust", name: "quokka digest", prompt: "Summarize.", interval: "daily", enabled: 1, next_run_at: later },
+      { id: "wf-flaky", name: "numbat report", prompt: "Report.", interval: "daily", enabled: 1, next_run_at: later },
+      { id: "wf-fixed", name: "bilby sync", prompt: "Sync.", interval: "daily", enabled: 1, next_run_at: later },
+      { id: "wf-manual", name: "dingo audit", prompt: "Audit.", interval: "manual", enabled: 1 },
+    ],
+    runs: [
+      { id: "r1", task_id: "wf-trust", status: "completed", trigger: "schedule", started_at: minutesAgo(3 * 1440) },
+      { id: "r2", task_id: "wf-trust", status: "failed", trigger: "schedule", started_at: minutesAgo(90), error_message: "trust this repository to run this automation" },
+      { id: "r3", task_id: "wf-flaky", status: "failed", trigger: "schedule", session_id: LAST, started_at: minutesAgo(60), error_message: "execution failed: model \"wombat-9\" is not available.\nmore detail" },
+      { id: "r4", task_id: "wf-fixed", status: "failed", trigger: "catch_up", started_at: minutesAgo(200), error_message: "trust this repository to run this automation" },
+      { id: "r5", task_id: "wf-fixed", status: "completed", trigger: "schedule", started_at: minutesAgo(100) },
+      { id: "r6", task_id: "wf-manual", status: "failed", trigger: "manual", started_at: minutesAgo(10 * 1440), error_message: "trust this repository to run this automation" },
+    ],
+    automations: [{ id: "sa-perm", session_id: NOTES, prompt: "Check in.", name: "wombat check", interval: "daily", next_run_at: later }],
+    automationRuns: [{ id: "sa-perm", run: { id: "x1", status: "failed", startedAt: minutesAgo(45), completedAt: minutesAgo(44), error: "permission denied: the shell tool needs your approval", result: "never kept" } }],
+  });
+  try {
+    await withHub(async ({ state }) => {
+      const s = await state();
+      const { model, home } = s;
+      const entry = (id) => model.schedule.find((x) => x.id === id);
+      assert.deepEqual(model.review.items.filter((i) => i.type === "automation").map((i) => [i.id, i.title, i.sessionId, i.next]), [
+        ["blocked:workflow:wf-trust", "quokka digest", null, "Trust its repository in Copilot, then run it again."],
+        ["blocked:automation:sa-perm", "wombat check", NOTES, "Allow what it asked for in Copilot, then run it again."],
+      ]);
+      assert.deepEqual([model.counts.needs, home.totals.needs, home.needs.length, model.scopes.today.moreNeeds, model.scopes.all.moreNeeds], [2, 2, 2, 2, 2],
+        "both count in Needs you, on home and as \"more need you\" on Team");
+      assert.deepEqual(home.needs.map((r) => [r.name, r.type, r.itemId]), [["quokka digest", "automation", "blocked:workflow:wf-trust"], ["wombat check", "automation", "blocked:automation:sa-perm"]]);
+      const flaky = entry("workflow:wf-flaky");
+      assert.deepEqual([flaky.failing, flaky.blocked, flaky.latestRun.error, flaky.latestRun.sessionId, flaky.next],
+        [true, null, "execution failed: model \"wombat-9\" is not available.", LAST, "Open its last run in Copilot to see what went wrong."], "a failure that's not the user's to fix stays on Schedule");
+      assert.deepEqual([entry("workflow:wf-fixed").failing, entry("workflow:wf-manual").blocked], [false, "trust"], "a later run that worked clears it; an old manual run is shown but doesn't wait on you");
+      const agent = model.agents.find((a) => a.key === "workflow:wf-trust");
+      assert.deepEqual([agent.status, agent.nowLine], ["needs", "Blocked: trust this repository to run this automation"]);
+      assert.ok(!JSON.stringify(s).includes("never kept"), "a run's result isn't read");
+    }, { appDbPath: file });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a wake-up counts only if Atlas came up within 5 minutes: one whose send was refused says why on Atlas's card and in the missed-job notification", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-appdb-"));
+  const ATLAS = "5b2e8f0a-7c4d-4e1b-9f3a-2d6c8e0b1a47";
+  const RUN1 = "8a0b2c4d-6e8f-4a0b-9c2d-4e6f8a0b2c4d";
+  const RUN2 = "9b1c3d5e-7f9a-4b1c-8d3e-5f7a9b1c3d5e";
+  const iso = (t) => new Date(t).toISOString();
+  const file = fakeAppDb(dir, {
+    workflows: [{
+      id: "wf-wake", name: "quokka alarm", interval: "manual", cron_expression: "55 7,12,16 * * 1-5", enabled: 1, next_run_at: iso(nov(24, 16, 55)),
+      prompt: `Send this exact message to session ${ATLAS} with send_session_message:\n\nAgent Hub wake-up: no action needed.`,
+    }],
+    runs: [
+      { id: "r1", task_id: "wf-wake", status: "completed", trigger: "schedule", session_id: RUN1, started_at: iso(nov(24, 7, 55)) },
+      { id: "r2", task_id: "wf-wake", status: "completed", trigger: "schedule", session_id: RUN2, started_at: iso(nov(24, 12, 55)) },
+    ],
+  });
+  const clock = { now: nov(24, 7, 59) };
+  const notes = [];
+  const at = (t) => ({ timestamp: iso(t) });
+  try {
+    await withHub(async ({ hub, port, bearer, state }) => {
+      const wake = async () => (await state()).atlas.wake;
+      await request(port, { method: "PUT", path: "/api/settings", headers: bearer, body: { planner_session_id: ATLAS } });
+      // The run "completes", but its send was refused, so Atlas never got the message; the run's last tool is its
+      // task_complete, but the send is what says why.
+      await ingest(port, bearer, RUN1, [
+        { ...e("tool.execution_start", { toolName: "send_session_message", toolCallId: "c1", arguments: { session_id: ATLAS } }), ...at(nov(24, 7, 55)) },
+        { ...e("tool.execution_complete", { toolCallId: "c1", success: true, result: { content: "interrupt only works for a session you coordinate. No message was sent." } }), ...at(nov(24, 7, 56)) },
+        { ...e("tool.execution_start", { toolName: "task_complete", toolTitle: "Task complete", toolCallId: "c2", arguments: { summary: "Sent it." } }), ...at(nov(24, 7, 56)) },
+        { ...e("tool.execution_complete", { toolCallId: "c2", success: true, result: { content: "Sent it." } }), ...at(nov(24, 7, 56)) },
+      ], "0.5.0");
+      assert.deepEqual((await wake()).last.outcome, "pending", "within its 5 minutes");
+      clock.now = nov(24, 8, 0);
+      assert.deepEqual([(await hub.tickAtlas()).status, (await wake()).last.outcome], ["missed", "missed"]);
+      assert.equal((await wake()).last.reason, "send_session_message: interrupt only works for a session you coordinate. No message was sent.");
+      clock.now = nov(24, 8, 10);
+      await hub.tickAtlas();
+      assert.equal(notes[0].body, "Atlas isn't running, so it missed the plan draft. Open it in Copilot and it catches up, or plan here yourself. "
+        + "Its 07:55 wake-up didn't wake it: send_session_message: interrupt only works for a session you coordinate. No message was sent.");
+
+      // The 12:55 run's message reached Atlas: that wake-up worked, whatever the run's status says.
+      clock.now = nov(24, 13, 0);
+      await ingest(port, bearer, ATLAS, [{ ...e("user.message", { content: "Agent Hub wake-up: no action needed.", source: `agent-${RUN2}` }), ...at(nov(24, 12, 56)) }], "0.5.0");
+      const w = await wake();
+      assert.deepEqual(w.recent.map((x) => [x.sessionId, x.outcome, x.how]), [[RUN2, "woke", "message"], [RUN1, "missed", null]]);
+      assert.equal(w.missed, 1);
+    }, { appDbPath: file, clock: () => clock.now, notify: async (n) => notes.push(n) });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("Atlas's wake-up automation: only the session ids its prompt names are kept, and its runs stay out of the model, the curator context and curation passes", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-appdb-"));
   const ATLAS = "5b2e8f0a-7c4d-4e1b-9f3a-2d6c8e0b1a47";
@@ -1047,12 +1313,13 @@ test("Atlas's wake-up automation: only the session ids its prompt names are kept
 
     // A Wednesday at 13:45: the plan window has closed and the day hasn't started, so only a curation pass can be due.
     const clock = { now: nov(25, 13, 45) };
-    await withHub(async ({ hub, port, bearer, state }) => {
+    await withHub(async ({ hub, port, bearer, state, sessions }) => {
       await request(port, { method: "PUT", path: "/api/settings", headers: bearer, body: { planner_session_id: ATLAS } });
       await ingest(port, bearer, ATLAS, [e("session.start", {})], "0.5.0");
       await ingest(port, bearer, RUN, [e("session.start", {}), e("assistant.message", { content: "awake" }), e("session.task_complete", { summary: "Sent the wake-up." })], "0.5.0");
       const { model } = await state();
       assert.ok(!model.agents.some((a) => a.key === "workflow:wf-wake") && !model.tasks.some((t) => t.sessionId === RUN));
+      assert.deepEqual((await sessions()).sessions.filter((s) => s.run).map((s) => s.id), [RUN], "Settings' pickers leave the run out");
       assert.deepEqual(model.schedule.map((s) => [s.id, s.wakesAtlas, s.text, s.runs.manual.status]), [["workflow:wf-wake", true, "Weekdays at 7:55 AM, 12:55 PM and 4:55 PM", "completed"]]);
       const ctx = (await request(port, { path: "/api/curator/context", headers: bearer })).json;
       assert.ok(!ctx.sessions.some((s) => s.id === RUN) && !ctx.agents.some((a) => a.key === "workflow:wf-wake"));

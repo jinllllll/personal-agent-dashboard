@@ -272,6 +272,8 @@ kbd { font: 11px var(--font); padding: 2px 6px; border-radius: 6px; background: 
 .crumbs .sep { color: var(--faint); }
 .title { font: 300 40px/1.12 var(--display); letter-spacing: -0.025em; margin: 6px 0 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .head-r { display: flex; gap: 10px; align-items: center; flex: none; }
+.fresh { font-size: 12px; color: var(--grey-text); white-space: nowrap; }
+.fresh.stale { color: var(--orange-text); font-weight: 600; }
 .ask {
   display: flex; align-items: center; gap: 10px; width: 310px; height: 44px; padding: 0 10px 0 14px;
   border-radius: 14px; background: var(--card); border: 1px solid var(--line); box-shadow: var(--shadow-sm);
@@ -546,6 +548,18 @@ a.srow:hover { background: var(--card-2); }
 .srow-title a { color: inherit; text-decoration: none; }
 .srow-title a:hover { text-decoration: underline; }
 .srow-runs { font-size: 11.5px; color: var(--muted); margin-top: 3px; }
+.srow-fail { display: flex; gap: 6px; align-items: flex-start; margin-top: 4px; font-size: 12px; color: var(--red-text); }
+.srow-fail.blocked { color: var(--purple-text); }
+.srow-fail .ic { width: 14px; height: 14px; flex: none; margin-top: 1px; }
+.wake-line { display: flex; gap: 6px; align-items: flex-start; margin-top: 4px; font-size: 12px; color: var(--tt); }
+.wake-line .ic, .wake-line .spinner { width: 14px; height: 14px; flex: none; margin-top: 1px; }
+.jgrid-wrap { margin-top: 14px; }
+.jgrid { display: grid; gap: 6px; margin-top: 6px; font-size: 12px; }
+.jg-row { display: grid; grid-template-columns: 110px repeat(var(--cols), minmax(0, 1fr)); gap: 6px; align-items: center; }
+.jg-head { font-size: 11.5px; color: var(--grey-text); }
+.jg-label { color: var(--grey-text); }
+.jcell-none { color: var(--grey-text); padding-left: 10px; }
+.atlas-lines { display: grid; gap: 4px; margin-top: 10px; }
 .srow-when { font-size: 12.5px; text-align: right; }
 .od-late { color: var(--orange); font-weight: 600; }
 .srow .pill { justify-self: end; }

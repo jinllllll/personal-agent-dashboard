@@ -283,8 +283,10 @@ export class Store {
         rec.seenQueue.push(ev.id);
         if (rec.seenQueue.length > SEEN_LIMIT) rec.seen.delete(rec.seenQueue.shift());
       }
-      // The log only replays history: skip anything we already know (an equal timestamp is the event we last applied).
-      if (source === "tail" && rec.state.lastEventAt && typeof ev.timestamp === "string" && ev.timestamp <= rec.state.lastEventAt) continue;
+      // The log only replays history: skip anything we already applied (an equal timestamp is the event we last
+      // applied). A state saved before 0.9 has no appliedAt; its lastEventAt was the same mark then.
+      const applied = rec.state.appliedAt || rec.state.lastEventAt;
+      if (source === "tail" && applied && typeof ev.timestamp === "string" && ev.timestamp <= applied) continue;
       if (applyEvent(rec.state, ev)) changed = true;
       const line = activityLine(ev);
       if (line) {

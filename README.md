@@ -29,8 +29,9 @@ npm start                   # the hub; keep this terminal open (a running sessio
 2. **Choose Atlas:** open a Copilot session in this folder and tell it: *"You're Atlas, my Agent Hub
    assistant. Read docs/atlas.md in this folder and follow it."* The same instructions are served
    at `GET /api/atlas/instructions`, and every scheduled job points Atlas at them. In
-   **Settings**, pick that session as the
-   **Orchestrator** and the **Curator** (Atlas follows the curator), then press **Check Atlas**.
+   **Settings**, pick that session in the **Atlas** card (or as the **Curator**, which Atlas
+   follows), then press **Check Atlas**. The same session answers Ask Atlas (`Ctrl+K`) and takes
+   the tasks you let Atlas decide.
    Atlas calls the hub from its shell, so allow those calls when it asks. Atlas gets its jobs only
    while its session is loaded in the Copilot app: after the app restarts, open Atlas once, or set
    up a wake-up automation that messages it a few minutes before its jobs
@@ -85,7 +86,7 @@ one session you chose, which **Settings → Atlas** turns off. See [Safety model
   - The **task pipeline**, with columns **Queued, Working, To review, Needs you and Done**. A Project
     is one card that sums up its coordinator and sub-sessions. **Needs you** counts requests, like
     every other page. A result that left To review unopened shows **Not opened** under Done. You can
-    filter the pipeline by agent. **+ New task** gives a task to an agent or to the orchestrator.
+    filter the pipeline by agent. **+ New task** gives a task to an agent, or lets Atlas decide.
 - **Flags:** the flag button on an agent card, a pipeline card, the agent page or a review item
   flags it with one click. Flagged agents and cards show under **Flagged** and stay in view past
   the cutoff. Flags replaced pins in 0.4, and existing pins became flags.
@@ -94,9 +95,14 @@ one session you chose, which **Settings → Atlas** turns off. See [Safety model
     (mode, schedule, auto-approve), the curator's note, and **Stop**, **Edit** and **Open in
     Copilot**.
   - **Current task:** a step timeline with times, "Results so far" tiles (files, PRs, tool calls,
-    tokens), the latest message, and a message box with **Steer now** and **Queue**. For a Project,
-    the task switcher lists its coordinator (**Project conversation**) and each sub-session.
+    tokens), the latest message, and a message box with **Steer now** and **Queue**. A line above
+    it says whether the session is running a turn, idle but connected, or not running: **Steer now**
+    and **Stop** work only while it runs a turn, and a queued message starts its next turn.
+    For a Project, the task switcher lists its coordinator (**Project conversation**) and each
+    sub-session.
   - **Activity:** a live feed. **Highlights** hides routine tool calls, and **All** shows them.
+    "Running now" and "last active" count only work (prompts, turns, tools, requests), not the app
+    resuming or renaming a session.
 - **Review queue** lists everything waiting for you in two groups: **Needs you** (oldest first)
   and **To review** (newest first). It isn't scoped. You can filter it to Questions, Plans, Results
   or PRs. Under **Reviewed today**, a result you read can go back with **Reopen**. **Answered live**
@@ -107,25 +113,43 @@ one session you chose, which **Settings → Atlas** turns off. See [Safety model
   - **Results and PRs:** read the rendered result, then **Mark reviewed**, or **Send back** with
     feedback.
   - **Permission requests:** shown with **Open in Copilot** only.
+  - **Blocked automations:** an automation the Copilot app won't run until you trust its repository
+    or allow a permission. It counts in **Needs you** like a question, with the error and the next
+    step, until a later run works.
 - **Schedule** lists every session schedule and app-wide automation from the Copilot app:
-  - **Overdue** first: enabled, unpaused ones more than 5 minutes past their next run. Each shows
+  - **Failing** first: ones whose latest run failed, with the error's first line and the next step
+    (open the last run, trust the repository, allow the permission). Blocked ones also count in
+    **Needs you**. An old failure of a manual automation stays in its own section, marked.
+  - **Overdue:** enabled, unpaused ones more than 5 minutes past their next run. Each shows
     its cadence, how long it's been overdue, and its last run. For an app-wide automation, that
     separates runs on its schedule from catch-up runs when the app starts and runs by hand.
     A session schedule has **Open in Copilot**. Schedules on archived or deleted sessions are left
     out. When the number of overdue automations changes and stays changed for two minutes, a quiet
     entry goes to the bell (no notification).
-  - Then the runs due in the next 24 hours, later runs, and manual, paused or archived ones.
+  - Then the runs due in the next 24 hours, later runs, and manual, paused or archived ones. Atlas's
+    wake-up says whether its last run woke Atlas.
 - **Usage** shows tokens per agent per day for the last 7 days.
 - **Weekly review** (`#/week`, or `#/week/<monday>` for an earlier week): planned versus done,
   what slipped, what couldn't be done, the Backlog, where agent effort went, and next week's focus
   goals.
-- **Settings** sets the orchestrator, the curator, Atlas and its schedule, the planning times and
-  notifications, the cutoff and the theme, lists hidden and flagged items, and shows hub status.
-- **Ask anything** (`Ctrl+K` or `⌘K`) searches agents and tasks. **Enter** sends your text to the
-  orchestrator ("Atlas") as a message, and shows its reply inline.
+- **Settings** sets Atlas (its session, name, schedule and roles), the curator, the planning times
+  and notifications, the cutoff and the theme, lists hidden and flagged items, and shows hub status.
+  The **Atlas** card shows each daily job over the last 5 workdays (done once its draft landed,
+  else sent, missed, skipped or waiting, with the reason), today's curation passes, and how the
+  last wake-up went. It warns when the curator is another session.
+- **Ask Atlas** (`Ctrl+K` or `⌘K`) searches agents and tasks. **Enter** sends your text to Atlas,
+  the same session that plans your day, as a message from you, and shows its reply inline. Before
+  0.9 it could go to a separate orchestrator; Settings says so once, with **Dismiss**.
 - **The bell's** dot means only that something needs you. It lists what needs you, the five newest
-  results to review, and today's nudges (unread ones marked in ink). A red **Hub offline** banner
-  appears if the hub stops.
+  results to review, and today's nudges (unread ones marked in ink). Something new that needs you
+  and is still waiting after a minute also comes as one Windows notification per batch, never at
+  night or on a muted day (**Mute today** on Today).
+- **Freshness:** the header says **Updated** with the time the hub last checked in (every 15
+  seconds). It turns amber when nothing has come for a minute, and the page reconnects on its own
+  after 45 seconds. When the hub can't read the Copilot app's data, it says from when the app data
+  is. A red **Hub offline** banner appears if the hub stops.
+- **Keyboard:** live updates keep your place. A page that didn't change isn't redrawn, and when it
+  is, focus returns to the same row, card or button.
 
 ## Today: priorities, Atlas, nudges, diary
 
@@ -366,7 +390,7 @@ which the overview links to the queue.
 ### Who prompted it
 
 A **prompt** is a `user.message` that you wrote: typed in Copilot, or sent from the dashboard
-(Steer, Queue, New task, Send back, Ask anything, a note action or Refresh). These don't count:
+(Steer, Queue, New task, Send back, Ask Atlas, a note action or Refresh). These don't count:
 
 - **Messages with a `source`:**
   - `system`: session automations.
@@ -424,19 +448,20 @@ npm start                    # or let a sidecar start it; in a terminal, prints 
    To print the link again, run `npm run url`.
 2. New Copilot sessions load the sidecar automatically. Running sessions pick it up when they
    restart or reload extensions.
-3. Choose the orchestrator ("Atlas") and the curator in **Settings**, or from the command line:
+3. Choose Atlas and the curator in **Settings**, or from the command line:
    ```powershell
-   npm run orchestrator -- <session-id>    # answers "Ask anything" and "Let Atlas decide" tasks
-   npm run curator -- <session-id>         # receives "Refresh" requests
+   npm run atlas -- <session-id>           # plans the day, answers Ask Atlas, takes "Let Atlas decide" tasks
+   npm run curator -- <session-id>         # receives "Refresh" requests (Atlas, unless you split them)
    node scripts/settings.mjs               # shows the current settings
    ```
+   `npm run orchestrator` still works and does the same as `npm run atlas`.
 
 `npm run stats` prints, read-only, the numbers the improvement plan tracks: what needs you and what's
 to review, whether every session that waits on you is shown, how results left To review in the last
 7 days (opened, replied to, reviewed, PR ended, answered live, or not opened), for each of the last
-10 workdays whether there was a plan by your plan time and from whom (Atlas, the hub or your list)
-and how Atlas's midday and diary jobs went (with the reason when one was skipped), and whether the
-hub's logs hold its token.
+10 workdays whether there was a plan by your plan time and from whom (Atlas, the hub or your list;
+a list made the evening before says so), how Atlas's midday and diary jobs went (sent, and done once
+their drafts landed, with the reason when one was skipped), and whether the hub's logs hold its token.
 
 `hub.db` carries a schema version. Before an update changes its tables, the hub copies it to
 `~/.agent-hub/backups/hub-v<old version>-<time>.db` (a consistent copy, safe while the hub runs).
@@ -541,7 +566,7 @@ Returns a compact snapshot for an LLM. Fields are snake_case, and timestamps are
   "generated_at": "2026-11-24T00:10:00.000Z",
   "hub": { "version": "0.5.0", "item_cutoff_days": 3 },
   "curator": { "curator_session_id": "…", "overlay_generated_at": "…" | null, "overlay_received_at": "…" | null },
-  "orchestrator_session_id": "…" | null,
+  "orchestrator_session_id": "…" | null,      // Atlas's session: Ask Atlas goes there (one Atlas since 0.9)
   "planner_session_id": "…" | null,         // Atlas: planner_session_id, else the curator (0.5)
   "atlas_sends": [{ "session_id": "…", "title": "…" | null, "at": "…", "text": "…" }],   // today's messages from Atlas, found by its agent-<id> source
   "allowed": {
@@ -648,7 +673,7 @@ until those ids appear.
   note stays hidden while you keep sending the same `text`, so only change the text when you have
   something new to say.
   - `message` actions send their `text` as the user, after the user confirms it in the browser. It
-    goes to `session_id`, else the agent's target session, else the orchestrator.
+    goes to `session_id`, else the agent's target session, else Atlas.
   - `open_task` and `open_url` only navigate.
 - **User edits:** the user's name, description, icon and colour edits, flags and hides always win
   (see `user_overrides`).
@@ -875,18 +900,25 @@ they come due. To set one up, create an app-wide automation in the Copilot app:
 
   ```text
   You are a wake-up alarm for Atlas, the Agent Hub planner. Send this exact message to session
-  <atlas-session-id> with send_session_message, using immediate delivery:
+  <atlas-session-id> with send_session_message, as a plain queued message (don't interrupt):
 
   Agent Hub wake-up: no action needed. Reply "awake" and stop.
 
   Then stop. Don't read files or run commands, and don't message any other session.
   ```
 
+  The send must not interrupt: the app only lets a session interrupt sessions it coordinates, and
+  refuses the whole message otherwise, while the run still ends as completed.
+
 How the hub treats it:
 - **Recognized by what it does:** an app-wide automation whose prompt contains `Agent Hub wake-up`
   and Atlas's session id is Atlas's wake-up, whatever its name.
+- **Judged by outcome:** a run counts only if Atlas came up within 5 minutes of it: Atlas got the
+  run's message, or its sidecar was live. Otherwise **Schedule**, the **Atlas** card, Today and the
+  missed-job notification say **Didn't wake Atlas**, with what the run's last tool said.
 - **Shown once:** on **Schedule**, tagged **Wakes Atlas**, with its cadence, its last run (on
-  schedule, at app start or by hand) and whether it's overdue. It counts in **Overdue**.
+  schedule, at app start or by hand), whether it's overdue and whether its last run woke Atlas. It
+  counts in **Overdue**.
 - **Plumbing, not work:** it isn't an agent. Its runs stay out of Your AI team, the pipeline, the
   review queue, Today, the diary, the weekly review and usage, and don't trigger a curation pass.
 - **If a run doesn't happen,** the automation shows under **Overdue**, and the missed-job
@@ -895,14 +927,17 @@ How the hub treats it:
 ### Settings: `GET /api/settings` and `PUT /api/settings`
 
 ```jsonc
-{ "curator_session_id": "…" | null, "planner_session_id": "…" | null, "orchestrator_session_id": "…" | null, "orchestrator_name": "Atlas", "item_cutoff_days": 3 }
+{ "curator_session_id": "…" | null, "planner_session_id": "…" | null, "orchestrator_session_id": "…" | null, "legacy_orchestrator_session_id": "…" | null, "orchestrator_name": "Atlas", "item_cutoff_days": 3 }
 ```
 
 - **Partial updates:** `PUT` accepts any subset of these fields.
 - **Clearing values:** `null` clears a session id, or resets the name or cutoff to its default.
   With no `planner_session_id`, Atlas is the curator's session.
+- **One Atlas (0.9):** `orchestrator_session_id` reads as Atlas's session. Writing a session id to
+  it sets `planner_session_id`; writing `null` forgets the separate orchestrator from before 0.9,
+  which `legacy_orchestrator_session_id` shows until then.
 - **Cutoff range:** `item_cutoff_days` must be from 0.25 to 90.
-- **Command line:** `npm run curator -- <id>` and `npm run orchestrator -- <id>` do the same.
+- **Command line:** `npm run atlas -- <id>` and `npm run curator -- <id>` do the same.
 - **Removed endpoint:** `PUT /api/items` (0.2) returns `410 Gone`.
 
 ## Dashboard API
@@ -913,7 +948,8 @@ The browser uses these with its cookie. Scripts can use the bearer token instead
 
 | Endpoint | What it does |
 | --- | --- |
-| `GET /api/state`, `GET /api/stream` (SSE `state` event) | The whole page model: `{ hub, settings, orchestrator, curator, sessions, model: { agents, tasks, review, scopes, schedule, usage, counts, reconcile }, planner, home, atlas }`. `counts.needs` and `counts.review` are the Needs you and To review totals every page shows; `review.items` lists them, requests first. `scopes.today`, `week`, `flagged` and `all` each list `agents` (keys), `tasks` (card ids), their share of the totals (`needs`, `review`) and the requests they leave out (`moreNeeds`). `reconcile` counts the sessions waiting on you and any not shown (`notShown`, always 0). `planner` is the Today page (priorities, Atlas's plan, carry-overs, diary, week, nudges, settings); `home` is the one-page home (`totals`, `needs`, `toReview`, `olderResults`, `working`, `workingEarlier`, `done`, `overdue`, `note` with its `top`, `meetings` and `asks`, and `list`; hub/home.mjs); `atlas` is Atlas's session, whether it runs and can take the schedule, and its recent jobs. |
+| `GET /api/state`, `GET /api/stream` (SSE `state` and `tick` events) | The whole page model: `{ hub, settings, orchestrator, curator, model: { agents, tasks, review, scopes, schedule, usage, counts, reconcile }, planner, home, atlas }`. `counts.needs` and `counts.review` are the Needs you and To review totals every page shows; `review.items` lists them, requests first (type `automation` is a blocked automation, with `next`). `scopes.today`, `week`, `flagged` and `all` each list `agents` (keys), `tasks` (card ids), their share of the totals (`needs`, `review`) and the requests they leave out (`moreNeeds`). `reconcile` counts the sessions waiting on you and any not shown (`notShown`, always 0). `schedule` entries carry their `latestRun`, whether they're `failing` or `blocked` (`trust` or `permission`), and the `next` step. `planner` is the Today page (priorities, Atlas's plan, carry-overs, diary, week, nudges, settings); `home` is the one-page home (`totals`, `needs`, `toReview`, `olderResults`, `working`, `workingEarlier`, `done`, `overdue`, `note` with its `top`, `meetings` and `asks`, and `list`; hub/home.mjs); `atlas` is Atlas's session, whether it runs and can take the schedule, its recent jobs, its `jobs` over the last 5 workdays, today's `curation` and its wake-ups (`wake`: each run `woke`, `pending` or `missed`, with the reason). The stream sends `state` on every change and a `tick` every 15 seconds: `{ now, computedAt, appDb: { ok, at, error, triedAt }, liveSidecars }`. |
+| `GET /api/sessions` | Every session in view, newest activity first: `{ sessions: [{ id, title, state, live, lastEventAt, run }], liveSidecars }`. `run` marks workflow runs and wake-ups, which Settings' pickers leave out. |
 | `POST /api/sessions/{id}/messages` `{ text, mode: "immediate" \| "enqueue" }` | **Steer now** or **Queue** |
 | `POST /api/sessions/{id}/abort` | **Stop** the current turn (live sessions only) |
 | `POST /api/open-in-copilot` `{ session_id }` | **Open in Copilot**: the hub opens `ghapp://sessions/<id>` with the OS handler for the scheme, and reads that session's result if it's in To review. Returns `{ ok, url, read }`, where `read` is the task id it marked (for Undo), or `null`. `400` unless `session_id` is a UUID, `404` unless the hub knows the session, `502` if the handler couldn't be started. |
@@ -931,19 +967,19 @@ The browser uses these with its cookie. Scripts can use the bearer token instead
 
 | Endpoint | What it does |
 | --- | --- |
-| `POST /api/tasks` `{ text, agent_key: <key> \| "orchestrator" \| null, repo? }` | **New task**. It goes to the agent's target session, or to the orchestrator. |
+| `POST /api/tasks` `{ text, agent_key: <key> \| "orchestrator" \| null, repo? }` | **New task**. It goes to the agent's target session, or to Atlas ("orchestrator": Let Atlas decide). |
 | `GET /api/tasks/{id}` | Task detail: steps, results, pending prompts and activity |
 | `POST /api/tasks/{id}/review` `{ action: "reviewed" \| "opened" \| "reopen" \| "hide" \| "unhide" \| "rename", title? }` | Review actions. `opened`: a page opened the result in Copilot some other way. `reopen` puts a result back in To review, past a later prompt or the PR's end, until a newer result. A Project card's id stands for its coordinator's task. |
 | `POST /api/tasks/{id}/flag` `{ flagged }` | Flag or unflag a pipeline card (a Project's card is `project:<coordinator id>`) |
 | `POST /api/tasks/{id}/send-back` `{ feedback }` | Queues "Changes requested…" with your feedback, and marks the task reviewed |
 | `POST /api/review/mark-all` `{ types? }` | Marks results and PRs reviewed (never questions or plans) |
 
-**Answers and the orchestrator**
+**Answers and Ask Atlas**
 
 | Endpoint | What it does |
 | --- | --- |
 | `POST /api/answers` `{ session_id, request_id, kind, response }` | Answers a pending prompt (shapes below). Permissions get `403`, and sessions that aren't running get `409`. |
-| `POST /api/orchestrator/ask` `{ text }` | **Ask anything**. The reply appears in `state.orchestrator.ask.reply`. |
+| `POST /api/orchestrator/ask` `{ text }` | **Ask Atlas**: sends your text to Atlas's session. The reply appears in `state.orchestrator.ask.reply`. |
 
 The `response` shape depends on `kind`:
 
@@ -998,7 +1034,7 @@ The `response` shape depends on `kind`:
   dashboard.
 - **Messages only on your request:** `session.send()` runs only for a message you sent from the
   dashboard to that exact session. That covers **Steer now**, **Queue**, **New task**, **Send
-  back**, **Ask anything**, a confirmed note action, plan directions, and **Refresh** for the
+  back**, **Ask Atlas**, a confirmed note action, plan directions, and **Refresh** for the
   curator. Each message is delivered at most once and never retried automatically. The one
   exception is [Atlas's schedule](#atlass-schedule): fixed texts to the planner session alone, sent
   as automation turns (`source: "automation-agent-hub"`) that carry no human authority, through
@@ -1043,9 +1079,8 @@ npm test        # reducer, model, prompts and scopes, Project cards, Needs you a
   in a terminal you keep open.
 - **Delivery needs a running session.** A message, task or curator **Refresh** to a session that
   isn't running waits until it runs again with the sidecar, or expires after 24 hours.
-- **The orchestrator and curator are just sessions.** "Ask anything" replies come from whatever
-  session you set as orchestrator. The curator only updates when its schedule runs, or when you
-  press **Refresh**.
+- **Atlas and the curator are just sessions.** Ask Atlas replies come from whatever session you set
+  as Atlas. The curator only updates when its schedule runs, or when you press **Refresh**.
 - **Usage and step times start with 0.3.** Tokens per day and todo timestamps are recorded as
   events arrive, so history from before the upgrade is sparse.
 - **Status for "log only" sessions is approximate.** Idle is inferred from silence and questions

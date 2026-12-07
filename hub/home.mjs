@@ -59,7 +59,8 @@ const isBucket = (agent) => agent.kind === "other";
 function rowsByCard(items, cards, who) {
   const groups = new Map();
   for (const item of items) {
-    const key = item.cardId || item.taskId;
+    // A blocked automation has no card: it's a row of its own.
+    const key = item.cardId || item.taskId || item.id;
     if (groups.has(key)) groups.get(key).push(item);
     else groups.set(key, [item]);
   }
@@ -69,11 +70,13 @@ function rowsByCard(items, cards, who) {
     const title = cards.get(cardId)?.title || first.title || null;
     return {
       id: cardId,
+      itemId: first.id,
       agent,
-      name: isBucket(agent) ? title || agent.name : agent.name,
+      name: isBucket(agent) || !first.agentKey ? title || agent.name : agent.name,
       title,
       type: first.type,
       text: cut(plain(first.text), 240),
+      next: first.next ?? null,
       since: first.since,
       sessionId: first.sessionId,
       // Asked in a Project's sub-session: that session's title.

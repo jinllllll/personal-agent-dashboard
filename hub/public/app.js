@@ -23,9 +23,10 @@
   // orange for results to review, red for failures, yellow (with an icon) for warnings; unread dots and flags are ink.
   const TONE = { needs: "purple", working: "blue", review: "orange", idle: "grey", done: "green", queued: "grey", failed: "red", warning: "yellow" };
   const STATUS_LABEL = { needs: "Needs you", working: "Working", review: "To review", idle: "Idle", done: "Done", queued: "Queued", failed: "Failed" };
-  const NEED_LABEL = { question: "Question", elicitation: "Input request", plan: "Plan", permission: "Permission" };
-  const TYPE_LABEL = { question: "Question", elicitation: "Input request", permission: "Permission", plan: "Plan", result: "Result", pr: "Pull request", error: "Error" };
-  const BLOCKING = new Set(["question", "plan", "permission", "elicitation"]);
+  const NEED_LABEL = { question: "Question", elicitation: "Input request", plan: "Plan", permission: "Permission", automation: "Blocked automation" };
+  const TYPE_LABEL = { question: "Question", elicitation: "Input request", permission: "Permission", plan: "Plan", automation: "Blocked automation", result: "Result", pr: "Pull request", error: "Error" };
+  // What waits on you, the hub's BLOCKING (hub/model.mjs): an automation the app won't run until you act counts too.
+  const BLOCKING = new Set(["question", "plan", "permission", "elicitation", "automation"]);
   const PLAN_ACTION = { exit_only: "Approve plan only", interactive: "Approve & implement", autopilot: "Approve & autopilot", autopilot_fleet: "Approve & fleet" };
   const RESULT_KIND = { handoff: "Handoff", task_complete: "Task complete", message: "Final message", error: "Error" };
   const ACTIVITY = {
@@ -270,7 +271,7 @@
 
   // 2. The row: avatar, name and pill, one line of text, a time on the right. The whole row opens the session in
   //    Copilot (Enter too); without a session it opens `fallback`, the hub's own page.
-  function itemRow({ agent, name, pill: tag = null, via = null, text = null, meta = null, sessionId, fallback = null, cls = "", extra = null, before = null }) {
+  function itemRow({ agent, name, pill: tag = null, via = null, text = null, meta = null, sessionId, fallback = null, cls = "", extra = null, before = null, key = null }) {
     const open = (e) => {
       before?.();
       openSession(e, sessionId, fallback);
@@ -279,6 +280,9 @@
       class: `hrow${cls ? ` ${cls}` : ""}`,
       role: "button",
       tabindex: "0",
+      "data-key": key || (sessionId ? `${sessionId}|${name}` : null),
+      // Where a click goes is part of what the page shows, so a changed target is never skipped as "nothing changed".
+      "data-session": sessionId || null,
       title: sessionId ? "Open in Copilot" : "Open its page",
       onclick: open,
       onkeydown: (e) => e.target === e.currentTarget && onEnter(open)(e),
@@ -453,6 +457,8 @@
   let D = { agents: new Map(), tasks: new Map(), items: new Map() };
   let stateVer = 0;
   const conn = { online: null, auth: true };
+  // The stream's 15-second heartbeat: when the hub last computed its model, how its app-data reads go, live sidecars.
+  const beat = { data: null, heardAt: 0, retryAt: 0 };
   const ui = {
     route: parseRoute(),
     agent: "all", // pipeline agent filter
@@ -476,7 +482,7 @@
   const drag = { id: null }; // the priority being dragged
   const drafts = new Map(); // text typed into inputs, kept across re-renders
   const sent = new Map(); // review item id -> time an answer was posted from this page
-  const cache = { task: new Map(), activity: new Map(), week: new Map() };
+  const cache = { task: new Map(), activity: new Map(), week: new Map(), sessions: new Map() };
   const overlays = []; // close functions, topmost last
 
   const orchName = () => S?.settings?.orchestrator_name || S?.orchestrator?.name || "Atlas";
@@ -498,6 +504,7 @@
       items: new Map(S.model.review.items.map((i) => [i.id, i])),
     };
     stateVer += 1;
+    beat.heardAt = Date.now();
     conn.online = true;
     conn.auth = true;
     scheduleRender();
@@ -609,9 +616,47 @@
         setState(JSON.parse(e.data));
       } catch {}
     });
+    stream.addEventListener("tick", (e) => {
+      try {
+        beat.data = JSON.parse(e.data);
+        beat.heardAt = Date.now();
+        paintFresh();
+      } catch {}
+    });
     stream.onerror = () => {
       probe();
     };
+  }
+
+  /** "Updated 10:42" from the hub's heartbeat. Amber once nothing has been heard for a minute, or the app's data is old. */
+  function freshness() {
+    const b = beat.data;
+    const at = b?.computedAt || (beat.heardAt ? new Date(beat.heardAt).toISOString() : null);
+    if (!at) return { text: "Connecting…", stale: false, title: "" };
+    if (Date.now() - beat.heardAt > 60_000) {
+      return { text: `Updated ${clockOnly(at)}`, stale: true, title: `Nothing from the hub since ${clockOnly(at)}. Reconnecting; what you see may be out of date.` };
+    }
+    if (b?.appDb?.ok && b.appDb.error) {
+      return {
+        text: `App data from ${clockOnly(b.appDb.at)}`,
+        stale: true,
+        title: `The hub can't read the Copilot app's data right now (${cut(b.appDb.error, 160)}). Projects, automations and titles are as of ${clockOnly(b.appDb.at)}.`,
+      };
+    }
+    return { text: `Updated ${clockOnly(at)}`, stale: false, title: "The hub pushes changes as they happen and checks in every 15 seconds." };
+  }
+
+  /** Repaints the freshness stamp and the live-sidecar count in place, without a full render. */
+  function paintFresh() {
+    const el = document.getElementById("fresh");
+    if (el) {
+      const f = freshness();
+      el.textContent = f.text;
+      el.title = f.title;
+      el.classList.toggle("stale", f.stale);
+    }
+    const live = document.getElementById("live-sidecars");
+    if (live && beat.data) live.textContent = String(beat.data.liveSidecars);
   }
 
   async function probe() {
@@ -661,6 +706,7 @@
   let queued = false;
   let deferredSince = 0;
   let lastPage = "";
+  let lastSig = "";
   function scheduleRender() {
     if (queued) return;
     queued = true;
@@ -680,12 +726,11 @@
     deferredSince = 0;
     document.documentElement.dataset.theme = effectiveTheme();
     if (!S || !conn.auth) {
+      lastSig = "";
       app.replaceChildren(bootScreen());
       return;
     }
     const pageKey = `${ui.route.page}:${ui.route.key || ""}`;
-    const snap = pageKey === lastPage ? snapshot() : null;
-    lastPage = pageKey;
     let page;
     try {
       page = (PAGES[ui.route.page] || PAGES.today)();
@@ -696,16 +741,51 @@
     const main = h("main", { class: `main page-${ui.route.page}`, "data-scroll": `main:${pageKey}` }, page);
     // The one-page home has no rail: everything it offers is on the page, and a button leads back.
     const home = ui.route.page === "home";
-    app.replaceChildren(h("div", { class: `frame${home ? " home-frame" : ""}${conn.online === false ? " is-offline" : ""}` },
-      home ? null : rail(), h("div", { class: "content" }, home ? homeHeader() : header(), banners(), main)));
-    if (snap) restore(snap);
+    const frame = h("div", { class: `frame${home ? " home-frame" : ""}${conn.online === false ? " is-offline" : ""}` },
+      home ? null : rail(), h("div", { class: "content" }, home ? homeHeader() : header(), banners(), main));
     const needs = S.model.counts.needs;
     document.title = needs ? `(${needs}) Agent Hub` : "Agent Hub";
+    // A push that changes nothing on this page leaves the page alone, so focus, selection and the reading position stay.
+    const sig = signature(frame);
+    if (!force && pageKey === lastPage && sig === lastSig) return;
+    const snap = pageKey === lastPage ? snapshot() : null;
+    lastPage = pageKey;
+    lastSig = sig;
+    app.replaceChildren(frame);
+    if (snap) restore(snap);
+  }
+
+  /** What a rendered page shows: its markup plus the form state that markup doesn't carry. */
+  function signature(root) {
+    let sig = root.outerHTML;
+    for (const el of root.querySelectorAll("input, select, textarea, option")) sig += `\u0001${el.value}${el.checked ? 1 : 0}${el.selected ? 1 : 0}`;
+    return sig;
+  }
+
+  const FOCUSABLE = "a[href], button, input, select, textarea, [tabindex]";
+  /**
+   * A stable name for a focusable element, so focus finds its way back after a render replaces the page: its own key,
+   * else the key of the row or card it sits in plus what it is (a link's target, a button's label).
+   */
+  function focusName(el) {
+    if (el.dataset.key) return `key:${el.dataset.key}`;
+    const owner = el.closest("[data-key], [data-id]");
+    const label = el.getAttribute("aria-label") || (el.tagName === "A" ? "" : (el.textContent || "").trim().slice(0, 40));
+    return [owner ? owner.dataset.key || owner.dataset.id : "", el.tagName, el.getAttribute("href") || "", label].join("|");
   }
 
   function snapshot() {
     const a = document.activeElement;
-    const focus = a?.dataset?.k ? { k: a.dataset.k, s: a.selectionStart, e: a.selectionEnd } : null;
+    let focus = null;
+    if (a && a !== document.body && app.contains(a)) {
+      if (a.dataset?.k) focus = { k: a.dataset.k, s: a.selectionStart, e: a.selectionEnd };
+      else {
+        const name = focusName(a);
+        const same = [...app.querySelectorAll(FOCUSABLE)].filter((x) => focusName(x) === name);
+        const owner = a.closest("[data-key], [data-id]");
+        focus = { name, n: Math.max(0, same.indexOf(a)), owner: owner ? owner.dataset.key || owner.dataset.id : null };
+      }
+    }
     const scroll = {};
     for (const el of app.querySelectorAll("[data-scroll]")) scroll[el.dataset.scroll] = [el.scrollTop, el.scrollLeft];
     return { focus, scroll };
@@ -715,12 +795,23 @@
       const v = snap.scroll[el.dataset.scroll];
       if (v) [el.scrollTop, el.scrollLeft] = v;
     }
-    if (!snap.focus) return;
-    const el = app.querySelector(`[data-k="${CSS.escape(snap.focus.k)}"]`);
+    const f = snap.focus;
+    if (!f) return;
+    let el = null;
+    if (f.k) el = app.querySelector(`[data-k="${CSS.escape(f.k)}"]`);
+    else {
+      const same = [...app.querySelectorAll(FOCUSABLE)].filter((x) => focusName(x) === f.name);
+      el = same[Math.min(f.n, same.length - 1)] || null;
+      // The control changed (Flag became Unflag, say): focus its row or card instead of losing focus to the page.
+      if (!el && f.owner) {
+        const owner = app.querySelector(`[data-key="${CSS.escape(f.owner)}"], [data-id="${CSS.escape(f.owner)}"]`);
+        el = owner ? (owner.matches(FOCUSABLE) ? owner : owner.querySelector(FOCUSABLE)) : null;
+      }
+    }
     if (!el) return;
     el.focus({ preventScroll: true });
     try {
-      if (snap.focus.s != null) el.setSelectionRange(snap.focus.s, snap.focus.e);
+      if (f.s != null) el.setSelectionRange(f.s, f.e);
     } catch {}
   }
 
@@ -802,6 +893,8 @@
     return latest?.sessionId || null;
   }
   const openAgent = (e, a) => openSession(e, agentSession(a), agentHref(a.key));
+  // Whether a session is running a turn now (not just connected): Steer and Stop only make sense then.
+  const sessionWorking = (id) => !!id && S.model.tasks.some((t) => t.sessionId === id && t.kind === "session" && t.state === "working");
 
   // ---------- scope and flags ----------
 
@@ -898,12 +991,14 @@
     const { needs, review } = S.model.counts;
     // The bell's dot means only what waits on you. Results to review and nudges are listed inside, quietly.
     const label = needs ? needsText(needs) : "Nothing needs you";
+    const f = freshness();
     return h("header", { class: "head" },
       h("div", { class: "head-l" }, h("div", { class: "crumbs" }, crumbs), h("h1", { class: "title" }, title)),
       h("div", { class: "head-r" },
-        h("button", { class: "ask", onclick: () => openPalette() }, icon("sparkle", "spark"),
+        h("span", { class: `fresh${f.stale ? " stale" : ""}`, id: "fresh", title: f.title }, f.text),
+        h("button", { class: "ask", "data-key": "ask", onclick: () => openPalette() }, icon("sparkle", "spark"),
           h("span", { class: "ask-text" }, `Ask ${orchName()} anything…`), h("kbd", {}, IS_MAC ? "⌘K" : "Ctrl K")),
-        h("button", { class: "icon-btn bell", title: `${label} · ${review} to review`, "aria-label": `${label}. ${review} to review.`, onclick: toggleBell },
+        h("button", { class: "icon-btn bell", "data-key": "bell", title: `${label} · ${review} to review`, "aria-label": `${label}. ${review} to review.`, onclick: toggleBell },
           icon("bell"), needs ? h("i", { class: "bell-dot" }) : null)));
   }
 
@@ -977,6 +1072,8 @@
       class: `card acard${a.flagged ? " flagged" : ""}`,
       role: "button",
       tabindex: "0",
+      "data-key": `agent:${a.key}`,
+      "data-session": agentSession(a),
       title: `Open ${a.name} in Copilot`,
       onclick: open,
       onkeydown: (e) => e.target === e.currentTarget && onEnter(open)(e),
@@ -1065,6 +1162,8 @@
       class: `tcard tc-${t.column}${t.flagged ? " flagged" : ""}`,
       role: "button",
       tabindex: "0",
+      "data-key": `task:${t.id}`,
+      "data-session": taskSession(t),
       title: (project ? t.detail : null) || t.oneLiner || t.title,
       onclick: (e) => openSession(e, taskSession(t), hubTaskHref(t)),
       // Enter on a button inside the card (flag, Answer, Approve) belongs to that button.
@@ -1150,8 +1249,8 @@
       h("div", { class: "prof-actions" },
         h("button", {
           class: "btn soft",
-          disabled: !a.targetLive,
-          title: a.targetLive ? "Stop its current turn" : "Its session isn't running, so there's nothing to stop",
+          disabled: !sessionWorking(a.targetSessionId),
+          title: sessionWorking(a.targetSessionId) ? "Stop its current turn" : "It isn't running a turn, so there's nothing to stop",
           onclick: (e) => stopSession(a.targetSessionId, a.name, e.currentTarget),
         }, icon("stop"), "Stop"),
         h("button", { class: "btn ghost", onclick: () => openEdit(a) }, icon("edit"), "Edit"),
@@ -1170,6 +1269,10 @@
     for (const s of a.schedules) {
       const when = s.paused ? "paused" : s.overdue ? `overdue, was due ${timeLabel(s.nextRunAt)}` : s.nextRunAt ? `next ${timeLabel(s.nextRunAt)}` : "";
       rows.push(row(s.overdue ? "orange" : "blue", s.overdue ? "alert" : "clock", `${s.text}${when ? ` · ${when}` : ""}`, s.name));
+      if (s.blocked || s.failing) {
+        rows.push(row(s.blocked ? "purple" : "red", s.blocked ? "shield" : "alert",
+          `${s.blocked ? "Blocked" : "Last run failed"}${s.latestRun?.error ? `: ${cut(s.latestRun.error, 120)}` : ""}`, s.next || null));
+      }
     }
     if (!a.schedules.length) rows.push(row("grey", "chat", "No schedule: works when you message it"));
     if (!a.mode && a.autoApprove == null) rows.unshift(row("grey", "help", "Mode unknown until its session reports in"));
@@ -1240,7 +1343,7 @@
     const switcher = t && tasks.length > 1 ? taskSwitcher(a, tasks, t) : null;
     if (!t) {
       return box(h("h2", { class: "task-title" }, "Nothing in view"), h("p", { class: "muted" }, "This agent has no current or recent task."),
-        h("div", { class: "grow" }), a.targetSessionId ? composer(a.targetSessionId, a.targetLive, `Message ${a.name}…`) : null);
+        h("div", { class: "grow" }), a.targetSessionId ? composer(a.targetSessionId, a.targetLive, `Message ${a.name}…`, sessionWorking(a.targetSessionId)) : null);
     }
     if (t.kind === "scheduled") {
       return box(switcher, taskHead(t, `Starts ${timeLabel(t.startsAt)}`, pill("grey", "Queued")),
@@ -1277,7 +1380,7 @@
         d?.recentFiles?.length ? h("div", { class: "files" }, d.recentFiles.map((f) => h("span", { class: "file-chip", title: f }, icon("file"), baseName(f)))) : null,
         showResult ? messageCard(result.kind === "error" ? "alert" : "checks", RESULT_KIND[result.kind] || "Result", result.at, result.text, `res:${t.id}`) : null,
         latest ? messageCard("chat", "Latest message", latest.at, latest.text, `msg:${t.id}`) : null),
-      composer(t.sessionId, t.live, `Message ${cut(t.title, 40)}…`));
+      composer(t.sessionId, t.live, `Message ${cut(t.title, 40)}…`, sessionWorking(t.sessionId)));
   }
 
   function taskHead(t, sub, right) {
@@ -1335,7 +1438,7 @@
       }, open ? "Show less" : "Show more") : null);
   }
 
-  function composer(sessionId, live, placeholder) {
+  function composer(sessionId, live, placeholder, working = false) {
     const k = `compose:${sessionId}`;
     const send = async (mode, btn) => {
       const text = (drafts.get(k) || "").trim();
@@ -1354,17 +1457,21 @@
       onkeydown: (e) => {
         if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
           e.preventDefault();
-          send(live ? "immediate" : "enqueue");
+          send(working ? "immediate" : "enqueue");
         }
       },
     });
+    // Running means a turn is under way; a connected session that's idle takes a queued message as its next turn.
+    const state = working ? [" Running · Steer now lands in the running turn", "green"]
+      : live ? [" Idle · connected · a queued message starts its next turn", "blue"]
+      : [" Not running · a queued message waits for its next run", "grey"];
     return h("div", { class: "composer" }, input,
       h("div", { class: "composer-bar" },
-        h("span", { class: "muted small" }, h("i", { class: `pdot t-${live ? "green" : "grey"}` }), live ? " Live · Steer now lands in the running turn" : " Not running · a queued message waits for its next run"),
+        h("span", { class: "muted small" }, h("i", { class: `pdot t-${state[1]}` }), state[0]),
         h("div", { class: "row gap-s" },
-          live ? h("button", { class: "btn sm ghost", title: "Stop the current turn", onclick: (e) => stopSession(sessionId, "this session", e.currentTarget) }, icon("stop"), "Stop") : null,
+          working ? h("button", { class: "btn sm ghost", title: "Stop the current turn", onclick: (e) => stopSession(sessionId, "this session", e.currentTarget) }, icon("stop"), "Stop") : null,
           h("button", { class: "btn sm soft", onclick: (e) => send("enqueue", e.currentTarget) }, "Queue"),
-          h("button", { class: "btn sm primary", disabled: !live, onclick: (e) => send("immediate", e.currentTarget) }, icon("send"), "Steer now"))));
+          h("button", { class: "btn sm primary", disabled: !working, title: working ? null : "Steer is for a turn under way; Queue starts the next one", onclick: (e) => send("immediate", e.currentTarget) }, icon("send"), "Steer now"))));
   }
 
   function cancelRequest(t, btn) {
@@ -1387,7 +1494,8 @@
       if (prev && prev.kind === r.kind && prev.text === r.text && prev.sessionId === r.sessionId) prev.repeat = (prev.repeat || 1) + 1;
       else if (rows.length < 80) rows.push({ ...r });
     }
-    const live = a.targetLive || S.sessions.some((s) => s.live && a.sessionIds.includes(s.id));
+    const working = a.status === "working";
+    const connected = a.targetLive || S.model.tasks.some((t) => t.agentKey === a.key && t.live);
     const items = [];
     let day = null;
     for (const r of rows) {
@@ -1408,7 +1516,9 @@
     }, label)));
     return h("section", { class: "card col act" },
       h("div", { class: "act-head" }, h("h2", { class: "col-title" }, "Activity"), toggle),
-      h("div", { class: "sub live-line" }, h("i", { class: `pdot t-${live ? "green" : "grey"}` }), live ? "Live · today" : a.lastEventAt ? `Last update ${agoText(a.lastEventAt)}` : "No activity yet"),
+      h("div", { class: "sub live-line" }, h("i", { class: `pdot t-${working ? "green" : connected ? "blue" : "grey"}` }),
+        working ? "Running now" : connected ? `Idle · connected${a.lastEventAt ? ` · last active ${agoText(a.lastEventAt)}` : ""}`
+        : a.lastEventAt ? `Last active ${agoText(a.lastEventAt)}` : "No activity yet"),
       h("div", { class: "feed", "data-scroll": `feed:${a.key}` },
         items.length ? items : h("div", { class: "muted small pad-y" }, c.loading || !c.data ? "Loading…"
           : all.length ? "Only routine tool calls so far. Switch to All to see them." : "Nothing recorded yet. Activity appears once its sessions report in.")));
@@ -1491,7 +1601,7 @@
   function reviewRow(i, sel) {
     const a = D.agents.get(i.agentKey);
     const type = TYPE_LABEL[i.type] || i.type;
-    return h("a", { class: `rq-item${sel?.id === i.id ? " on" : ""}${isBlocking(i) ? " blocking" : ""}`, href: reviewHref(i.id), title: "Open in Copilot", onclick: (e) => openSession(e, i.sessionId, reviewHref(i.id)) },
+    return h("a", { class: `rq-item${sel?.id === i.id ? " on" : ""}${isBlocking(i) ? " blocking" : ""}`, href: reviewHref(i.id), "data-key": `rq:${i.id}`, "data-session": i.sessionId || null, title: "Open in Copilot", onclick: (e) => openSession(e, i.sessionId, reviewHref(i.id)) },
       avatar(a, "sm"),
       h("div", { class: "rq-body" },
         h("div", { class: "rq-title" }, i.flagged ? icon("flag", "rq-flag") : null, i.title),
@@ -1529,6 +1639,7 @@
       return h("section", { class: "card col rd rd-empty" }, h("span", { class: "big-ic" }, icon("checks")), h("h2", { class: "col-title" }, "You're all caught up"),
         h("p", { class: "muted" }, "Questions, plans and results from your agents land here."));
     }
+    if (i.type === "automation") return automationDetail(i);
     const a = D.agents.get(i.agentKey);
     const t = D.tasks.get(i.taskId);
     const c = ensure(cache.task, i.taskId, `/api/tasks/${enc(i.taskId)}`);
@@ -1730,6 +1841,27 @@
     return [body, foot];
   }
 
+  // An automation the Copilot app won't run until you act: trust its repository, or allow a permission (D1).
+  function automationDetail(i) {
+    const a = D.agents.get(i.agentKey);
+    const s = S.model.schedule.find((x) => x.id === i.scheduleId) || null;
+    const head = h("div", { class: "rd-head" }, a ? avatar(a, "md") : h("span", { class: "av av-md c-slate" }, icon("repeat")),
+      h("div", { class: "rd-titles" }, h("h2", { class: "col-title" }, i.title),
+        h("div", { class: "sub" }, `${s ? `${SCOPE_LABEL[s.kind] || "Automation"} · ${s.text}` : "Automation"} · blocked ${agoText(i.since)}`)),
+      itemPill(i),
+      i.sessionId ? openInCopilot(i.sessionId, "round-btn", null) : null);
+    const body = h("div", { class: "doc" },
+      h("div", { class: "doc-label" }, icon("shield"), i.blocked === "trust" ? "Waiting for you to trust its repository" : "Waiting for a permission"),
+      h("p", {}, i.text),
+      h("div", { class: "callout t-purple" }, icon("shield"),
+        h("div", {}, h("b", {}, "Next: "), i.next || "Open it in Copilot.", " The Copilot app won't run it until then. The hub only reads its runs; it never changes them.")),
+      s ? h("p", { class: "muted small" }, lastRunsFull(s), s.nextRunAt ? ` · next run ${timeLabel(s.nextRunAt)}` : "") : null);
+    const foot = h("div", { class: "rd-bar" }, h("div", { class: "rd-actions" },
+      h("a", { class: "btn soft", href: "#/schedule" }, icon("calendar"), "Open Schedule"),
+      i.sessionId ? openInCopilot(i.sessionId, "btn primary", "Open in Copilot") : null));
+    return h("section", { class: "card col rd" }, head, h("div", { class: "rd-body", "data-scroll": `rd:${i.id}` }, body), foot);
+  }
+
   function blockedDetail(i, p) {
     const body = h("div", { class: "doc" },
       h("div", { class: "doc-label" }, icon(i.type === "permission" ? "shield" : "help"), i.type === "permission" ? "Permission request" : "Input request"),
@@ -1786,15 +1918,20 @@
     const list = S.model.schedule;
     const now = Date.now();
     const overdue = list.filter((s) => s.overdue);
-    const upcoming = list.filter((s) => !s.paused && !s.overdue && !s.sessionState && s.nextRunAt).sort((a, b) => ms(a.nextRunAt) - ms(b.nextRunAt));
+    // Failing or blocked now (scheduled to run again, or failed in the last 3 days), and not already listed as overdue,
+    // whose rows say so too. An old failure of a manual one stays in its section, marked.
+    const failing = list.filter((s) => (s.failing || s.blocked) && !s.overdue && (s.nextRunAt || now - ms(s.latestRun?.at) <= 3 * DAY));
+    const listed = new Set([...overdue, ...failing].map((s) => s.id));
+    const upcoming = list.filter((s) => !listed.has(s.id) && !s.paused && !s.sessionState && s.nextRunAt).sort((a, b) => ms(a.nextRunAt) - ms(b.nextRunAt));
     const section = (title, rows, note, render = schedRow) => (rows.length ? h("section", { class: "card pad sched" },
       h("div", { class: "panel-head" }, h("div", {}, h("h2", { class: "panel-title" }, title), note ? h("div", { class: "sub" }, note) : null), h("span", { class: "kcount" }, rows.length)),
       rows.map(render)) : null);
     return h("div", { class: "narrow" },
+      section("Failing", failing, "Their latest run failed. Blocked ones wait on you, so they also count in Needs you.", overdueRow),
       section("Overdue", overdue, "Enabled and not paused, but more than 5 minutes past their next run without running.", overdueRow),
       section("Next 24 hours", upcoming.filter((s) => ms(s.nextRunAt) - now <= DAY), "Runs show up as Queued on the pipeline"),
       section("Later", upcoming.filter((s) => ms(s.nextRunAt) - now > DAY)),
-      section("Manual, paused or on archived sessions", list.filter((s) => !s.overdue && (s.paused || s.sessionState || !s.nextRunAt))),
+      section("Manual, paused or on archived sessions", list.filter((s) => !listed.has(s.id) && (s.paused || s.sessionState || !s.nextRunAt))),
       list.length ? null : emptyCard("No schedules", "Session schedules and app-wide automations from the Copilot app appear here."));
   }
 
@@ -1803,6 +1940,17 @@
     s.isCurator ? h("span", { class: "tag" }, "curator") : null,
     s.wakesAtlas ? h("span", { class: "tag", title: `Messages ${atlasName()} so it's running for its jobs. Its runs aren't shown as agent work.` }, `Wakes ${atlasName()}`) : null,
   ];
+  // How the last wake-up went, judged by whether Atlas came up within 5 minutes, not by the run's status.
+  function wakeLine(w, { withLink = false } = {}) {
+    if (!w) return null;
+    const name = atlasName();
+    const at = timeLabel(w.at);
+    if (w.outcome === "woke") return h("div", { class: "wake-line t-green" }, icon("check"), h("span", {}, `The ${at} wake-up woke ${name}${w.how === "message" ? ": it got the message" : ": it was running"}.`));
+    if (w.outcome === "pending") return h("div", { class: "wake-line t-grey" }, h("i", { class: "spinner" }), h("span", {}, `Wake-up at ${at}: waiting for ${name} to come up…`));
+    return h("div", { class: "wake-line t-red" }, icon("alert"),
+      h("span", { class: "grow" }, h("b", {}, `Didn't wake ${name} at ${at}. `), w.reason || ""),
+      withLink && w.sessionId ? openInCopilot(w.sessionId, "link-btn", "Open the run") : null);
+  }
   const cadence = (s) => h("div", { class: "sub", title: s.cron ? `cron ${s.cron}` : null }, `${SCOPE_LABEL[s.kind] || "Schedule"} · ${s.text}`);
   // An app-wide automation's runs: on its schedule, the catch-up when the app starts, or by hand.
   const RUN_KINDS = [["scheduled", "on schedule"], ["catchUp", "at app start"], ["manual", "by hand"]];
@@ -1828,26 +1976,42 @@
     return hrs < 48 ? plural(hrs, "hour") : plural(Math.round(hrs / 24), "day");
   }
 
+  // A failing or blocked schedule's latest run: when, the error's first line, and what to do next.
+  function healthLine(s) {
+    if (!s.failing && !s.blocked) return null;
+    const r = s.latestRun;
+    return h("div", { class: `srow-fail${s.blocked ? " blocked" : ""}` }, icon(s.blocked ? "shield" : "alert"),
+      h("span", {}, `${s.blocked ? "Blocked" : "Failed"} ${agoText(r?.at) || ""}${r?.error ? `: ${r.error}` : ""} `, s.next ? h("b", {}, s.next) : null));
+  }
+
   function overdueRow(s) {
     const a = s.agentKey ? D.agents.get(s.agentKey) : null;
+    const lastRun = s.latestRun?.sessionId && (s.failing || s.blocked) ? s.latestRun.sessionId : null;
+    const pillFor = s.blocked ? pill("purple", "Blocked") : s.failing ? pill("red", "Failing") : pill("orange", "Overdue");
     return h("div", { class: "srow od" },
       a ? avatar(a, "sm") : h("span", { class: "av av-sm c-slate" }, icon(s.kind === "workflow" ? "repeat" : "clock")),
       h("div", { class: "srow-body" },
         h("div", { class: "srow-title" }, a ? h("a", { href: agentHref(a.key) }, s.name) : s.name, scheduleTags(s)),
         cadence(s),
-        h("div", { class: "srow-runs" }, lastRunsFull(s))),
-      h("div", { class: "srow-when" }, h("div", { class: "od-late" }, `Overdue ${spanText(Date.now() - ms(s.nextRunAt))}`), h("div", { class: "sub" }, `Was due ${timeLabel(s.nextRunAt)}`)),
-      s.kind === "automation" ? openInCopilot(s.sessionId, "btn sm soft", "Open in Copilot") : pill("orange", "Overdue"));
+        h("div", { class: "srow-runs" }, lastRunsFull(s)),
+        healthLine(s),
+        s.wakesAtlas ? wakeLine(S.atlas?.wake?.last) : null),
+      s.overdue ? h("div", { class: "srow-when" }, h("div", { class: "od-late" }, `Overdue ${spanText(Date.now() - ms(s.nextRunAt))}`), h("div", { class: "sub" }, `Was due ${timeLabel(s.nextRunAt)}`))
+        : h("div", { class: "srow-when" }, h("div", {}, s.nextRunAt ? timeLabel(s.nextRunAt) : "–"), h("div", { class: "sub" }, s.nextRunAt ? "Next run" : "Manual")),
+      lastRun ? openInCopilot(lastRun, "btn sm soft", "Open last run")
+        : s.kind === "automation" ? openInCopilot(s.sessionId, "btn sm soft", "Open in Copilot") : pillFor);
   }
 
   function schedRow(s) {
     const a = s.agentKey ? D.agents.get(s.agentKey) : null;
     const status = s.paused ? pill("grey", "Paused") : s.sessionState ? pill("grey", s.sessionState === "archived" ? "Session archived" : "Session deleted")
+      : s.blocked ? pill("purple", "Blocked") : s.failing ? pill("red", "Failing")
       : s.overdue ? pill("orange", "Overdue") : s.nextRunAt ? pill("blue", "Scheduled") : pill("grey", "Manual");
     const when = s.nextRunAt && !s.sessionState ? (s.overdue ? `Was due ${timeLabel(s.nextRunAt)}` : timeLabel(s.nextRunAt)) : "–";
     return h(a ? "a" : "div", { class: "srow", href: a ? agentHref(a.key) : null },
       a ? avatar(a, "sm") : h("span", { class: "av av-sm c-slate" }, icon(s.kind === "workflow" ? "repeat" : "clock")),
-      h("div", { class: "srow-body" }, h("div", { class: "srow-title" }, s.name, scheduleTags(s)), cadence(s)),
+      h("div", { class: "srow-body" }, h("div", { class: "srow-title" }, s.name, scheduleTags(s)), cadence(s), healthLine(s),
+        s.wakesAtlas ? wakeLine(S.atlas?.wake?.last) : null),
       h("div", { class: "srow-when" }, h("div", {}, when), h("div", { class: "sub" }, lastRunShort(s))),
       status);
   }
@@ -1880,6 +2044,10 @@
 
   function pageSettings() {
     const st = S.settings;
+    // Session pickers come from GET /api/sessions; workflow runs and wake-ups are left out, they're never a choice.
+    const sess = ensure(cache.sessions, "all", "/api/sessions", 10_000);
+    const allSessions = sess.data?.sessions || [];
+    const pickable = allSessions.filter((x) => !x.run);
     const sessionSelect = (k, current, none = "None") => {
       const value = drafts.has(k) ? drafts.get(k) : current || "";
       const sel = h("select", {
@@ -1890,8 +2058,11 @@
           e.target.blur();
         },
       }, h("option", { value: "", selected: !value }, none),
-      S.sessions.map((x) => h("option", { value: x.id, selected: x.id === value }, `${cut(x.title, 70)}${x.live ? " · live" : ""}`)));
-      if (value && !S.sessions.some((x) => x.id === value)) sel.append(h("option", { value, selected: true }, `${value.slice(0, 8)}… (not in view)`));
+      pickable.map((x) => h("option", { value: x.id, selected: x.id === value }, `${cut(x.title, 70)}${x.live ? " · live" : ""}`)));
+      if (value && !pickable.some((x) => x.id === value)) {
+        const known = allSessions.find((x) => x.id === value);
+        sel.append(h("option", { value, selected: true }, known ? cut(known.title, 70) : sess.data ? `${value.slice(0, 8)}… (not in view)` : "Loading…"));
+      }
       return sel;
     };
     const save = (btn, body, ok, keys) => act(btn, () => api("PUT", "/api/settings", body), ok).then((done) => {
@@ -1911,22 +2082,10 @@
     const unflagTask = (t, btn) => act(btn, () => api("POST", `/api/tasks/${enc(t.id)}/flag`, { flagged: false }), "Task unflagged");
     const unhideTask = (t, btn) => act(btn, () => api("POST", `/api/tasks/${enc(t.id)}/review`, { action: "unhide" }), "Task is visible again");
     return h("div", { class: "narrow settings" },
-      h("section", { class: "card pad" },
-        h("h2", { class: "panel-title" }, "Orchestrator"),
-        h("p", { class: "sub" }, `The session that answers “Ask ${orchName()} anything” and takes new tasks when you let it decide. Messages go to it as if you typed them.`),
-        h("div", { class: "form two" },
-          h("label", { class: "ffield" }, h("span", { class: "flabel" }, "Session"), sessionSelect("set:orch", st.orchestrator_session_id)),
-          h("label", { class: "ffield" }, h("span", { class: "flabel" }, "Name"), draftInput("input", "set:name", { class: "input", value: st.orchestrator_name, placeholder: "Atlas" }))),
-        h("div", { class: "row gap" }, h("button", {
-          class: "btn primary",
-          onclick: (e) => save(e.currentTarget, {
-            orchestrator_session_id: val("set:orch", st.orchestrator_session_id) || null,
-            orchestrator_name: String(val("set:name", st.orchestrator_name) || "").trim() || null,
-          }, "Orchestrator saved", ["set:orch", "set:name"]),
-        }, "Save"), S.orchestrator.sessionId ? openInCopilot(S.orchestrator.sessionId, "btn ghost", "Open in Copilot") : null)),
+      atlasSettingsCard(sessionSelect, allSessions),
       h("section", { class: "card pad" },
         h("h2", { class: "panel-title" }, "Curator"),
-        h("p", { class: "sub" }, "An always-on session that names agents, writes notes and hides noise through the curator API. Refresh queues one message to it."),
+        h("p", { class: "sub" }, `The session that names agents, writes notes and hides noise through the curator API; ${orchName()} unless you choose another. Refresh queues one message to it.`),
         h("div", { class: "form" }, h("label", { class: "ffield" }, h("span", { class: "flabel" }, "Session"), sessionSelect("set:curator", st.curator_session_id))),
         row("Last overlay", S.curator.overlayGeneratedAt ? `${timeLabel(S.curator.overlayGeneratedAt)} (${agoText(S.curator.overlayReceivedAt || S.curator.overlayGeneratedAt)})` : "None yet"),
         h("div", { class: "row gap" },
@@ -1936,7 +2095,6 @@
             disabled: !st.curator_session_id,
             onclick: (e) => act(e.currentTarget, () => api("POST", "/api/curator/refresh", {}), (r) => (r.deduplicated ? "A refresh is already queued" : "Refresh requested")),
           }, icon("refresh"), "Refresh now"))),
-      atlasSettingsCard(sessionSelect),
       plannerSettingsCard(),
       h("section", { class: "card pad" },
         h("h2", { class: "panel-title" }, "View"),
@@ -1970,13 +2128,13 @@
         h("div", { class: "kvs" },
           row("Version", `${S.hub.version} · pid ${S.hub.pid}`),
           row("Running since", `${timeLabel(S.hub.startedAt)} (${agoText(S.hub.startedAt)})`),
-          row("Live sidecars", String(S.hub.liveSidecars)),
+          row("Live sidecars", h("span", { id: "live-sidecars" }, beat.data ? String(beat.data.liveSidecars) : "…")),
           row("Auto-start", S.hub.autostart ? "On: a sidecar restarts the hub when it's down" : "Off (run npm run install-extension to turn it on)"),
           row("Kill switch", S.hub.killSwitch ? "On: sidecars are inert (npm run enable)" : "Off (npm run disable turns it on)"),
           row("Copilot app data", S.hub.appDb?.ok ? "Readable (read-only)" : `Unavailable${S.hub.appDb?.error ? `: ${cut(S.hub.appDb.error, 80)}` : ""}`))));
   }
 
-  function atlasSettingsCard(sessionSelect) {
+  function atlasSettingsCard(sessionSelect, allSessions = []) {
     const A = S.atlas;
     const P = S.planner;
     if (!A || !P) return null;
@@ -1987,18 +2145,28 @@
     const time = (k) => draftInput("input", `atlas:${k}`, { class: "input", type: "time", step: "300", value: s[k] });
     const field = (label, ...kids) => h("label", { class: "ffield" }, h("span", { class: "flabel" }, label), ...kids);
     const on = h("input", { type: "checkbox", checked: !!val("atlas_triggers"), onchange: (e) => drafts.set("atlas:atlas_triggers", e.target.checked) });
+    const titleOf = (id) => {
+      const t = allSessions.find((x) => x.id === id)?.title;
+      return t ? `“${cut(t, 48)}”` : `session ${id.slice(0, 8)}…`;
+    };
     const save = async (btn) => {
       const session = drafts.has("set:planner") ? drafts.get("set:planner") : S.settings.planner_session_id || "";
-      if (!(await act(btn, () => api("PUT", "/api/settings", { planner_session_id: session || null })))) return;
+      const newName = String(drafts.has("set:name") ? drafts.get("set:name") : S.settings.orchestrator_name || "").trim() || null;
+      if (!(await act(btn, () => api("PUT", "/api/settings", { planner_session_id: session || null, orchestrator_name: newName })))) return;
       const body = Object.fromEntries(KEYS.map((k) => [k, val(k)]));
       body.curate_every = Number(body.curate_every);
       body.atlas_triggers = on.checked;
-      if (await act(btn, () => api("PUT", "/api/planner/settings", body), `${name}'s schedule saved`)) {
+      if (await act(btn, () => api("PUT", "/api/planner/settings", body), `${name}'s settings saved`)) {
         for (const k of KEYS) drafts.delete(`atlas:${k}`);
         drafts.delete("set:planner");
+        drafts.delete("set:name");
         rerender();
       }
     };
+    // One Atlas: a curator in another session splits the work, and a separate orchestrator from before is gone.
+    const curator = S.settings.curator_session_id;
+    const split = !!(curator && A.sessionId && curator !== A.sessionId);
+    const legacy = S.settings.legacy_orchestrator_session_id;
     const status = !A.sessionId ? "No session: choose one here, or set the curator below."
       : `${A.title ? cut(A.title, 48) : `${A.sessionId.slice(0, 8)}…`} · ${A.live ? "running" : "not running"} · sidecar ${A.sidecarVersion || "unknown"}`
         + (A.canTrigger ? "" : ". The schedule needs sidecar 0.5: reload its extensions.");
@@ -2010,12 +2178,20 @@
     const runCheck = (btn, kind) => act(btn, () => api("POST", "/api/atlas/check", { kind }), `Check sent to ${name}`);
     return h("section", { class: "card pad" },
       h("h2", { class: "panel-title" }, name),
-      h("p", { class: "sub" }, `${name} drafts your plan each morning, revises it when you give directions, and drafts the diary and the weekly review. `
+      h("p", { class: "sub" }, `One session does all of this: it plans your day, answers Ask ${name} (${IS_MAC ? "⌘K" : "Ctrl K"}), takes new tasks when you let ${name} decide, and runs the curation passes. `
+        + `It drafts your plan each morning, revises it when you give directions, and drafts the diary and the weekly review. `
         + `The hub wakes it on this schedule with fixed messages marked as automations, which carry no authority of yours: only in this session, never at night or with the kill switch on. `
         + `If ${name} isn't running, a job is missed, not queued; it still goes out if ${name} is back before the job's window closes. `
         + `After 10 minutes, a notification offers to open ${name}.`),
+      legacy ? infoLine(`Ask ${name} used to go to ${titleOf(legacy)}. It now goes to ${name}, the session that plans your day.`, {
+        ic: "inbox",
+        tone: "blue",
+        action: h("button", { class: "btn sm soft", onclick: (e) => act(e.currentTarget, () => api("PUT", "/api/settings", { orchestrator_session_id: null }), "Dismissed") }, "Dismiss"),
+      }) : null,
+      split ? infoLine(`The curator is another session, ${titleOf(curator)}: Refresh now goes there, and everything else to ${name}. Choose ${name}'s session as the curator below to keep one ${name}.`, { ic: "alert", tone: "orange" }) : null,
       h("div", { class: "form two" },
         field("Session", sessionSelect("set:planner", S.settings.planner_session_id, "Same as the curator")),
+        field("Name", draftInput("input", "set:name", { class: "input", value: S.settings.orchestrator_name, placeholder: "Atlas", maxlength: "40" })),
         h("div", { class: "ffield" }, h("span", { class: "flabel" }, "Status"), h("div", { class: "muted small" }, status),
           A.sessionId ? h("div", { class: "muted small", title: `${name}'s session id, for a wake-up automation's prompt` }, "Session id ", h("code", {}, A.sessionId)) : null),
         field("Draft the plan at", time("atlas_plan_at")),
@@ -2030,11 +2206,42 @@
         h("button", { class: "btn soft", disabled: !A.sessionId, title: `Also has ${name} make one read-only WorkIQ call for today's meetings`, onclick: (e) => runCheck(e.currentTarget, "workiq") }, icon("calendar"), "Check WorkIQ"),
         A.sessionId ? openInCopilot(A.sessionId, "btn ghost", "Open in Copilot") : null),
       checks.length ? h("p", { class: "muted small" }, checks.join(" ")) : null,
-      A.triggers.length ? h("div", { class: "list" }, h("div", { class: "label" }, "Recent schedule"),
-        A.triggers.slice(0, 8).map((t) => h("div", { class: "lrow" },
-          pill(t.status === "sent" ? "blue" : t.status === "missed" ? "orange" : "grey", TRIGGER_LABEL[t.kind] || t.kind),
-          h("span", { class: "grow" }, `${t.status}${t.reason ? `: ${t.reason}` : ""}${t.answeredAt ? ` · answered ${clockOnly(t.answeredAt)}` : ""}`),
-          h("span", { class: "muted small" }, timeLabel(t.at))))) : null);
+      jobsGrid(A.jobs),
+      h("div", { class: "atlas-lines" },
+        h("div", { class: "muted small" }, A.curation?.today
+          ? `Curation: ${plural(A.curation.today, "pass", "passes")} today, the last at ${clockOnly(A.curation.lastAt)}. It runs every ${s.curate_every} minutes in working hours, only when sessions changed.`
+          : `Curation: no pass today yet. It runs every ${s.curate_every} minutes in working hours, only when sessions changed.`),
+        A.wake ? wakeLine(A.wake.last, { withLink: true })
+          : h("div", { class: "muted small" }, `Wake-up: none set up. After the Copilot app restarts, open ${name} once, or add a wake-up automation (README, Waking Atlas).`)));
+  }
+
+  const JOB_ROWS = [["plan", "Plan"], ["midday", "Midday"], ["diary", "Diary"], ["weekly", "Weekly review"]];
+  const JOB_WORD = { done: ["green", "Done"], sent: ["blue", "Sent"], missed: ["orange", "Missed"], skipped: ["grey", "Skipped"], waiting: ["grey", "Waiting"] };
+  /** A job on Atlas's card: done once its draft landed, else how its message went, with the reason. */
+  function jobCell(j) {
+    if (!j) return h("span", { class: "jcell-none", "aria-label": "not due" }, "–");
+    const st = j.done ? "done" : j.status;
+    const [tone, word] = JOB_WORD[st] || ["grey", st || "–"];
+    const el = pill(tone, word);
+    el.title = [j.at ? `${word} · ${timeLabel(j.at)}` : word, !j.done && j.reason ? j.reason : null].filter(Boolean).join(": ");
+    return el;
+  }
+  /** Atlas's daily jobs over the last workdays, oldest first, and why today's aren't done yet. */
+  function jobsGrid(days) {
+    if (!days?.length) return null;
+    const cols = [...days].reverse();
+    const rows = JOB_ROWS.filter(([k]) => k !== "weekly" || cols.some((d) => d.jobs[k]));
+    const today = days[0];
+    const notes = rows.map(([k, label]) => [label, today.jobs[k]]).filter(([, j]) => j && !j.done && j.reason)
+      .map(([label, j]) => `${label}: ${JOB_WORD[j.status]?.[1].toLowerCase() || j.status}, ${j.reason}.`);
+    return h("div", { class: "jgrid-wrap" },
+      h("div", { class: "label" }, `Jobs, last ${cols.length} workdays`),
+      h("div", { class: "jgrid", role: "table", "aria-label": `${atlasName()}'s jobs over the last ${cols.length} workdays`, style: { "--cols": String(cols.length) } },
+        h("div", { class: "jg-row jg-head", role: "row" }, h("span", { role: "columnheader" }, "Job"),
+          cols.map((d) => h("span", { role: "columnheader" }, `${d.weekday.slice(0, 3)} ${Number(d.date.slice(8))}`))),
+        rows.map(([k, label]) => h("div", { class: "jg-row", role: "row" }, h("span", { class: "jg-label", role: "rowheader" }, label),
+          cols.map((d) => h("span", { role: "cell" }, jobCell(d.jobs[k])))))),
+      notes.length ? h("p", { class: "muted small" }, `Today: ${notes.join(" ")}`) : null);
   }
 
   function plannerSettingsCard() {
@@ -2071,8 +2278,8 @@
         field("Check-in (priorities nobody has touched)", time("checkin_at")),
         field("Wrap-up and diary", time("wrapup_at")),
         field("Weekly review", h("div", { class: "row gap-s nowrap" }, day, time("weekly_at")))),
-      h("label", { class: "check" }, notif, h("span", {}, "Show nudges as Windows notifications too (they always show in the bell)")),
-      h("p", { class: "muted small" }, "Clicking a notification opens the dashboard in your default browser. If that browser isn't signed in to the hub yet, run ",
+      h("label", { class: "check" }, notif, h("span", {}, "Show nudges as Windows notifications too (they always show in the bell), and one when something new needs you")),
+      h("p", { class: "muted small" }, "Something new that needs you (a question, plan, permission or blocked automation still waiting after a minute) comes as one notification, batched, never at night or on a muted day. Clicking a notification opens the dashboard in your default browser. If that browser isn't signed in to the hub yet, run ",
         h("code", {}, "npm run url"), " once and open the link it prints there. Notifications never contain your token."),
       h("div", { class: "row gap" },
         h("button", { class: "btn primary", onclick: (e) => save(e.currentTarget) }, "Save"),
@@ -2082,7 +2289,7 @@
   // ---------- page: today (priorities, diary, nudges) ----------
 
   const CANT = [["blocked", "Blocked"], ["someone_else", "Needs someone else"], ["no_time", "No time"]];
-  const NUDGE_ICON = { plan: ["sun", "orange"], checkin: ["clock", "blue"], wrapup: ["moon", "indigo"], weekly: ["calendar", "green"], need: ["help", "purple"], atlas: ["sparkle", "orange"], automations: ["repeat", "orange"] };
+  const NUDGE_ICON = { plan: ["sun", "orange"], checkin: ["clock", "blue"], wrapup: ["moon", "indigo"], weekly: ["calendar", "green"], need: ["help", "purple"], "needs-you": ["help", "purple"], atlas: ["sparkle", "orange"], automations: ["repeat", "orange"] };
   const PRIO_ORDER = { open: 0, done: 1, blocked: 2, pushed: 3, dropped: 4 };
   const LINK_STATUS = { review: "has a result for you", queued: "queued", done: "done", idle: "idle" };
   const WEEKDAY_NAMES = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
@@ -2217,7 +2424,10 @@
   const atlasName = () => S.atlas?.name || orchName();
   const REV_KIND = { draft: "Morning draft", reply: "After your direction", midday: "Midday suggestion", fallback: "The hub's plan", chat: "After your message", update: "Atlas's update" };
   const REV_STATE = { applied: "applied", pending: "waiting for you", dismissed: "dismissed", undone: "undone", superseded: "replaced" };
-  const TRIGGER_LABEL = { plan: "Plan draft", midday: "Midday re-plan", diary: "Diary draft", weekly: "Weekly review", curate: "Curation", check: "Check", check_workiq: "WorkIQ check" };
+  // A job Atlas missed, in the past tense: what was true then, not now (it may well be running again).
+  const missedText = (t, name, what) => (/isn't running/.test(t.reason || "")
+    ? `${name} was offline at ${clockOnly(t.at)} and missed ${what}`
+    : `${name} missed ${what} at ${clockOnly(t.at)}${t.reason ? ` (${t.reason})` : ""}`);
 
   /** Who planned the day: Atlas's proposal and summary, the hub's fallback, or where Atlas is with it (drafting, offline, not yet). */
   function atlasBar(P) {
@@ -2249,14 +2459,16 @@
     const catchUp = scheduled && t?.status !== "sent" && pl.planBy && Date.now() < Date.parse(pl.planBy);
     const fallback = !pl.fallback ? ` If there's no plan by ${hhmm(pl.fallbackAt || P.settings.plan_at)}, the hub plans from what's waiting.` : "";
     if (!A.live) {
+      const w = A.wake?.last;
       return h("div", { class: "callout t-orange atlas-off" }, icon("moon"),
         h("div", { class: "grow" }, h("b", {}, `${name} is offline. `), catchUp
           ? `When it's back before ${clockOnly(pl.planBy)}, it drafts today's plan.${fallback}`
-          : `It can't draft today's plan until it's running.${fallback}`),
+          : `It can't draft today's plan until it's running.${fallback}`,
+          w?.outcome === "missed" ? h("div", { class: "small" }, `Its ${timeLabel(w.at)} wake-up didn't wake it: ${w.reason}`) : null),
         openInCopilot(A.sessionId, "btn sm soft", "Open in Copilot"));
     }
     return h("div", { class: "atlas-bar" },
-      h("span", { class: "atlas-badge" }, icon("sparkle"), t?.status === "missed" ? `No draft from ${name} yet: ${t.reason}`
+      h("span", { class: "atlas-badge" }, icon("sparkle"), t?.status === "missed" ? `${missedText(t, name, "the draft")}; it's running now.`
         : !scheduled || pl.planDue ? `No plan from ${name} yet today` : `${name} drafts your plan at ${hhmm(P.settings.atlas_plan_at)}`),
       h("span", { class: "grow" }),
       h("button", { class: "btn sm soft", onclick: (e) => sendDirection(e.currentTarget, "Please draft today's plan now.") }, "Ask it now"));
@@ -2441,7 +2653,7 @@
     const label = need ? `needs you: ${oneLine(need.text, 70)}`
       : l.status === "working" ? `working${partway(l.progressPct) ? ` · ${l.progressPct}%` : ""}${l.line ? ` · ${oneLine(l.line, 60)}` : ""}`
       : LINK_STATUS[l.status] || l.status || "";
-    return h("a", { class: `lchip t-${need ? "purple" : TONE[l.status] || "grey"}`, href, title: `Open in Copilot: ${l.kind === "task" && l.agentName ? `${l.agentName}: ${l.name}` : l.name}`, onclick: (e) => openSession(e, session, href) },
+    return h("a", { class: `lchip t-${need ? "purple" : TONE[l.status] || "grey"}`, href, "data-session": session || null, title: `Open in Copilot: ${l.kind === "task" && l.agentName ? `${l.agentName}: ${l.name}` : l.name}`, onclick: (e) => openSession(e, session, href) },
       avatar({ icon: l.icon, color: l.color, name: l.name }, "xs"),
       h("span", { class: "lchip-name" }, l.kind === "task" ? cut(l.name, 44) : l.name),
       label ? h("span", { class: "lchip-st" }, label) : null);
@@ -2740,7 +2952,7 @@
         cell(c.working, "working", "blue", "#/team"),
         cell(c.needs, c.needs === 1 ? "needs you" : "need you", "purple", "#/review"),
         cell(c.review, "to review", "orange", "#/review")),
-      busyAgents.length ? h("div", { class: "team-avs" }, busyAgents.slice(0, 9).map((a) => h("a", { href: agentHref(a.key), title: `Open ${a.name} in Copilot (${STATUS_LABEL[a.status]})`, onclick: (e) => openAgent(e, a) }, avatar(a, "sm")))) : null);
+      busyAgents.length ? h("div", { class: "team-avs" }, busyAgents.slice(0, 9).map((a) => h("a", { href: agentHref(a.key), "data-session": agentSession(a), title: `Open ${a.name} in Copilot (${STATUS_LABEL[a.status]})`, onclick: (e) => openAgent(e, a) }, avatar(a, "sm")))) : null);
   }
 
   function weekStrip(w) {
@@ -2789,7 +3001,7 @@
           onclick: (e) => act(e.currentTarget, () => api("POST", "/api/planner/mute", { muted: !P.muted }), P.muted ? "Nudges are back on" : "Muted for today"),
         }, icon(P.muted ? "bell" : "bellOff"), P.muted ? "Unmute" : "Mute today")),
       n.recent.length ? h("div", { class: "nudges" }, n.recent.slice(0, 4).map(nudgeItem))
-        : h("p", { class: "muted small" }, `Plan at ${hhmm(s.plan_at)}, check-in at ${hhmm(s.checkin_at)}, wrap-up at ${hhmm(s.wrapup_at)}, and a nudge whenever a linked agent needs you.`),
+        : h("p", { class: "muted small" }, `Plan at ${hhmm(s.plan_at)}, check-in at ${hhmm(s.checkin_at)}, wrap-up at ${hhmm(s.wrapup_at)}, a nudge whenever a linked agent needs you, and one notification for anything new that needs you. Mute today silences them all.`),
       h("div", { class: "muted small mt" }, s.notifications ? "As Windows notifications and in the bell. " : "Windows notifications are off, so they show in the bell. ",
         h("a", { href: "#/settings" }, "Change times")));
   }
@@ -3144,9 +3356,14 @@
   function homeNote(n) {
     if (!n) return null;
     const who = atlasName();
+    // Past the plan time with no plan: say what happened to Atlas's job, not what it will do.
+    const job = S.atlas?.triggers?.find((x) => x.kind === "plan" && x.day === S.planner?.date);
+    const late = !n.source && !n.weekend && Date.now() >= Date.parse(`${S.planner?.date}T${n.planAt || "08:00"}`);
     const sub = n.source === "atlas" ? `${who}'s top 3${n.at ? ` · ${clockOnly(n.at)}` : ""}`
       : n.source === "hub" ? `The hub's plan${n.at ? ` · ${clockOnly(n.at)}` : ""}: ${who} hasn't drafted today's yet`
       : n.weekend ? "The weekend: no plan today"
+      : late && job?.status === "missed" ? `${missedText(job, who, "its draft")}${S.atlas?.live ? "; it's running now" : ""}. The hub plans at ${hhmm(n.fallbackAt || "09:00")} if there's still none. Until then, the top of your list.`
+      : late && job?.status === "sent" ? `${who} is drafting your plan. Until then, the top of your list.`
       : `${who} writes it at ${hhmm(n.planAt || "08:00")} on weekdays, or the hub at ${hhmm(n.fallbackAt || "09:00")} if ${who} hasn't. Until then, the top of your list.`;
     const meetings = n.meetings.length
       ? h("div", { class: "note-meet", title: n.meetings.map((m) => `${hhmm(m.start)}${m.end ? `–${hhmm(m.end)}` : ""} ${m.title}`).join("\n") },
@@ -3195,6 +3412,8 @@
         meta: [h("span", { title: timeLabel(r.since) }, ago(r.since)),
           r.more ? h("span", { class: "hrow-more", title: `${plural(r.more, "more request")} waiting here` }, `+${r.more}`) : null],
         sessionId: r.sessionId,
+        fallback: reviewHref(r.itemId),
+        key: `needs:${r.id}`,
         cls: "blocking",
       })));
   }
@@ -3208,7 +3427,7 @@
       rerender();
     };
     return homeSection("To review", total, total ? null : "Nothing to review.",
-      shown.map((r) => itemRow({ agent: r.agent, name: r.name, pill: itemPill(r), text: r.text, meta: h("span", { title: timeLabel(r.since) }, ago(r.since)), sessionId: r.sessionId })),
+      shown.map((r) => itemRow({ agent: r.agent, name: r.name, pill: itemPill(r), text: r.text, meta: h("span", { title: timeLabel(r.since) }, ago(r.since)), sessionId: r.sessionId, key: `review:${r.id}` })),
       more > 0 ? h("button", { class: "home-more", onclick: toggle(true) }, `Show ${plural(more, "more result")}`)
         : ui.homeMore && rows.length > RESULTS_SHOWN ? h("button", { class: "home-more", onclick: toggle(false) }, "Show fewer") : null,
       older ? infoLine(`${plural(older, "result")} older than 48 hours ${older === 1 ? "is" : "are"} in the Review queue`, {
@@ -3234,7 +3453,7 @@
     const when = r.stopped ? h("span", { class: "hrow-quiet", title: "The Copilot app says it isn't running" }, "Not running")
       : r.quiet ? h("span", { class: "hrow-quiet", title: "No activity for a while: it may be stuck, or running a long command" }, `Quiet · ${ago(r.lastAt)}`)
       : h("span", { title: timeLabel(r.lastAt) }, agoText(r.lastAt) || "just now");
-    return itemRow({ agent: r.agent, name: r.name, text: r.line, meta: when, sessionId: r.sessionId, cls: r.quiet || r.stopped ? "quiet" : "" });
+    return itemRow({ agent: r.agent, name: r.name, text: r.line, meta: when, sessionId: r.sessionId, key: `work:${r.id}`, cls: r.quiet || r.stopped ? "quiet" : "" });
   }
 
   function homeDone(rows) {
@@ -3251,6 +3470,7 @@
         extra: r.prs.length ? h("div", { class: "hrow-prs" }, r.prs.map(prLink)) : null,
         meta: clockOnly(r.at),
         sessionId: r.sessionId,
+        key: `done:${r.id}`,
       }))
         : infoLine("Nothing you prompted today has finished yet. A result moves here once you've opened it or replied.", { cls: "home-empty" }));
   }
@@ -3308,7 +3528,7 @@
   }
 
   function openNewTask(presetKey, opts = {}) {
-    const orch = S.settings.orchestrator_session_id;
+    const orch = S.orchestrator?.sessionId;
     const agents = S.model.agents.filter((a) => a.targetSessionId && (a.visible || a.key === presetKey));
     let key = presetKey && agents.some((a) => a.key === presetKey) ? presetKey : orch ? "orchestrator" : agents[0]?.key || "orchestrator";
     const text = h("textarea", { class: "input", rows: "4", value: opts.text || "", placeholder: "What should be done? For example: “Check yesterday's Kusto errors and open an issue for the top one.”" });
@@ -3319,7 +3539,7 @@
         paint();
       },
     },
-    h("option", { value: "orchestrator", disabled: !orch, selected: key === "orchestrator" }, `✦ Let ${orchName()} decide${orch ? "" : " (choose an orchestrator in Settings)"}`),
+    h("option", { value: "orchestrator", disabled: !orch, selected: key === "orchestrator" }, `✦ Let ${orchName()} decide${orch ? "" : ` (choose ${orchName()}'s session in Settings)`}`),
     agents.map((a) => h("option", { value: a.key, selected: key === a.key }, `${a.name}${a.targetLive ? "" : " · not running"}`)));
     const repos = [...new Set(S.model.agents.flatMap((a) => a.tools.filter((x) => x.kind === "repo").map((x) => x.name)))];
     const repo = h("input", { class: "input", placeholder: "Optional, for example agent-hub or owner/repo", list: "repo-options" });
@@ -3529,10 +3749,10 @@
     const name = orchName();
     let kids;
     if (!o?.sessionId) {
-      kids = [h("div", { class: "muted small" }, `No orchestrator is set, so there's no one to ask yet. Choose its session in `,
+      kids = [h("div", { class: "muted small" }, `No session is set for ${name}, so there's no one to ask yet. Choose it in `,
         h("a", { href: "#/settings", onclick: () => closePalette() }, "Settings"), ".")];
     } else if (!o.ask) {
-      kids = [h("div", { class: "muted small" }, `Enter sends your text to ${name} (${cut(o.title || "orchestrator", 50)}) as a message from you. The reply shows up here.`)];
+      kids = [h("div", { class: "muted small" }, `Enter sends your text to ${name} (${cut(o.title || name, 50)}), the same session that plans your day, as a message from you. The reply shows up here.`)];
     } else {
       const a = o.ask;
       const status = a.status === "failed" ? `Couldn't deliver: ${a.error || "the session rejected it"}`
@@ -3550,7 +3770,7 @@
 
   async function askOrchestrator(text) {
     if (!text) return;
-    if (!S.settings.orchestrator_session_id) {
+    if (!S.orchestrator?.sessionId) {
       closePalette();
       go("#/settings");
       toast(`Choose ${orchName()}'s session first.`, "error");
@@ -3606,6 +3826,7 @@
       meta: ago(i.since),
       sessionId: i.sessionId,
       fallback: reviewHref(i.id),
+      key: `bell:${i.id}`,
       before: closeBell,
     });
     const more = (n, what) => (n > 0 ? h("a", { class: "pop-more", href: "#/review", onclick: () => closeBell() }, `${n} more ${what} in the review queue`) : null);
@@ -3645,6 +3866,14 @@
   setInterval(scheduleRender, 30_000); // keeps "5 min ago" labels fresh
   setInterval(() => {
     if (conn.online === false || !stream || stream.readyState === EventSource.CLOSED) probe();
+    else if (beat.heardAt && Date.now() - Math.max(beat.heardAt, beat.retryAt) > 45_000) {
+      // The stream looks open but has gone quiet (a laptop waking from sleep, a stalled connection): start it again.
+      beat.retryAt = Date.now();
+      stream.close();
+      stream = null;
+      probe();
+    }
+    paintFresh();
   }, 5000);
   document.documentElement.dataset.theme = effectiveTheme();
   render(true);

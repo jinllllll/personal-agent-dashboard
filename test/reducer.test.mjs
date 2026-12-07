@@ -37,6 +37,22 @@ test("rejected task_complete does not mark the session done", () => {
   assert.equal(s.status, "working");
 });
 
+test("last activity moves only on work: resuming, renaming or a mode change in the app doesn't count, and an idle counts only after work", () => {
+  const at = (minutes) => new Date(Date.UTC(2030, 0, 2, 9, minutes)).toISOString();
+  const s = newSessionState("s1");
+  applyEvent(s, ev("user.message", { content: "build it" }, { timestamp: at(0) }));
+  applyEvent(s, ev("session.task_complete", { summary: "Built", success: true }, { timestamp: at(5) }));
+  applyEvent(s, ev("session.idle", {}, { timestamp: at(6) }));
+  assert.equal(s.lastEventAt, at(5), "an idle after the turn has ended isn't work");
+  for (const [i, type] of ["session.resume", "session.title_changed", "session.mode_changed", "session.model_change", "session.shutdown", "session.some_new_event"].entries()) {
+    applyEvent(s, ev(type, { title: "wombat" }, { timestamp: at(30 + i) }));
+  }
+  assert.equal(s.lastEventAt, at(5), "housekeeping leaves the last activity where it was");
+  applyEvent(s, ev("assistant.turn_start", { turnId: "2" }, { timestamp: at(40) }));
+  applyEvent(s, ev("session.idle", {}, { timestamp: at(41) }));
+  assert.equal(s.lastEventAt, at(41), "the idle that ends a working turn is");
+});
+
 test("errors stick until the next turn starts", () => {
   const s = newSessionState("s1");
   applyEvent(s, ev("session.error", { message: "rate limited", errorType: "rate_limit" }));

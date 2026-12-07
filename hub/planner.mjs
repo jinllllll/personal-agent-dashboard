@@ -48,7 +48,7 @@ export const WEEKDAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday",
 // (one shell call to the hub; one read-only WorkIQ call, reported back the same way).
 export const TRIGGER_KINDS = ["plan", "midday", "diary", "weekly", "curate", "check", "check_workiq"];
 export const TRIGGER_LEAD_MIN = 30;
-const BLOCKING = new Set(["question", "plan", "permission", "elicitation"]);
+const BLOCKING = new Set(["question", "plan", "permission", "elicitation", "automation"]);
 const RANK = { needs: 0, working: 1, review: 2, queued: 3, done: 4, idle: 5 };
 const DAY_MS = 24 * 3600_000;
 const MAX_PER_DAY = 30;
@@ -159,7 +159,7 @@ export function jobWindows(day, s) {
     weekly: [lead(s.weekly_at), night],
   };
 }
-const clockOf = (t) => {
+export const clockOf = (t) => {
   const d = new Date(t);
   return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
 };
@@ -976,6 +976,7 @@ export class Planner {
       recentTriggers: db.prepare("SELECT * FROM planner_triggers ORDER BY at DESC LIMIT ?"),
       trigger: db.prepare("SELECT * FROM planner_triggers WHERE key = ?"),
       sentJobs: db.prepare("SELECT * FROM planner_triggers WHERE day = ? AND status = 'sent' AND kind IN ('plan', 'midday', 'diary', 'weekly')"),
+      curateStats: db.prepare("SELECT COUNT(*) AS n, MAX(at) AS last FROM planner_triggers WHERE day = ? AND kind = 'curate' AND status = 'sent'"),
       reopenTrigger: db.prepare("UPDATE planner_triggers SET status = 'missed', reason = ?, at = ? WHERE key = ? AND status = 'sent'"),
       answerTrigger: db.prepare("UPDATE planner_triggers SET answered_at = ?, answer = ? WHERE key = ? AND answered_at IS NULL"),
       pruneTriggers: db.prepare("DELETE FROM planner_triggers WHERE at < ?"),
@@ -2328,36 +2329,55 @@ export class Planner {
   }
 
   /**
-   * The last `n` workdays up to today, for `npm run stats`: when the day first had a plan and from whom (Atlas, the
-   * hub's fallback, or the list itself), whether that was by plan_at, how Atlas's daily jobs went (with their reasons),
-   * whether the wrap-up nudge went out, and how the day ended.
+   * The last `n` workdays up to today, for `npm run stats` and Atlas's card: when the day first had a plan and from
+   * whom (Atlas, the hub's fallback, or the list itself), whether that was by plan_at, how Atlas's daily jobs went
+   * (with their reasons, and `done` once the job's draft landed), whether the wrap-up nudge went out, and how the day
+   * ended.
    */
   history(n = 10) {
     const s = this.settings();
     const today = this.today();
     const days = [];
     for (let d = today; days.length < n; d = addDays(d, -1)) if (!isWeekend(d)) days.push(d);
-    const job = (key) => {
+    const job = (key, done) => {
       const t = this.trigger(key);
-      return t ? { status: t.status, reason: t.reason, at: t.at } : null;
+      if (!t && !done) return null;
+      return { status: t?.status ?? null, reason: t?.reason ?? null, at: t?.at ?? null, done: !!done };
     };
     return days.map((day) => {
-      const first = this.plans(day)[0] || null;
-      const listAt = this.q.dayStats.get(day).first ?? null;
+      const plans = this.plans(day);
+      const first = plans[0] || null;
+      // Items the list got within a minute before the first revision came with it (older hubs stamped the revision
+      // just after writing its items): the day was planned by that revision, not by the list.
+      const listed = this.q.dayStats.get(day).first ?? null;
+      const listAt = listed != null && first && listed >= first.at - 60_000 ? null : listed;
       const planAt = Math.min(first?.at ?? Infinity, listAt ?? Infinity);
       const by = !Number.isFinite(planAt) ? null : first && first.at <= (listAt ?? Infinity) ? (first.kind === "fallback" ? "hub" : "atlas") : "list";
       const info = this.dayInfo(day);
       const wrap = this.q.nudge.get(`wrapup:${day}`);
+      const week = weekStart(day);
+      const reviewDay = day === reviewDayOf(week, s.weekly_day);
       return {
         date: day,
         weekday: WEEKDAYS[weekdayOf(day)],
         plan: by ? { at: iso(planAt), by, onTime: planAt <= timeOn(day, s.plan_at) + 2 * 60_000 } : null,
-        jobs: { plan: job(`plan:${day}`), midday: job(`midday:${day}`), diary: job(`diary:${day}`) },
+        jobs: {
+          plan: job(`plan:${day}`, plans.some((p) => p.kind !== "fallback")),
+          midday: job(`midday:${day}`, plans.some((p) => p.kind === "midday")),
+          diary: job(`diary:${day}`, !!info.draftAt),
+          weekly: reviewDay ? job(`weekly:${week}`, !!this.weekInfo(week).draftAt) : null,
+        },
         wrapup: wrap ? { sent: !!wrap.shown, at: iso(wrap.at) } : null,
         diary: info.diaryMd ? "you" : info.draftMd ? "atlas" : info.recordMd ? "hub" : null,
         closed: info.finishedAt ? { by: info.finishedBy, at: iso(info.finishedAt) } : null,
       };
     });
+  }
+
+  /** Today's curation passes sent to Atlas, and when the last went out. */
+  curation(day = this.today()) {
+    const r = this.q.curateStats.get(day);
+    return { today: r?.n || 0, lastAt: r?.last ? iso(r.last) : null };
   }
 }
 

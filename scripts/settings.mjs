@@ -1,16 +1,17 @@
 // Shows or changes hub settings through its API.
 //   node scripts/settings.mjs                          show settings
+//   node scripts/settings.mjs atlas <session-id>       Atlas: plans the day, answers Ask Atlas and takes "Let Atlas decide" tasks
+//   node scripts/settings.mjs orchestrator <id>        the same: there's one Atlas since 0.9
 //   node scripts/settings.mjs curator <session-id>     session the Refresh button messages
-//   node scripts/settings.mjs orchestrator <session-id> session behind "Ask anything" and New task
-//   node scripts/settings.mjs <curator|orchestrator> --clear
+//   node scripts/settings.mjs <atlas|curator> --clear
 import fs from "node:fs";
 import path from "node:path";
 import { hubHome } from "../hub/config.mjs";
 
 const [which, value] = process.argv.slice(2);
-const FIELDS = { curator: "curator_session_id", orchestrator: "orchestrator_session_id" };
+const FIELDS = { atlas: "planner_session_id", orchestrator: "planner_session_id", curator: "curator_session_id" };
 if (which && !FIELDS[which]) {
-  console.error("Usage: node scripts/settings.mjs [curator|orchestrator] [<session-id>|--clear]");
+  console.error("Usage: node scripts/settings.mjs [atlas|curator] [<session-id>|--clear]");
   process.exit(1);
 }
 const home = hubHome();

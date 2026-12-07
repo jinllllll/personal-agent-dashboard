@@ -33,6 +33,10 @@ export function emptyAppInfo() {
     workflowRuns: [],
     // Each workflow's latest run per trigger ("schedule", "catch_up", "manual"), over its whole history.
     workflowLastRuns: new Map(),
+    // Each workflow's latest run of any kind, with its error: whether it's failing, or blocked on the user.
+    workflowLatest: new Map(),
+    // Each session automation's latest run (the app keeps one per automation), with its error.
+    automationRuns: new Map(),
     // The runs of workflows with the wake-up marker, over their whole history (their sessions are plumbing).
     wakeRuns: [],
     results: [],
@@ -160,7 +164,7 @@ export function readAppDb(dbPath, extraIds = [], recentMs = DEFAULT_RECENT_MS) {
         wakes: wakeTargets(r.prompt),
       }));
     }
-    const runCols = pick("workflow_runs", ["id", "task_id", "status", "trigger", "session_id", "started_at", "completed_at", "error_message", "archived_at"]);
+    const runCols = pick("workflow_runs", ["id", "task_id", "status", "trigger", "session_id", "started_at", "completed_at", "error_message", "archived_at", "blocked_action_count"]);
     if (runCols.includes("task_id") && runCols.includes("session_id") && runCols.includes("started_at")) {
       out.workflowRuns = all(
         `SELECT ${runCols.join(", ")} FROM workflow_runs WHERE started_at >= ? ORDER BY started_at DESC LIMIT 500`,
@@ -191,6 +195,41 @@ export function readAppDb(dbPath, extraIds = [], recentMs = DEFAULT_RECENT_MS) {
         if (!r.task_id || !r.trigger) continue;
         if (!out.workflowLastRuns.has(r.task_id)) out.workflowLastRuns.set(r.task_id, {});
         out.workflowLastRuns.get(r.task_id)[r.trigger] = { at: iso(r.at), status: r.status ?? null };
+      }
+    }
+    if (runCols.includes("task_id") && runCols.includes("started_at")) {
+      // The latest run of each workflow; SQLite takes the bare columns from that row.
+      const extra = ["status", "trigger", "session_id", "completed_at", "error_message", "blocked_action_count"].filter((c) => runCols.includes(c));
+      for (const r of all(`SELECT task_id, ${[...extra, "MAX(started_at) AS at"].join(", ")} FROM workflow_runs GROUP BY task_id`)) {
+        if (!r.task_id) continue;
+        out.workflowLatest.set(r.task_id, {
+          status: r.status ?? null,
+          trigger: r.trigger ?? null,
+          sessionId: r.session_id ?? null,
+          at: iso(r.at),
+          completedAt: iso(r.completed_at),
+          error: r.error_message ? String(r.error_message).slice(0, 1000) : null,
+          blockedActions: Number(r.blocked_action_count) || 0,
+        });
+      }
+    }
+    // Session automations: the app keeps each one's latest run as JSON. Only its outcome is kept, never its result.
+    const sarCols = pick("session_automation_runs", ["automation_id", "run_json"]);
+    if (sarCols.length === 2) {
+      for (const r of all("SELECT automation_id, run_json FROM session_automation_runs")) {
+        let run = null;
+        try {
+          run = JSON.parse(r.run_json);
+        } catch {}
+        if (!r.automation_id || !run || typeof run !== "object") continue;
+        const error = run.error == null ? null : typeof run.error === "string" ? run.error : run.error.message ?? JSON.stringify(run.error);
+        out.automationRuns.set(r.automation_id, {
+          status: typeof run.status === "string" ? run.status : null,
+          at: iso(run.startedAt),
+          completedAt: iso(run.completedAt),
+          error: error ? String(error).slice(0, 1000) : null,
+          blockedActions: 0,
+        });
       }
     }
 

@@ -727,3 +727,51 @@ test("a mark on a pick the revision doesn't list marks it, never withdraws it; c
     assert.equal(planner.get(a.id).status, "pushed");
   });
 });
+
+test("history: a job is done once its draft lands, else it says why; items written just before Atlas's first revision are its plan, and a list made the evening before keeps its time", () => {
+  withPlanner(({ planner, set }) => {
+    const trigger = (key, kind, d, status, reason = null) => planner.recordTrigger({ key, kind, day: day(d) }, status, reason, status === "sent" ? `m-${key}` : null);
+    // Tuesday: an older hub wrote Atlas's items a moment before stamping its revision.
+    set(24, 8, 0);
+    trigger("plan:2026-11-24", "plan", 24, "sent");
+    const wombat = planner.add(day(24), "Wombat doc");
+    set(24, 8, 1);
+    planner.saveDraft(day(24), { items: [item("Wombat doc", { id: wombat.id })] }, { base: 0 });
+    set(24, 11, 30);
+    trigger("midday:2026-11-24", "midday", 24, "skipped", "the day hasn't started");
+    set(24, 17, 0);
+    trigger("diary:2026-11-24", "diary", 24, "sent");
+    planner.saveDiaryDraft(day(24), "# Tuesday\n\nThe wombat doc went out.");
+    // Wednesday's list was made Tuesday evening; Atlas wasn't running at 8.
+    set(24, 21, 0);
+    planner.add(day(25), "Quokka review");
+    set(25, 8, 0);
+    trigger("plan:2026-11-25", "plan", 25, "missed", "Atlas isn't running");
+    // Friday: the weekly review's draft landed, and two curation passes went out (a missed one doesn't count).
+    set(27, 10, 0);
+    trigger("curate:2026-11-27:10:00", "curate", 27, "sent");
+    set(27, 11, 0);
+    trigger("curate:2026-11-27:11:00", "curate", 27, "missed", "Atlas isn't running");
+    set(27, 12, 0);
+    trigger("curate:2026-11-27:12:00", "curate", 27, "sent");
+    set(27, 16, 30);
+    trigger("weekly:2026-11-23", "weekly", 27, "sent");
+    planner.saveReviewDraft("2026-11-23", { markdown: "# The week" });
+
+    set(27, 18, 0);
+    const h = Object.fromEntries(planner.history(4).map((d) => [d.date, d]));
+    const iso = (d, hh, mm = 0) => new Date(at(d, hh, mm)).toISOString();
+    assert.deepEqual(h[day(24)].plan, { at: iso(24, 8, 1), by: "atlas", onTime: true }, "not \"list\": its items came with the revision");
+    assert.deepEqual(h[day(24)].jobs, {
+      plan: { status: "sent", reason: null, at: iso(24, 8), done: true },
+      midday: { status: "skipped", reason: "the day hasn't started", at: iso(24, 11, 30), done: false },
+      diary: { status: "sent", reason: null, at: iso(24, 17), done: true },
+      weekly: null,
+    });
+    assert.deepEqual([h[day(25)].plan, h[day(25)].jobs.plan.done, h[day(25)].jobs.plan.reason],
+      [{ at: iso(24, 21), by: "list", onTime: true }, false, "Atlas isn't running"]);
+    assert.equal(h[day(26)].jobs.plan, null, "no job, no draft: nothing to show");
+    assert.deepEqual([h[day(27)].jobs.weekly.done, h[day(26)].jobs.weekly], [true, null], "the weekly review only on its day");
+    assert.deepEqual(planner.curation(day(27)), { today: 2, lastAt: iso(27, 12) });
+  });
+});

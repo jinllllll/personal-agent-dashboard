@@ -16,8 +16,9 @@ export const AGENT_ICONS = [
 ];
 export const AGENT_COLORS = ["green", "purple", "orange", "slate", "blue", "yellow", "pink", "teal", "red", "indigo"];
 const KIND_ICON = { project: "briefcase", automation: "clock", workflow: "repeat", other: "chat", curated: "sparkle" };
-// What waits on the user: questions, plans, permissions and forms (elicitations). Results are To review.
-export const BLOCKING = new Set(["question", "plan", "permission", "elicitation"]);
+// What waits on the user: questions, plans, permissions and forms (elicitations), and automations the app won't run
+// until the user trusts a repository or allows a permission. Results are To review.
+export const BLOCKING = new Set(["question", "plan", "permission", "elicitation", "automation"]);
 const STATUS_RANK = { needs: 0, working: 1, review: 2, idle: 3 };
 const DAY_MS = 24 * 3600_000;
 const QUEUE_AHEAD_MS = 24 * 3600_000;
@@ -31,6 +32,36 @@ const DAY_NAMES = ["Sundays", "Mondays", "Tuesdays", "Wednesdays", "Thursdays", 
 
 export const ms = (iso) => Date.parse(iso || "") || 0;
 const latestIso = (...xs) => xs.filter(Boolean).reduce((a, b) => (ms(b) > ms(a) ? b : a), null);
+
+const FAILED_RUN = /^(failed|failure|error|errored)$/i;
+const TRUST_BLOCK = /\btrust (?:this|the) (?:repository|repo|folder|directory|workspace)\b/i;
+const PERMISSION_BLOCK = /\bpermissions?\b|\bnot allowed\b|\bdenied\b|\bapprov(?:e|al)\b/i;
+// A blocked automation with no next run (a manual one) waits on the user only while its blocked run is this recent.
+const BLOCKED_RECENT_MS = 3 * DAY_MS;
+
+/**
+ * What an automation's latest run says (appdb.mjs workflowLatest or automationRuns): whether it's failing, with the
+ * error's first line and the next step, and whether it's blocked on the user: the repository needs trusting, or a
+ * permission allowing. Only blocked ones wait on the user; a failing one is shown on the Schedule page.
+ */
+export function runHealth(run) {
+  if (!run) return { latestRun: null, failing: false, blocked: null, next: null };
+  const error = run.error ? cut(String(run.error).split(/\r?\n/).find((l) => l.trim()) || "", 200) : null;
+  const failing = FAILED_RUN.test(run.status || "");
+  let blocked = null;
+  if (failing && error && TRUST_BLOCK.test(error)) blocked = "trust";
+  else if (run.blockedActions > 0 || (failing && error && PERMISSION_BLOCK.test(error))) blocked = "permission";
+  const next = blocked === "trust" ? "Trust its repository in Copilot, then run it again."
+    : blocked === "permission" ? "Allow what it asked for in Copilot, then run it again."
+    : failing ? (run.sessionId ? "Open its last run in Copilot to see what went wrong." : "Check it in the app's Automations view.")
+    : null;
+  return {
+    latestRun: { status: run.status ?? null, at: run.at ?? null, error, trigger: run.trigger ?? null, sessionId: run.sessionId ?? null, blockedActions: run.blockedActions || 0 },
+    failing,
+    blocked,
+    next,
+  };
+}
 
 export function plain(text) {
   return String(text ?? "")
@@ -154,6 +185,39 @@ export function atlasWakeUps(app, plannerId) {
     if (r.sessionId && workflowIds.has(r.workflowId)) sessionIds.add(r.sessionId);
   }
   return { workflowIds, sessionIds };
+}
+
+/** A wake-up worked if Atlas came up within this long of its run's start. */
+export const WAKE_WINDOW_MS = 5 * 60_000;
+
+/**
+ * Whether each wake-up run woke Atlas, judged by outcome, not by the run's status (a run "completes" even when its
+ * send was refused): Atlas received the run's message, or its sidecar was live within 5 minutes of the run's start.
+ * A run that didn't says why, from its own session's last tool and what that tool said.
+ * @param {object} p
+ * @param {{workflowId, sessionId, startedAt}[]} p.runs   newest first
+ * @param {[number, number][]} p.spans                    when Atlas's sidecar was live, [from, to] in ms
+ * @param {{from, at}[]} p.received                       messages Atlas got from other sessions (reducer fromAgents)
+ * @param {(sessionId) => object|null} p.lastToolOf       a run session's last tool (reducer lastTool)
+ */
+export function wakeOutcomes({ runs = [], spans = [], received = [], lastToolOf = () => null, now = Date.now(), name: atlasLabel = "Atlas" }) {
+  return runs.map((r) => {
+    const start = ms(r.startedAt);
+    const end = start + WAKE_WINDOW_MS;
+    const got = received.some((f) => f.from === r.sessionId && ms(f.at) >= start - 60_000 && ms(f.at) <= end);
+    const live = spans.some(([from, to]) => from <= end && to >= start);
+    const outcome = got || live ? "woke" : now < end ? "pending" : "missed";
+    let reason = null;
+    if (outcome === "missed") {
+      const tool = lastToolOf(r.sessionId);
+      const name = tool?.title || tool?.name;
+      reason = !tool ? "Its run left no trace here: the hub didn't see its session."
+        : tool.result ? `${name}: ${tool.result}`
+        : tool.ok === false ? `${name} failed.`
+        : `${atlasLabel} didn't get the run's message (its last step: ${name}).`;
+    }
+    return { workflowId: r.workflowId, sessionId: r.sessionId, at: r.startedAt, outcome, how: got ? "message" : live ? "live" : null, reason };
+  });
 }
 
 const ANSWER_MIN_SIDECAR = [0, 3, 0];
@@ -295,6 +359,9 @@ export function buildModel({ views: allViews, app, overlay = null, overrides = {
     const s = app.sessions?.get?.(a.sessionId);
     // A schedule on an archived or deleted session can't run: it's listed, but never overdue and never an agent.
     const sessionState = s?.archived || app.workspaceOf?.get?.(a.sessionId)?.archived ? "archived" : app.sessionsRead && !s ? "gone" : null;
+    const lastRun = app.automationRuns?.get?.(a.id);
+    // Its runs happen in its own session, so that's where to look when one fails.
+    const health = a.paused || sessionState ? runHealth(null) : runHealth(lastRun && { ...lastRun, sessionId: a.sessionId });
     const entry = {
       id: `automation:${a.id}`,
       kind: "automation",
@@ -305,6 +372,7 @@ export function buildModel({ views: allViews, app, overlay = null, overrides = {
       nextRunAt: a.paused ? null : a.nextRunAt,
       lastRunAt: a.lastRunAt,
       runs: null,
+      ...health,
       paused: a.paused,
       sessionState,
       overdue: !a.paused && !sessionState && !!a.nextRunAt && ms(a.nextRunAt) < now - OVERDUE_MS,
@@ -337,6 +405,7 @@ export function buildModel({ views: allViews, app, overlay = null, overrides = {
       lastRunAt: w.lastRunAt,
       // Its latest run of each kind: on schedule, the catch-up when the app starts, and by hand.
       runs: { scheduled: last.schedule ?? null, catchUp: last.catch_up ?? null, manual: last.manual ?? null },
+      ...(w.enabled ? runHealth(app.workflowLatest?.get?.(w.id)) : runHealth(null)),
       paused: !w.enabled,
       sessionState: null,
       overdue: w.enabled && !!w.nextRunAt && ms(w.nextRunAt) < now - OVERDUE_MS,
@@ -353,6 +422,12 @@ export function buildModel({ views: allViews, app, overlay = null, overrides = {
   }
 
   const assigned = new Map();
+  // Automations the app won't run until the user acts (trust a repository, allow a permission): they wait on the user
+  // while they're scheduled to run again, or for a few days after a manual run was blocked (D1).
+  const blockedSchedules = schedule.filter((s) => s.blocked && !s.paused && !s.sessionState
+    && (s.nextRunAt || now - ms(s.latestRun?.at) <= BLOCKED_RECENT_MS));
+  const blockedOf = new Map();
+  for (const s of blockedSchedules) if (s.agentKey && !blockedOf.has(s.agentKey)) blockedOf.set(s.agentKey, s);
   for (const c of curatedAgents.values()) {
     // An overlay written before a workflow was known as Atlas's wake-up may still list it; it stays plumbing.
     if (c.key.startsWith("workflow:") && wake.workflowIds.has(c.key.slice("workflow:".length))) continue;
@@ -639,7 +714,9 @@ export function buildModel({ views: allViews, app, overlay = null, overrides = {
       .filter((t) => t.column === "working")
       .sort((a, b) => (a.role === "coordinator") - (b.role === "coordinator") || (b.progressPct != null) - (a.progressPct != null) || ms(b.lastEventAt) - ms(a.lastEventAt))[0];
     const lastEventAt = members.reduce((a, v) => latestIso(a, v.lastEventAt), null);
-    const status = counts.needs ? "needs" : counts.working ? "working" : counts.review ? "review" : "idle";
+    // One of its automations the app won't run until the user acts: it waits on the user like a question.
+    const blockedRun = blockedOf.get(agent.key) || null;
+    const status = counts.needs || blockedRun ? "needs" : counts.working ? "working" : counts.review ? "review" : "idle";
     const next = mine.filter((t) => t.column === "queued" && t.startsAt).sort((a, b) => ms(a.startsAt) - ms(b.startsAt))[0];
     const lastDone = sessionTasks.filter((t) => t.column === "done").sort((a, b) => ms(b.doneAt) - ms(a.doneAt))[0];
     const needTask = mine.find((t) => t.column === "needs");
@@ -654,12 +731,13 @@ export function buildModel({ views: allViews, app, overlay = null, overrides = {
       return plain(t.todo?.current || byId.get(t.sessionId)?.intent || "") || (t.role === "coordinator" ? "Coordinating" : "Working");
     };
     const need = needTask?.needs[0];
-    const nowLine = status === "needs" ? `${need?.via ? "Sub-session needs you" : "Waiting on you"}: ${cut(plain(need?.text || ""), 90)}`
+    const blockedText = blockedRun ? `Blocked: ${cut(plain(blockedRun.latestRun?.error || blockedRun.next || ""), 90)}` : null;
+    const nowLine = status === "needs" ? (need ? `${need.via ? "Sub-session needs you" : "Waiting on you"}: ${cut(plain(need.text || ""), 90)}` : blockedText)
       : status === "working" ? cut(taskLine(workingTask), 110)
       : status === "review" ? `${counts.review} result${counts.review === 1 ? "" : "s"} to review`
       : next ? `Next: ${next.title}` : lastDone ? `Last: ${lastDone.title}` : "Nothing running";
     // The raw text behind the line (latest intent or message, or the full question), shown when hovering it.
-    const nowDetail = status === "needs" ? cut(plain(need?.text || ""), 400) || null
+    const nowDetail = status === "needs" ? (need ? cut(plain(need.text || ""), 400) : blockedRun?.next) || null
       : status === "working" ? (workingTask.kind === "project" ? workingTask.detail : workingTask.oneLiner) || null
       : null;
     const target = agent.targetSessionId ? byId.get(agent.targetSessionId) : null;
@@ -678,8 +756,8 @@ export function buildModel({ views: allViews, app, overlay = null, overrides = {
     const noteDismissed = !!curated?.note && aov.noteDismissedText === curated.note.text;
     // Flags replaced pins in 0.4 (store.mjs migrates them); a flagged agent stays in view past the cutoff.
     const flagged = !!(aov.flagged || aov.pinned);
-    const hidden = !!aov.hidden || (!!curated?.hidden && !counts.needs);
-    const visible = !hidden && (flagged || mine.some((t) => t.flagged) || counts.needs || counts.working || counts.review || counts.queued || recent(lastEventAt));
+    const hidden = !!aov.hidden || (!!curated?.hidden && !counts.needs && !blockedRun);
+    const visible = !hidden && (flagged || mine.some((t) => t.flagged) || counts.needs || !!blockedRun || counts.working || counts.review || counts.queued || recent(lastEventAt));
     agentList.push({
       key: agent.key,
       kind: agent.kind,
@@ -705,7 +783,10 @@ export function buildModel({ views: allViews, app, overlay = null, overrides = {
       targetLive: !!target?.live,
       mode: target?.mode || targetApp?.mode || null,
       autoApprove: targetApp?.autoApprove ?? null,
-      schedules: agent.schedules.map((s) => ({ id: s.id, name: s.name, text: s.text, nextRunAt: s.nextRunAt, lastRunAt: s.lastRunAt, overdue: s.overdue, paused: s.paused })),
+      schedules: agent.schedules.map((s) => ({
+        id: s.id, name: s.name, text: s.text, nextRunAt: s.nextRunAt, lastRunAt: s.lastRunAt, overdue: s.overdue, paused: s.paused,
+        latestRun: s.latestRun, failing: s.failing, blocked: s.blocked, next: s.next,
+      })),
       tools,
       note: curated?.note && !noteDismissed ? curated.note : null,
       priority: curated?.priority ?? null,
@@ -749,6 +830,29 @@ export function buildModel({ views: allViews, app, overlay = null, overrides = {
       const type = t.result.failed ? "error" : t.result.prs.length ? "pr" : "result";
       toReview.push({ id: `${t.id}#result`, ...base, type, requestId: null, text: t.result.preview, since: t.readyAt, answerable: false });
     }
+  }
+  // Automations blocked on the user, one item each. They have no card: Team counts them as "more need you".
+  for (const s of blockedSchedules) {
+    needsYou.push({
+      id: `blocked:${s.id}`,
+      taskId: null,
+      cardId: null,
+      agentKey: s.agentKey,
+      sessionId: s.latestRun?.sessionId || s.sessionId || null,
+      title: s.name,
+      sub: false,
+      flagged: false,
+      type: "automation",
+      requestId: null,
+      text: s.latestRun?.error || (s.blocked === "trust" ? "It waits for you to trust its repository." : `${s.latestRun?.blockedActions || "Some"} of its actions were blocked.`),
+      next: s.next,
+      blocked: s.blocked,
+      scheduleId: s.id,
+      since: s.latestRun?.at || null,
+      answerable: false,
+      answerNote: "app-only",
+      stopped: false,
+    });
   }
   needsYou.sort((a, b) => ms(a.since) - ms(b.since));
   toReview.sort((a, b) => ms(b.since) - ms(a.since));
