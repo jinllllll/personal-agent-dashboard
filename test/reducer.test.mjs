@@ -152,12 +152,79 @@ test("the turn's starter is the last message that isn't an autopilot continuatio
   const s = newSessionState("s1");
   const member = "7d9f1b3c-5e7a-4c9e-8b1d-3f5a7c9e1b3d";
   const at = (m) => new Date(Date.UTC(2026, 5, 10, 15, m)).toISOString();
-  applyEvent(s, ev("user.message", { content: "Run the digest", source: "system" }, { timestamp: at(0) }));
+  // The log tail may start reading in the middle of a turn: that turn's start isn't a notification.
+  applyEvent(s, ev("assistant.turn_start", {}, { timestamp: at(-1) }));
+  assert.equal(s.turnFrom, null);
+  applyEvent(s, ev("user.message", { content: "Run the  digest\nnow", source: "system" }, { timestamp: at(0) }));
   applyEvent(s, ev("user.message", { content: "keep going", isAutopilotContinuation: true }, { timestamp: at(5) }));
   applyEvent(s, ev("user.message", { content: "Continue from where you left off." }, { timestamp: at(6) }));
-  assert.deepEqual(s.turnFrom, { at: at(0), source: "system", from: null });
+  assert.deepEqual(s.turnFrom, { at: at(0), source: "system", from: null, head: "Run the digest now" });
   applyEvent(s, ev("user.message", { content: "Triage done", source: `agent-chat-${member}` }, { timestamp: at(9) }));
-  assert.deepEqual(s.turnFrom, { at: at(9), source: `agent-chat-${member}`, from: member });
+  assert.deepEqual(s.turnFrom, { at: at(9), source: `agent-chat-${member}`, from: member, head: "Triage done" });
   applyEvent(s, ev("user.message", { content: "typed" }, { timestamp: at(12) }));
-  assert.deepEqual(s.turnFrom, { at: at(12), source: null, from: null });
+  assert.deepEqual(s.turnFrom, { at: at(12), source: null, from: null, head: null });
+  // Mid-turn, or woken by anything but a sub-agent the app started (a background agent or shell of its own), the
+  // turn carries on.
+  applyEvent(s, ev("assistant.turn_start", {}, { timestamp: at(13) }));
+  applyEvent(s, ev("subagent.started", { toolCallId: "own", agentName: "general-purpose", agentDisplayName: "Scan the queue" }, { timestamp: at(13), agentId: "own" }));
+  applyEvent(s, ev("session.idle", {}, { timestamp: at(14) }));
+  applyEvent(s, ev("subagent.completed", { toolCallId: "own", agentName: "general-purpose", agentDisplayName: "Scan the queue" }, { timestamp: at(19), agentId: "own" }));
+  applyEvent(s, ev("assistant.turn_start", {}, { timestamp: at(20) }));
+  assert.equal(s.turnFrom.at, at(12));
+  // One the app started while the session was idle (an automation that runs as a sub-agent) starts a turn of its own,
+  // named for it, when it just finished; one that failed, or finished long before, doesn't name it.
+  for (const [type, id, finished, woke] of [["subagent.completed", "t1", 29, "Wombat refresh"], ["subagent.failed", "t2", 39, null], ["subagent.completed", "t3", 49, undefined]]) {
+    applyEvent(s, ev("session.idle", {}, { timestamp: at(finished - 2) }));
+    applyEvent(s, ev("subagent.started", { toolCallId: id, agentName: "general-purpose", agentDisplayName: "Wombat refresh" }, { timestamp: at(finished - 1), agentId: id }));
+    applyEvent(s, ev(type, { toolCallId: id, agentName: "general-purpose", agentDisplayName: "Wombat refresh" }, { timestamp: at(finished), agentId: id }));
+    applyEvent(s, ev("assistant.turn_start", {}, { timestamp: at(woke === undefined ? finished + 5 : finished) }));
+    if (woke === undefined) assert.equal(s.turnFrom.at, at(39), "long after: the turn carries on");
+    else assert.deepEqual([s.turnFrom.source, s.turnFrom.by], ["notification", woke], `${type} at ${finished}`);
+  }
+  // Live, the woken session's first root events can come before its turn_start: the first work after idle counts.
+  applyEvent(s, ev("session.idle", {}, { timestamp: at(60) }));
+  applyEvent(s, ev("subagent.started", { toolCallId: "t4", agentName: "general-purpose", agentDisplayName: "Wombat refresh" }, { timestamp: at(60), agentId: "t4" }));
+  applyEvent(s, ev("subagent.completed", { toolCallId: "t4", agentName: "general-purpose", agentDisplayName: "Wombat refresh" }, { timestamp: at(61), agentId: "t4" }));
+  applyEvent(s, ev("assistant.message", { content: "Reading its result." }, { timestamp: at(61) }));
+  applyEvent(s, ev("tool.execution_start", { toolCallId: "c1", toolName: "read_agent" }, { timestamp: at(62) }));
+  applyEvent(s, ev("assistant.turn_start", {}, { timestamp: at(62) }));
+  assert.deepEqual([s.turnFrom.at, s.turnFrom.by], [at(62), "Wombat refresh"]);
+});
+
+test("a coordinator's results from a scheduled run say so, and the member's idle note right after carries it on", () => {
+  const s = newSessionState("coord");
+  const member = "7d9f1b3c-5e7a-4c9e-8b1d-3f5a7c9e1b3d";
+  const other = "5b2e8f0a-7c4d-4e1b-9f3a-2d6c8e0b1a47";
+  const at = (m) => new Date(Date.UTC(2026, 5, 10, 15, m)).toISOString();
+  const record = (assignment, id) => JSON.stringify({ untrusted: true, assignment_id: assignment, project_session_id: null, id, handoff: "Done: nothing new {quiet}." });
+  const results = (...records) => `<system_notification>\n${records.length} session result(s) are ready.\n\n${records.map((r, i) => `${i + 1}. ${r}`).join("\n")}\n</system_notification>`;
+  const scheduled = record(`assignment:${other}:scheduled:watch-1:2026-06-10T15:00:00.000Z:0`, member);
+  applyEvent(s, ev("user.message", { content: results(scheduled), source: "agent-coordinator-results" }, { timestamp: at(0) }));
+  assert.deepEqual([s.turnFrom.scheduled, s.turnFrom.members], [true, [member]]);
+  applyEvent(s, ev("user.message", { content: 'Chat "Numbat watch" idle.', source: `agent-chat-${member}` }, { timestamp: at(1) }));
+  assert.deepEqual([s.turnFrom.scheduled, s.turnFrom.from], [true, member]);
+  // The window runs from the run's results, not from the last note; and only the app's idle note carries it on.
+  applyEvent(s, ev("user.message", { content: 'Chat "Numbat watch" idle.', source: `agent-chat-${member}` }, { timestamp: at(25) }));
+  assert.equal(s.turnFrom.scheduled, true);
+  applyEvent(s, ev("user.message", { content: 'Chat "Numbat watch" idle.', source: `agent-chat-${member}` }, { timestamp: at(35) }));
+  assert.equal(s.turnFrom.scheduled, undefined);
+  applyEvent(s, ev("user.message", { content: results(scheduled), source: "agent-coordinator-results" }, { timestamp: at(36) }));
+  applyEvent(s, ev("user.message", { content: "Can you also check the backlog?", source: `agent-chat-${member}` }, { timestamp: at(37) }));
+  assert.equal(s.turnFrom.scheduled, undefined);
+  // Results from work someone asked for, or mixed with it, aren't a scheduled run's; neither is another member's note.
+  const mixed = results(scheduled, record(`assignment:${other}:toolu_01`, other));
+  applyEvent(s, ev("user.message", { content: mixed, source: "agent-coordinator-results" }, { timestamp: at(40) }));
+  assert.equal(s.turnFrom.scheduled, undefined);
+  // The sidecar sends only a message's start: one whose records don't all arrive isn't taken for a scheduled run's.
+  applyEvent(s, ev("user.message", { content: mixed.slice(0, mixed.indexOf("2. ")), source: "agent-coordinator-results" }, { timestamp: at(41) }));
+  assert.equal(s.turnFrom.scheduled, undefined);
+  applyEvent(s, ev("user.message", { content: results(scheduled), source: "agent-coordinator-results" }, { timestamp: at(42) }));
+  applyEvent(s, ev("user.message", { content: 'Chat "Quokka" idle.', source: `agent-chat-${other}` }, { timestamp: at(43) }));
+  assert.equal(s.turnFrom.scheduled, undefined);
+  // Two members' scheduled results: each one's idle note carries the run on.
+  const both = results(scheduled, record(`assignment:${other}:scheduled:watch-2:2026-06-10T15:00:00.000Z:0`, other));
+  applyEvent(s, ev("user.message", { content: both, source: "agent-coordinator-results" }, { timestamp: at(50) }));
+  applyEvent(s, ev("user.message", { content: 'Chat "Numbat watch" idle.', source: `agent-chat-${member}` }, { timestamp: at(51) }));
+  applyEvent(s, ev("user.message", { content: 'Chat "Quokka" idle.', source: `agent-chat-${other}` }, { timestamp: at(52) }));
+  assert.deepEqual([s.turnFrom.scheduled, s.turnFrom.from], [true, other]);
 });

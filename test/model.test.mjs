@@ -527,29 +527,50 @@ test("routine runs (P2): a session automation's clean turn folds into one line p
     m = buildModel({ views: [run({ turnFrom, lastUser: { text: "Summarize the outage", at: at(-20) }, ...done("The outage came from the cache.", -10) })], app: appWith(at(-480)), now: NOW });
     assert.deepEqual([task(m, "digest").column, m.review.routine.length], ["review", 0], turnFrom.source);
   }
+  // An automation that runs as a sub-agent wakes the session when it's done, without a message: that turn is the run's
+  // only when the sub-agent that just finished is the automation's (named for it).
+  const subagent = () => {
+    const a = appWith(at(-42));
+    a.automations[0].execution = "coordinator_subagent";
+    return a;
+  };
+  const woke = (by) => run({ lastUser: { text: "Restart it", at: at(-300) }, turnFrom: { at: at(-40), source: "notification", from: null, head: null, by } });
+  for (const [label, by, appNow, folds] of [
+    ["its sub-agent finished", "Wombat digest", subagent(), true],
+    ["your background agent finished", "Migration dry-run", subagent(), false],
+    ["nothing named", null, subagent(), false],
+    ["an automation that sends its prompt", "Wombat digest", appWith(at(-42)), false],
+  ]) {
+    m = buildModel({ views: [woke(by)], app: appNow, now: NOW });
+    assert.equal(task(m, "digest").reviewed?.resolution === "Routine run", folds, label);
+  }
 });
 
-test("routine runs (P2): a Project coordinator relaying its member automation's clean run folds too; a message from any other agent doesn't", () => {
+test("routine runs (P2): a member automation's prompt the coordinator delivers, and the coordinator's turn on that run's results, fold too; work someone asked for doesn't", () => {
   const app = emptyAppInfo();
   app.coordinators.add("coord");
   app.coordinatorOf.set("member", "coord");
-  app.automations.push({ id: "watch", sessionId: "member", name: "Numbat watch", interval: "daily", hour: 9, minute: 0, nextRunAt: at(600), lastRunAt: at(-50), paused: false });
-  const coord = (from) => view("coord", {
-    isCoordinator: true, title: "Numbat incidents", lastUser: { text: "Triage done: nothing new.", at: at(-40) }, fromAgents: [{ from, at: at(-40), text: "Triage done: nothing new." }],
+  app.automations.push({ id: "watch", sessionId: "member", name: "Numbat watch", interval: "daily", hour: 9, minute: 0, nextRunAt: at(600), lastRunAt: at(-50), paused: false, promptHead: "Daily numbat watch: check the queue." });
+  const coord = (turnFrom) => view("coord", {
+    isCoordinator: true, title: "Numbat incidents", lastUser: { text: "Triage done: nothing new.", at: at(-40) }, turnFrom,
     ...done("No change since this morning's update.", -35),
   });
-  const member = view("member", { group: { id: "coord", kind: "project" }, lastUser: { text: "Triage", at: at(-50) }, ...done("Triage done: nothing new.", -45) });
-  let m = buildModel({ views: [coord("member"), member], app, now: NOW });
-  assert.deepEqual([task(m, "coord").reviewed?.resolution, m.review.items.length], ["Routine run", 0]);
-  m = buildModel({ views: [coord("someone-else"), member], app, now: NOW });
-  assert.deepEqual(m.review.items.map((i) => i.taskId), ["coord"], "another agent's report is a result to review");
+  const member = (head) => view("member", {
+    group: { id: "coord", kind: "project" }, turnFrom: { at: at(-50), source: "agent-coord", from: "coord", head }, ...done("Triage done: nothing new.", -45),
+  });
+  const results = { at: at(-40), source: "agent-coordinator-results", from: null, head: "1 session result(s) are ready." };
+  let m = buildModel({ views: [coord({ ...results, scheduled: true, members: ["member"] }), member("Daily numbat watch: check the queue.")], app, now: NOW });
+  assert.deepEqual([task(m, "coord").reviewed?.resolution, task(m, "member").reviewed?.resolution, m.review.items.length], ["Routine run", "Routine run", 0]);
+  // The coordinator passing on a request, and the results of it.
+  m = buildModel({ views: [coord(results), member("Peter wants the export moving fast.")], app, now: NOW });
+  assert.deepEqual([m.review.items.map((i) => i.taskId), task(m, "member").reviewed?.resolution ?? null], [["coord"], null]);
   // A workflow run reporting in folds too, unless you started that run by hand.
   for (const [trigger, folds] of [["schedule", true], ["manual", false]]) {
     const runs = emptyAppInfo();
     runs.coordinators.add("coord");
     runs.workflows.push({ id: "wf", name: "Numbat sweep", enabled: true, interval: "daily", hour: 8, minute: 0, nextRunAt: at(600), lastRunAt: at(-50) });
     runs.workflowRuns.push({ id: "r1", workflowId: "wf", sessionId: "sweep", status: "completed", trigger, startedAt: at(-50) });
-    m = buildModel({ views: [coord("sweep"), view("sweep", { lastUser: { text: "Sweep", at: at(-50) }, ...done("Swept: nothing new.", -45) })], app: runs, now: NOW });
+    m = buildModel({ views: [coord({ at: at(-40), source: "agent-sweep", from: "sweep", head: "Swept: nothing new." }), view("sweep", { lastUser: { text: "Sweep", at: at(-50) }, ...done("Swept: nothing new.", -45) })], app: runs, now: NOW });
     assert.equal(task(m, "coord").reviewed?.resolution === "Routine run", folds, trigger);
   }
 });

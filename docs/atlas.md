@@ -48,8 +48,9 @@ Use the dashboard's two words, and its numbers, in the plan, the diary and your 
   it only for a result you've seen; a newer result needs a new look.
 - **Routine runs:** a scheduled run (an automation's turn or a workflow run) that finished cleanly,
   with no PR and nothing to ask, folds into one line per agent instead of To review
-  (`result.routine`). It's a heartbeat, not work to report. A run the user started by hand, or a turn
-  another session started (your own messages included), is never routine.
+  (`result.routine`). It's a heartbeat, not work to report. A Project coordinator's turn on its
+  members' scheduled results counts too. A run the user started by hand, or a turn another session
+  started (your own messages included), is never routine.
 - **PRs:** a task's `result.prs` are the pull requests its session opened, with their state
   (`pr_states`). A PR an agent only reviewed or mentioned isn't one of them, so never count it as
   shipped.

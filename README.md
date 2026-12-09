@@ -396,9 +396,10 @@ the tab title, Today, Your AI team, the review queue and the one-page home.
     (2 ask you)"). It's a guess, so its pill is outlined. Atlas can flag one the hub missed.
   - **Routine runs:** a scheduled run (a session automation's turn or a workflow run) that finished
     cleanly, with no PR, nothing to ask and no turn you started, isn't a result to review: it folds
-    into one line per agent with its last run, so you still see that the automation runs. A failure,
-    a PR, a question, a run you started by hand, or a turn another agent started (Atlas passing on
-    your request, say) never folds.
+    into one line per agent with its last run, so you still see that the automation runs. A Project
+    coordinator's turn on its members' scheduled results folds too. A failure, a PR, a question, a
+    run you started by hand, or a turn another session started (Atlas passing on your request, or a
+    coordinator forwarding one) never folds.
   - **PRs:** a result is a PR only when its session opened it: the PR the Copilot app recorded for
     its workspace, or its own `create_pull_request` call. A PR it only reviewed or linked doesn't
     count. Their state comes from the app's data and its activity feed, which notes merges (for a

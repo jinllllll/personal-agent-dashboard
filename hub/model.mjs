@@ -7,7 +7,7 @@
 //   other                           every other session, unless the curator assigns it
 //   <custom key>                    a curated agent from the curator overlay
 // Precedence for names, icons and notes: user overrides > curator overlay > baseline.
-import { cut, dayKey } from "./reducer.mjs";
+import { cut, dayKey, promptHead } from "./reducer.mjs";
 
 export const COLUMNS = ["queued", "working", "review", "needs", "done"];
 export const AGENT_ICONS = [
@@ -430,12 +430,25 @@ export function buildModel({ views: allViews, app, overlay = null, overrides = {
   const sessionTitle = (id) => byId.get(id)?.title || app.sessions?.get?.(id)?.title || null;
   const curatedAgents = new Map((overlay?.agents || []).map((a) => [a.key, a]));
   const curatedTasks = new Map((overlay?.tasks || []).map((t) => [t.id, t]));
-  // Sessions whose turns a session automation starts, and when it last started one (the app's last_run_at): their
-  // clean runs are routine (P2), like workflow runs'.
+  // Sessions whose turns a session automation starts, when it last started one (the app's last_run_at), and the start
+  // of its prompt: their clean runs are routine (P2), like workflow runs'.
   const automationSessions = new Set((app.automations || []).map((a) => a.sessionId).filter(Boolean));
+  // Sessions an automation runs in as a sub-agent, by the automation's name: the session wakes when that sub-agent
+  // (named for it) is done, without a message.
+  const subagentAutomationNames = new Map();
+  for (const a of app.automations || []) {
+    if (a.execution !== "coordinator_subagent" || !a.sessionId || !a.name) continue;
+    if (!subagentAutomationNames.has(a.sessionId)) subagentAutomationNames.set(a.sessionId, new Set());
+    subagentAutomationNames.get(a.sessionId).add(String(a.name).trim().toLowerCase());
+  }
   const automationRunAt = new Map();
+  const automationHeads = new Map();
   for (const a of app.automations || []) {
     if (a.sessionId && a.lastRunAt) automationRunAt.set(a.sessionId, latestIso(automationRunAt.get(a.sessionId), a.lastRunAt));
+    if (a.sessionId && a.promptHead) {
+      if (!automationHeads.has(a.sessionId)) automationHeads.set(a.sessionId, new Set());
+      automationHeads.get(a.sessionId).add(a.promptHead);
+    }
   }
 
   // ---------- agents ----------
@@ -575,6 +588,41 @@ export function buildModel({ views: allViews, app, overlay = null, overrides = {
   const runSessions = new Set(runOfSession.keys());
   const prompted = new Map(views.map((v) => [v.id, promptedAt(v, runSessions)]));
 
+  // P2: when a schedule started a session's latest turn, or null. A workflow run (not one started by hand) starts its
+  // session with its prompt. A session automation sends its prompt as "system", or through the session's Project
+  // coordinator (its own words), or runs as a sub-agent and wakes the session when it's done. A coordinator's results
+  // from a scheduled run say so, and a workflow run may report to another session. A turn the user or any other session
+  // started never counts. A state saved before 0.11 has no turnFrom: its last message stands in, its sender found
+  // among fromAgents, and a run after it counts.
+  const scheduledRun = (r) => !!r && r.trigger !== "manual";
+  const turnOf = (v) => v.turnFrom
+    || (v.lastUser && !v.lastUser.autopilot ? { at: v.lastUser.at, source: undefined, from: undefined, head: promptHead(v.lastUser.text), legacy: true } : null);
+  const senderOf = (v, turn) => !turn ? null : !turn.legacy ? turn.from ?? null
+    : v.fromAgents?.length && v.fromAgents.at(-1).at === turn.at ? v.fromAgents.at(-1).from : null;
+  const scheduledStart = (v, depth = 0) => {
+    const run = runOfSession.get(v.id);
+    const runAt = scheduledRun(run) ? run.startedAt : null;
+    const autoAt = automationRunAt.get(v.id) || null;
+    const turn = turnOf(v);
+    if (!turn) return latestIso(runAt, autoAt);
+    if (turn.scheduled) return turn.at;
+    if (automationSessions.has(v.id) && (turn.source === "system" || (turn.head && automationHeads.get(v.id)?.has(turn.head)))) return turn.at;
+    // An automation that runs as a sub-agent wakes the session when it's done: a turn that began without a message,
+    // right after the sub-agent named for the automation finished.
+    if (turn.source === "notification" && turn.by && subagentAutomationNames.get(v.id)?.has(String(turn.by).trim().toLowerCase())) return turn.at;
+    const sender = senderOf(v, turn);
+    if (runAt && !sender && turn.source == null && (turn.at === v.prompts?.first || Math.abs(ms(turn.at) - ms(runAt)) <= SCHEDULE_SLACK_MS)) return runAt;
+    if (sender && depth === 0 && scheduledRun(runOfSession.get(sender))) {
+      const sv = byId.get(sender);
+      if (!sv || scheduledStart(sv, 1)) return turn.at;
+    }
+    if (turn.legacy) {
+      const at = latestIso(runAt, autoAt);
+      if (at && (ms(at) - ms(turn.at) > SCHEDULE_SLACK_MS || (!sender && Math.abs(ms(at) - ms(turn.at)) <= SCHEDULE_SLACK_MS))) return at;
+    }
+    return null;
+  };
+
   for (const v of views) {
     const key = sessionAgent.get(v.id);
     if (!key) continue;
@@ -618,23 +666,9 @@ export function buildModel({ views: allViews, app, overlay = null, overrides = {
       : guessed ? { text: guessed, by: "hub" }
       : null;
     // P2: a turn a schedule started that finished cleanly is routine: it folds into one line per agent, its last run
-    // showing, instead of waiting in To review. A schedule starts a turn with a workflow run (not one you started by
-    // hand), a session automation's prompt (or its run, when the app sends no message the hub sees), or a report from
-    // one of those, such as a Project's member automation reporting to its coordinator. A turn the user or any other
-    // agent started never is, and neither is a failure, a run that opened a PR, or one that asks or waits on the user.
-    // A state saved before 0.11 has no turnFrom: its last message stands in, its sender found among fromAgents.
-    const turn = v.turnFrom || (v.lastUser && !v.lastUser.autopilot ? { at: v.lastUser.at, source: undefined, from: undefined } : null);
-    const turnSender = !turn ? null
-      : turn.from !== undefined ? turn.from
-      : v.fromAgents?.length && v.fromAgents.at(-1).at === turn.at ? v.fromAgents.at(-1).from : null;
-    const scheduledRun = (r) => !!r && r.trigger !== "manual";
-    const scheduleAt = latestIso(scheduledRun(run) ? run.startedAt : null, automationRunAt.get(v.id));
-    const scheduledAt = turnSender && (automationSessions.has(turnSender) || scheduledRun(runOfSession.get(turnSender))) ? turn.at
-      : turn?.source === "system" && automationSessions.has(v.id) ? turn.at
-      : !scheduleAt ? null
-      : !turn || ms(scheduleAt) - ms(turn.at) > SCHEDULE_SLACK_MS ? scheduleAt
-      : !turnSender && turn.source == null && Math.abs(ms(turn.at) - ms(scheduleAt)) <= SCHEDULE_SLACK_MS ? scheduleAt
-      : null;
+    // showing, instead of waiting in To review (see scheduledStart). Never a failure, a run that opened a PR, or one
+    // that asks or waits on the user, or one the user typed into since.
+    const scheduledAt = scheduledStart(v);
     const routine = !!scheduledAt && !!result && !reopenedAt && !result.failed && !prs.length && !ask && !needs.length
       && ms(result.at) >= ms(scheduledAt) && !(typedAt && ms(typedAt) >= ms(scheduledAt));
     // A result within 10 minutes of the user's own message to the session was answered live: they most likely watched

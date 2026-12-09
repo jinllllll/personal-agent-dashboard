@@ -43,9 +43,14 @@ export function newSessionState(id) {
     prompts: newPromptRecord(),
     // Messages other sessions sent here, newest last: [{ from: sessionId, at, text }].
     fromAgents: [],
-    // The message that started the latest turn (not an autopilot continuation or the app's resume message):
-    // { at, source: the message's source or null, from: the sending session's id or null }.
+    // The message that started the latest turn (not an autopilot continuation or the app's resume message), or a turn
+    // that began without one: { at, source (the message's source, "notification" or null), from: the sending
+    // session's id or null, head: the start of a delivered prompt, scheduled and members: a scheduled run's results,
+    // by: the sub-agent whose finishing woke it }.
     turnFrom: null,
+    // The sub-agent that finished last: { at, name, failed, app: the app started it }, and the ones the app started.
+    subagentDone: null,
+    appSubagents: [],
     // The last send_session_message this session made: { at, ok, result } (what the app said about it).
     lastSend: null,
     // The newest event applied (lastEventAt is the newest work): the log tail's watermark.
@@ -63,6 +68,44 @@ export function newPromptRecord() {
 
 // The app's automatic resume message after an interrupted turn or restart; nobody typed it.
 const RESUME_MESSAGE = /^continue from where you left off\.?$/i;
+
+/** The start of a prompt, to tell a session automation's own prompt when another session delivers it (P2). */
+export function promptHead(text) {
+  return String(text ?? "").replace(/\s+/g, " ").trim().slice(0, 120);
+}
+
+// A coordinator's "agent-coordinator-results" message says how many results it reports ("N session result(s) are
+// ready"), then one JSON record each; a scheduled automation's run says so in its assignment id
+// ("assignment:<coordinator>:scheduled:<automation>:…"). The sidecar sends only the message's start, so the records are
+// read by their assignment ids, and a message whose ids don't all arrive isn't taken for a scheduled run's.
+const RESULTS_READY = /(\d+) session result\(s\) (?:are|is) ready/;
+const ASSIGNMENT_ID = /"assignment_id":"([^"]*)"/g;
+const RECORD_SESSION = /"id":"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"/;
+const SCHEDULED_ASSIGNMENT = /^assignment:[^:]+:scheduled:/;
+// The app's note that a member went idle, within this long of its scheduled run's results, is part of that run.
+const IDLE_NOTE = /^Chat ".*" idle\.?$/s;
+const SCHEDULED_FOLLOW_UP_MS = 30 * 60_000;
+// A sub-agent that finished this soon before a turn began without a message is what woke it.
+const WOKE_BY_MS = 2 * 60_000;
+
+/**
+ * The sessions whose results a coordinator-results message reports, when every one is a scheduled run's (an empty
+ * list when their ids were cut off); else null.
+ */
+export function scheduledResults(content) {
+  const text = String(content ?? "");
+  const n = Number(RESULTS_READY.exec(text)?.[1]);
+  if (!n) return null;
+  const ids = [];
+  let count = 0;
+  for (const m of text.matchAll(ASSIGNMENT_ID)) {
+    count += 1;
+    if (!SCHEDULED_ASSIGNMENT.test(m[1])) return null;
+    const id = RECORD_SESSION.exec(text.slice(m.index, m.index + 400))?.[1];
+    if (id) ids.push(id);
+  }
+  return count === n ? ids.slice(0, 10) : null;
+}
 
 /**
  * Whether a user.message is a prompt the user wrote: typed in Copilot, or sent from the dashboard. Messages with a
@@ -315,6 +358,16 @@ export function applyEvent(s, ev) {
       s.statusAt = ts;
     }
   };
+  // Root work that starts while the session isn't working, without a message, after a sub-agent the app started finished
+  // (an automation that runs as a sub-agent): a turn of its own, `by` that sub-agent. Anything else that wakes the
+  // session (a sub-agent or a shell its own turn started) carries that turn on. Only once an event set the status: the
+  // log tail may start reading in the middle of a turn.
+  const woke = () => {
+    if (s.status === "working" || !s.statusAt) return;
+    const done = s.subagentDone;
+    if (!done?.app || Date.parse(ts) - Date.parse(done.at) > WOKE_BY_MS) return;
+    s.turnFrom = { at: ts, source: "notification", from: null, head: null, by: done.failed ? null : done.name };
+  };
   let changed = true;
 
   switch (ev.type) {
@@ -387,7 +440,17 @@ export function applyEvent(s, ev) {
         }
         const text = typeof d.content === "string" ? d.content.trim() : "";
         if (!d.isAutopilotContinuation && !RESUME_MESSAGE.test(text)) {
-          s.turnFrom = { at: ts, source: typeof d.source === "string" && d.source ? cut(d.source, 80) : null, from: from ? from[1] : null };
+          const source = typeof d.source === "string" && d.source ? cut(d.source, 80) : null;
+          const turn = { at: ts, source, from: from ? from[1] : null, head: source ? promptHead(text) : null };
+          const members = source === "agent-coordinator-results" ? scheduledResults(text) : null;
+          const prev = s.turnFrom;
+          const since = prev?.since ?? prev?.at;
+          if (members) Object.assign(turn, { scheduled: true, members });
+          else if (from && prev?.scheduled && prev.members?.includes(from[1]) && IDLE_NOTE.test(text) && Date.parse(ts) - Date.parse(since) <= SCHEDULED_FOLLOW_UP_MS) {
+            // The app's note that a member went idle after that run (measured from the run's results).
+            Object.assign(turn, { scheduled: true, members: prev.members, since });
+          }
+          s.turnFrom = turn;
         }
       }
       if (!d.isAutopilotContinuation) bumpDay(s.runsByDay, dayKey(ts), "runs");
@@ -403,6 +466,7 @@ export function applyEvent(s, ev) {
       s.turns += 1;
       if (typeof d.model === "string") s.model = d.model;
       if (s.status !== "working") {
+        woke();
         s.error = null;
         setStatus("working");
       }
@@ -418,7 +482,10 @@ export function applyEvent(s, ev) {
         s.intents.push({ text: s.intent, at: ts });
         if (s.intents.length > 15) s.intents.shift();
       }
-      if (s.status === "idle" || s.status === "offline") setStatus("working");
+      if (s.status === "idle" || s.status === "offline") {
+        woke();
+        setStatus("working");
+      }
       break;
     case "tool.execution_start": {
       if (!root) {
@@ -453,7 +520,10 @@ export function applyEvent(s, ev) {
         s.spawned.push({ name: cut(oneLine(args.name || describeTool(args) || "new session"), 120), at: ts, callId: d.toolCallId ?? null, sessionId: null });
         if (s.spawned.length > 30) s.spawned.shift();
       }
-      if (s.status === "idle" || s.status === "offline") setStatus("working");
+      if (s.status === "idle" || s.status === "offline") {
+        woke();
+        setStatus("working");
+      }
       break;
     }
     case "tool.execution_complete": {
@@ -573,9 +643,22 @@ export function applyEvent(s, ev) {
         name: cut(String(d.agentDisplayName || d.agentName || "agent"), 60),
         since: ts,
       };
+      // One the app started while the session wasn't working (an automation that runs as a sub-agent), not one of its
+      // own turn's. Kept past session.idle, which clears `subagents`.
+      if (d.toolCallId && s.status !== "working" && s.statusAt) {
+        (s.appSubagents ??= []).push(String(d.toolCallId));
+        if (s.appSubagents.length > 10) s.appSubagents.shift();
+      }
       break;
     case "subagent.completed":
     case "subagent.failed":
+      // What finished last, for the turn it may wake (see woke), even if its start went unseen.
+      s.subagentDone = {
+        at: ts,
+        name: cut(String(d.agentDisplayName || d.agentName || ""), 80) || null,
+        failed: ev.type === "subagent.failed" || d.cancelled === true,
+        app: !!d.toolCallId && (s.appSubagents || []).includes(String(d.toolCallId)),
+      };
       if (!d.toolCallId || !s.subagents[d.toolCallId]) {
         changed = false;
         break;

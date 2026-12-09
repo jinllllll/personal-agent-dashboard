@@ -4,6 +4,7 @@
 // column is optional and the database is never written to.
 import fs from "node:fs";
 import { DatabaseSync } from "node:sqlite";
+import { promptHead } from "./reducer.mjs";
 
 const DEFAULT_RECENT_MS = 24 * 3600_000;
 // An app workflow whose prompt carries this marker and names a session is that session's wake-up alarm (Atlas's, when it
@@ -119,10 +120,11 @@ export function readAppDb(dbPath, extraIds = [], recentMs = DEFAULT_RECENT_MS) {
       return wanted.filter((c) => have.has(c));
     };
 
-    // Recurring session automations: each wakes one existing session on a schedule.
+    // Recurring session automations: each wakes one existing session on a schedule. Their prompt is read only for its
+    // start (promptHead), to tell its runs when another session delivers them.
     const autoCols = pick("session_automations", [
       "id", "name", "session_id", "owner_session_id", "interval", "every_minutes", "schedule_hour", "schedule_minute",
-      "schedule_day", "cron_expression", "paused_at", "execution", "last_run_at", "next_run_at",
+      "schedule_day", "cron_expression", "paused_at", "execution", "last_run_at", "next_run_at", "prompt",
     ]);
     if (autoCols.includes("id") && autoCols.includes("session_id")) {
       out.automations = all(`SELECT ${autoCols.join(", ")} FROM session_automations`).map((r) => ({
@@ -137,8 +139,11 @@ export function readAppDb(dbPath, extraIds = [], recentMs = DEFAULT_RECENT_MS) {
         day: r.schedule_day ?? null,
         cron: r.cron_expression ?? null,
         paused: !!r.paused_at,
+        // "session" sends its prompt to the session; "coordinator_subagent" runs it as the session's sub-agent.
+        execution: r.execution ?? null,
         lastRunAt: iso(r.last_run_at),
         nextRunAt: iso(r.next_run_at),
+        promptHead: typeof r.prompt === "string" && r.prompt.trim() ? promptHead(r.prompt) : null,
       }));
     }
 

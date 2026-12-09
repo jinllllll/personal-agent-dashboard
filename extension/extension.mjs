@@ -25,7 +25,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-const VERSION = "0.6.0";
+const VERSION = "0.6.1";
 const TRIGGER_SOURCE = "automation-agent-hub";
 const HOME = process.env.AGENT_HUB_HOME || path.join(os.homedir(), ".agent-hub");
 const FILES = {
@@ -420,7 +420,7 @@ function slim(ev) {
     case "subagent.started":
     case "subagent.completed":
     case "subagent.failed":
-      data = { toolCallId: d.toolCallId, agentName: cut(d.agentName, 80), agentDisplayName: cut(d.agentDisplayName, 80), error: cut(d.error, 300) };
+      data = { toolCallId: d.toolCallId, agentName: cut(d.agentName, 80), agentDisplayName: cut(d.agentDisplayName, 80), error: cut(d.error, 300), cancelled: d.cancelled === true || undefined };
       break;
     case "session.start":
     case "session.resume":
