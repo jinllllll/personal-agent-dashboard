@@ -76,11 +76,13 @@ the hub wake Atlas on this schedule** there stops the scheduled jobs altogether.
 ## Pages
 
 - **One click into Copilot:** clicking an agent opens it in the Copilot app, where you interact with
-  it. That covers its card, its avatar on Today, a pipeline card, a review item or a bell item. It
-  opens the session waiting on you if there is one, else a Project's own conversation, else the
-  agent's own session. **Details** on a card or row opens its page in the hub instead. Opening a
-  session from any page reads its result: it leaves **To review**, and **Undo** in the notice puts
-  it back (see [Needs you and To review](#needs-you-and-to-review)).
+  it. That covers its card, its avatar on Today, a pipeline card, a review item, a bell item, and
+  its row on Schedule, Usage and Week. It opens the session waiting on you if there is one, else a
+  Project's own conversation, else the agent's own session. **Details** on a card or row opens its
+  page in the hub instead. An automation whose session is gone has nothing to open: its card or row
+  shows its last error instead. Opening a session from any page reads its result: it leaves **To
+  review**, and **Undo** in the notice puts it back (see
+  [Needs you and To review](#needs-you-and-to-review)).
 - **The one-page home** (`#/home`, **Home** in the rail) is an extra page that puts the day on
   one page, next to the full dashboard:
   - Atlas's morning note: your top 3, your meetings, and the email and Teams asks for you, one line
@@ -108,21 +110,27 @@ the hub wake Atlas on this schedule** there stops the scheduled jobs altogether.
     applies to the agent row, the pipeline and the counts, which say when they're a share of the
     total ("To review 9 today · 20 in all"). Anything that needs you but falls outside the scope
     shows as a link, such as **1 more needs you**, that opens the review queue.
-  - A row of agent cards. Each card shows the agent's icon, a status pill (Working, Needs you,
-    To review or Idle), one line on what it's doing now, its tasks today, and a progress bar. For a
-    working agent, the line is its active task's title (the curator's title when there is one).
-    Hover the line to see the latest raw message.
+  - Your agents: by default a **roster** of small white cards, one for every agent in scope, each
+    with its icon, its whole name, a status pill (Working, Needs you, To review or Idle) and one
+    line on what it's doing now. **Big cards** (the toggle on the right, remembered) shows larger
+    cards with its tasks today. For a working agent, the line is its active task's title (the
+    curator's title when there is one); hover it to see the latest raw message.
   - The **task pipeline**, with columns **Queued, Working, To review, Needs you and Done**. A Project
     is one card that sums up its coordinator and sub-sessions. **Needs you** counts requests, like
     every other page. A result that left To review unopened shows **Not opened** under Done. You can
     filter the pipeline by agent. **+ New task** gives a task to an agent, or lets Atlas decide.
-- **Flags:** the flag button on an agent card, a pipeline card, the agent page or a review item
+    Each card gives its agent a line of its own, never cut. In a narrow window or the app's side
+    panel (under 1,050 px for the pipeline), the columns stack by urgency (**Needs you, To review,
+    Working, Queued, Done**), three cards each with **Show N more**, in the page's one scroll area.
+  - **Progress** is a todo list's steps, in words: "3 of 5 steps", with a bar beside it, only for a
+    task that keeps a todo list. Nothing else shows a percentage.
+- **Flags:** the flag button on a big agent card, a pipeline card, the agent page or a review item
   flags it with one click. Flagged agents and cards show under **Flagged** and stay in view past
   the cutoff. Flags replaced pins in 0.4, and existing pins became flags.
-- **Agent page** (click an agent) has three columns:
+- **Agent page** (**Details** on an agent) has three columns:
   - **Profile:** the agent's stats, the MCP servers and repositories it actually used, its limits
-    (mode, schedule, auto-approve), the curator's note, and **Stop**, **Edit** and **Open in
-    Copilot**.
+    (mode, schedule, auto-approve), the curator's note, and **Open in Copilot** (first, in black),
+    **Stop** and **Edit**.
   - **Current task:** a step timeline with times, "Results so far" tiles (files, PRs, tool calls,
     tokens), the latest message, and a message box with **Steer now** and **Queue**. A line above
     it says whether the session is running a turn, idle but connected, or not running: **Steer now**
@@ -177,9 +185,12 @@ the hub wake Atlas on this schedule** there stops the scheduled jobs altogether.
   The **Atlas** card shows each daily job over the last 5 workdays (done once its draft landed,
   else sent, missed, skipped or waiting, with the reason), today's curation passes, and how the
   last wake-up went. It warns when the curator is another session.
-- **Ask Atlas** (`Ctrl+K` or `⌘K`) searches agents and tasks. **Enter** sends your text to Atlas,
+- **Ask Atlas** (`Ctrl+K` or `⌘K`) searches agents and tasks. **Enter** on an agent or task opens it
+  in Copilot, and **Shift+Enter** opens its Details page. **Enter** on your text sends it to Atlas,
   the same session that plans your day, as a message from you, and shows its reply inline. Before
   0.9 it could go to a separate orchestrator; Settings says so once, with **Dismiss**.
+- **Keyboard:** the first Tab stop on every page is **Skip to content**. Ask Atlas, dialogs and the
+  bell take focus when they open, keep Tab inside, and give focus back when they close (**Esc**).
 - **The bell's** dot means only that something needs you. It lists what needs you, the five newest
   results to review, and today's nudges (unread ones marked in ink). Something new that needs you
   and is still waiting after a minute also comes as one Windows notification per batch, never at
@@ -1053,7 +1064,7 @@ only `POST /api/planner/priorities`; every other write here needs a signed-in br
 
 | Endpoint | What it does |
 | --- | --- |
-| `GET /api/state`, `GET /api/stream` (SSE `state` and `tick` events) | The whole page model: `{ hub, settings, orchestrator, curator, model: { agents, tasks, review, scopes, schedule, usage, counts, reconcile }, planner, home, atlas }`. `counts.needs` and `counts.review` are the Needs you and To review totals every page shows, and `counts.asks` how many of To review ask you something; `review.items` lists them, requests first, then the results that ask you (`ask: { text, by }`), each result with its `line` and the `prs` its session opened (`{ url, repo, number, state }`); type `automation` is a blocked automation, with `next`. `review.routine` folds clean scheduled runs: one entry per agent with its `runs` and `last` run. `scopes.today`, `week`, `flagged` and `all` each list `agents` (keys), `tasks` (card ids), their share of the totals (`needs`, `review`) and the requests they leave out (`moreNeeds`). `reconcile` counts the sessions waiting on you and any not shown (`notShown`, always 0). `schedule` entries carry their `latestRun`, whether they're `failing` or `blocked` (`trust` or `permission`), and the `next` step. `planner` is the Today page (priorities, each with `looksDone` or `dropHint` when its links show it, Atlas's plan, carry-overs, diary, week, `monday` on a Monday while last week's review isn't kept, nudges, settings); `home` is the one-page home (`totals`, `needs`, `toReview`, `olderResults`, `working`, `workingEarlier`, `done`, `overdue`, `note` with its `top`, `meetings` and `asks`, and `list`; hub/home.mjs); `atlas` is Atlas's session, whether it runs and can take the schedule, its recent jobs, its `jobs` over the last 5 workdays, today's `curation` and its wake-ups (`wake`: each run `woke`, `pending` or `missed`, with the reason). The stream sends `state` on every change and a `tick` every 15 seconds: `{ now, computedAt, appDb: { ok, at, error, triedAt }, liveSidecars }`. |
+| `GET /api/state`, `GET /api/stream` (SSE `state` and `tick` events) | The whole page model: `{ hub, settings, orchestrator, curator, model: { agents, tasks, review, scopes, schedule, usage, counts, reconcile }, planner, home, atlas }`. `counts.needs` and `counts.review` are the Needs you and To review totals every page shows, and `counts.asks` how many of To review ask you something; `review.items` lists them, requests first, then the results that ask you (`ask: { text, by }`), each result with its `line` and the `prs` its session opened (`{ url, repo, number, state }`); type `automation` is a blocked automation, with `next`. `review.routine` folds clean scheduled runs: one entry per agent with its `runs` and `last` run. A working task, its agent and a Project's card carry `todo` (`{ done, total, current }`) when the task keeps a todo list: the only progress the page shows ("3 of 5 steps"). `scopes.today`, `week`, `flagged` and `all` each list `agents` (keys), `tasks` (card ids), their share of the totals (`needs`, `review`) and the requests they leave out (`moreNeeds`). `reconcile` counts the sessions waiting on you and any not shown (`notShown`, always 0). `schedule` entries carry their `latestRun`, whether they're `failing` or `blocked` (`trust` or `permission`), and the `next` step. `planner` is the Today page (priorities, each with `looksDone` or `dropHint` when its links show it, Atlas's plan, carry-overs, diary, week, `monday` on a Monday while last week's review isn't kept, nudges, settings); `home` is the one-page home (`totals`, `needs`, `toReview`, `olderResults`, `working`, `workingEarlier`, `done`, `overdue`, `note` with its `top`, `meetings` and `asks`, and `list`; hub/home.mjs); `atlas` is Atlas's session, whether it runs and can take the schedule, its recent jobs, its `jobs` over the last 5 workdays, today's `curation` and its wake-ups (`wake`: each run `woke`, `pending` or `missed`, with the reason). The stream sends `state` on every change and a `tick` every 15 seconds: `{ now, computedAt, appDb: { ok, at, error, triedAt }, liveSidecars }`. |
 | `GET /api/sessions` | Every session in view, newest activity first: `{ sessions: [{ id, title, state, live, lastEventAt, run }], liveSidecars }`. `run` marks workflow runs and wake-ups, which Settings' pickers leave out. |
 | `POST /api/sessions/{id}/messages` `{ text, mode: "immediate" \| "enqueue" }` | **Steer now** or **Queue** |
 | `POST /api/sessions/{id}/abort` | **Stop** the current turn (live sessions only) |
@@ -1170,8 +1181,18 @@ The `response` shape depends on `kind`:
 ## Develop
 
 ```powershell
-npm test        # reducer, model, prompts and scopes, Project cards, Needs you and To review (one count, read rules, answered live), auth (sign-in links, the agent token's scope, rotation, Origin/Host checks), outbox, liveness, flags, answers, review, the hub log, curator API, planner (the day's stages, the hub's fallback plan, the Backlog, D7, closing at night, meetings left out, schema backups, Looks done, the week's shipped PRs, Monday's note, the wrap-up), Atlas, asks and routine runs, PR state, the release gate and rewrite
+npm test        # reducer, model, prompts and scopes, Project cards, Needs you and To review (one count, read rules, answered live), auth (sign-in links, the agent token's scope, rotation, Origin/Host checks), outbox, liveness, flags, answers, review, the hub log, curator API, planner (the day's stages, the hub's fallback plan, the Backlog, D7, closing at night, meetings left out, schema backups, Looks done, the week's shipped PRs, Monday's note, the wrap-up), Atlas, asks and routine runs, PR state, todo steps, the release gate and rewrite
+npm run check:ui  # the look and the keyboard, in a headless Edge (skipped without Edge; not part of npm test)
 ```
+
+`npm run check:ui` starts a fixture hub (a temporary home, any free port, no Copilot app data, no
+notifications, fake agents) and a headless Microsoft Edge with a temporary profile, driven over the
+DevTools protocol with Node's built-ins. At 1440, 1280×720, 760 and 560 px wide it checks every page
+for sideways scrolling, text under 12 px, text and pills under 4.5:1, controls without a name, and
+agent names cut on cards; that Team's pipeline shows its five columns whole at 1280×720 and stacks
+them, Needs you first, at 760 and 560 px; and that **Skip to content**, Ask Atlas, a dialog and the
+bell keep and return focus. Screenshots go to `tools/check-ui-shots/` (git-ignored). Set `EDGE_PATH`
+if Edge isn't in its usual place.
 
 | Path | Purpose |
 | --- | --- |
@@ -1187,6 +1208,7 @@ npm test        # reducer, model, prompts and scopes, Project cards, Needs you a
 | `hub/tail.mjs` | Incremental `events.jsonl` reader |
 | `hub/public/` | The dashboard: plain HTML, CSS and JavaScript, no build step |
 | `tools/release/` | The release tool and its public-copy gate |
+| `tools/check-ui.mjs` | `npm run check:ui`: the look and keyboard checks in a headless Edge |
 
 ### Releasing
 

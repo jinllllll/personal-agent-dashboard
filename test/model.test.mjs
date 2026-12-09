@@ -574,3 +574,25 @@ test("routine runs (P2): a member automation's prompt the coordinator delivers, 
     assert.equal(task(m, "coord").reviewed?.resolution === "Routine run", folds, trigger);
   }
 });
+
+// ---------- B6: one look ----------
+
+test("progress is a todo list's steps (P4): an agent and its Project card carry its working task's list, and nothing without one", () => {
+  const app = emptyAppInfo();
+  app.coordinators.add("coord");
+  app.coordinatorOf.set("child", "coord");
+  const todos = { total: 5, done: 2, inProgress: ["Add tests"], blocked: [], items: [], at: at(-5) };
+  const m = buildModel({
+    views: [
+      view("coord", { isCoordinator: true, title: "Wombat export" }),
+      view("child", { state: "working", intent: "Adding tests", todos, group: { id: "coord", kind: "project" } }),
+      view("solo", { state: "working", intent: "Reading the schema" }),
+    ],
+    app,
+    now: NOW,
+  });
+  const steps = { done: 2, total: 5, current: "Add tests" };
+  assert.deepEqual(task(m, "child").todo, steps);
+  assert.deepEqual([task(m, "project:coord").todo, m.agents.find((a) => a.key === "project:coord").todo], [steps, steps]);
+  assert.equal(m.agents.find((a) => a.sessionIds.includes("solo")).todo, null, "no todo list, no progress to show");
+});

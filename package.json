@@ -21,6 +21,7 @@
     "stats": "node scripts/stats.mjs",
     "rotate-token": "node scripts/rotate-token.mjs",
     "release": "node tools/release/release.mjs",
+    "check:ui": "node tools/check-ui.mjs",
     "test": "node --test"
   }
 }

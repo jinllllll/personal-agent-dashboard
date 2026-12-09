@@ -960,6 +960,8 @@ export function buildModel({ views: allViews, app, overlay = null, overrides = {
       tasksWeek,
       donePct: weekTasks.length ? Math.round((finished / weekTasks.length) * 100) : null,
       progressPct: workingTask?.progressPct ?? (tasksToday ? Math.min(100, Math.round((finishedToday / tasksToday) * 100)) : 0),
+      // P4: its working task's todo list ("3 of 5 steps"), the only progress the dashboard shows.
+      todo: workingTask?.todo ?? null,
       sessionIds: agent.sessionIds,
       targetSessionId: agent.targetSessionId,
       targetLive: !!target?.live,

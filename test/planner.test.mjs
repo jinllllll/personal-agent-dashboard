@@ -969,3 +969,18 @@ test("the wrap-up (PLAN-6) says what the agents shipped, what waits on you and w
     assert.ok(!planner.dueNudges(EMPTY).some((x) => x.kind === "wrapup" && !x.skip), "nothing to say and no list: no nudge");
   });
 });
+
+// ---------- B6: one look ----------
+
+test("a priority's links pass on their working task's steps (P4), never a bare percentage", () => {
+  withPlanner(({ planner, set }) => {
+    set(24, 9, 0);
+    const p = planner.add(day(24), "Ship the wombat export");
+    planner.link(p.id, { task_id: "s1" });
+    const m = model({ agents: [agent("a", "Builder")], tasks: [card("s1", "a", "Export", { column: "working", progressPct: 40, todo: { done: 2, total: 5, current: "Add tests" } })] });
+    const v = planner.view(m).priorities.find((x) => x.id === p.id);
+    assert.deepEqual([v.links[0].todo, v.live.todo], [{ done: 2, total: 5, current: "Add tests" }, { done: 2, total: 5, current: "Add tests" }]);
+    const idle = model({ agents: [agent("a", "Builder")], tasks: [card("s1", "a", "Export", { column: "review", todo: { done: 5, total: 5 } })] });
+    assert.equal(planner.view(idle).priorities.find((x) => x.id === p.id).links[0].todo, null, "only while it works");
+  });
+});

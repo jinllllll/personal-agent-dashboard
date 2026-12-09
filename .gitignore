@@ -17,5 +17,8 @@ data/
 # The release tool's personal settings: names, hosts and repos (see tools/release/private.example.json).
 tools/release/private.json
 
+# npm run check:ui's screenshots
+tools/check-ui-shots/
+
 # Local tool caches
 .impeccable/

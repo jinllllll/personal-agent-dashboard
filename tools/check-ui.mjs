@@ -1,0 +1,394 @@
+// tools/check-ui.mjs: `npm run check:ui`, the dashboard's look and keyboard checks (B6). Not part of `npm test`.
+//
+// It starts a fixture hub (a temporary home, port 0, no Copilot app data, no notifications, fake sessions), signs a
+// headless Microsoft Edge in with a temporary profile, and drives it over the DevTools protocol with Node's built-ins.
+// Each page is checked at 1440, 1280×720, 760 and 560 px wide:
+//   - no sideways scroll;
+//   - Team's pipeline shows all five columns whole at 1280×720, and at 760 and 560 px stacks its lanes, Needs you
+//     first, three cards each, in the page's one scroll area;
+//   - cards never cut agent names, text is at least 12 px, pills reach 4.5:1, and every control has a name.
+// Then the palette, a dialog and the bell must take focus, keep Tab inside and give focus back, and "Skip to content"
+// must lead to the page. Screenshots go to tools/check-ui-shots/ (git-ignored). Without Edge it says so and passes.
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { startHub } from "../hub/server.mjs";
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const SHOTS = path.join(root, "tools", "check-ui-shots");
+const SIZES = [[1440, 900], [1280, 720], [760, 800], [560, 800]];
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function findEdge() {
+  const candidates = [
+    process.env.EDGE_PATH,
+    "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+    "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
+    "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+    "/usr/bin/microsoft-edge",
+    "/usr/bin/microsoft-edge-stable",
+    "/opt/microsoft/msedge/msedge",
+  ];
+  return candidates.find((p) => p && fs.existsSync(p)) || null;
+}
+
+// ---------- the fixture hub: fake agents in every column but Queued ----------
+
+const SID = (n) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+
+async function fixtureHub(home) {
+  const hub = await startHub({
+    home, copilotHome: home, appDbPath: null, tail: false, port: 0, writeHubInfo: false, notify: null, promptScan: false, log: () => {},
+  });
+  const call = async (method, p, body) => {
+    const res = await fetch(`${hub.url}${p}`, { method, headers: { Authorization: `Bearer ${hub.token}`, "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    if (!res.ok) throw new Error(`${method} ${p}: ${res.status} ${await res.text()}`);
+  };
+  const at = (min) => new Date(Date.now() + min * 60_000).toISOString();
+  let n = 0;
+  const ev = (type, data, min) => ({ id: `fixture-${++n}`, type, data, timestamp: at(min) });
+  const usage = (tokens, min) => ev("assistant.usage", { apiCallId: `call-${n}`, inputTokens: tokens, outputTokens: Math.round(tokens / 12) }, min);
+  const session = (id, title, events) => call("POST", "/api/ingest", { sessionId: id, sidecar: { pid: 4242, version: "0.6.1" }, events: [ev("agenthub.meta", { title }, -400), ...events] });
+  const result = (id, title, asked, summary, min) => session(id, title, [ev("user.message", { content: asked }, min - 30), ev("assistant.turn_start", {}, min - 29),
+    usage(20_000 + id.length * 100 + min * -50, min - 20), ev("session.task_complete", { summary, success: true }, min)]);
+
+  await session(SID(1), "Numbat release checklist", [
+    ev("user.message", { content: "Get the numbat build ready" }, -40), ev("assistant.turn_start", {}, -39),
+    ev("user_input.requested", { requestId: "q1", question: "Ship the numbat build to the beta ring now?" }, -20),
+  ]);
+  await session(SID(2), "Wombat export", [
+    ev("user.message", { content: "Build the wombat exporter" }, -25), ev("assistant.turn_start", {}, -24), usage(48_000, -20),
+    ev("agenthub.todos", { rows: [["Read the spec", "done"], ["Write the exporter", "done"], ["Add tests", "in_progress"], ["Open the PR", "pending"], ["Update the docs", "pending"]].map(([title, status], i) => ({ id: `t${i}`, title, status })) }, -10),
+    ev("assistant.intent", { intent: "Adding tests" }, -5),
+  ]);
+  await session(SID(3), "Platypus migration", [ev("user.message", { content: "Start the platypus migration" }, -15), ev("assistant.turn_start", {}, -14), ev("assistant.intent", { intent: "Reading the old schema" }, -3)]);
+  await result(SID(4), "Quokka index rebuild", "Rebuild the quokka index", "Rebuilt the quokka index.\n\nAll four shards are green.", -60);
+  await result(SID(5), "Bilby report", "Draft the bilby report", "Drafted the bilby report.\n\nShould I send it to the team?", -50);
+  await result(SID(6), "Echidna notes", "Tidy the echidna notes", "Tidied the echidna notes and moved them to the wiki.", -45);
+  await result(SID(7), "Dingo backlog sweep", "Sweep the dingo backlog", "Closed 12 stale dingo issues and labelled 5.", -40);
+  await result(SID(8), "Kookaburra docs", "Fix the kookaburra docs", "Fixed the broken links in the kookaburra docs.", -35);
+  // Read: you replied to its result, and it went quiet.
+  await session(SID(9), "Potoroo cleanup", [
+    ev("user.message", { content: "Clean up the potoroo folder" }, -300), ev("assistant.turn_start", {}, -299), usage(9_000, -295),
+    ev("session.task_complete", { summary: "Cleaned up the potoroo folder.", success: true }, -290), ev("user.message", { content: "Thanks" }, -200),
+    ev("assistant.turn_start", {}, -199), ev("assistant.message", { content: "You're welcome." }, -199), ev("assistant.turn_end", {}, -199), ev("session.idle", {}, -199),
+  ]);
+  // Agents with long names, so the cards have to wrap them.
+  await call("PUT", "/api/curator/overlay", {
+    agents: [
+      { key: "fx-numbat", name: "Numbat release coordinator for the beta and stable rings", icon: "rocket", color: "purple", session_ids: [SID(1)], target_session_id: SID(1) },
+      { key: "fx-wombat", name: "Wombat exporter", icon: "code", color: "blue", session_ids: [SID(2), SID(3)], target_session_id: SID(2) },
+      { key: "fx-quokka", name: "Quokka index and search maintenance agent", icon: "search", color: "green", session_ids: [SID(4), SID(6), SID(9)], target_session_id: SID(4) },
+      { key: "fx-bilby", name: "Bilby reporter", icon: "chart", color: "orange", session_ids: [SID(5), SID(7), SID(8)], target_session_id: SID(5) },
+    ],
+  });
+  for (const text of ["Review the wombat exporter PR", "Prepare the numbat beta notes", "Reply to the bilby report"]) await call("POST", "/api/planner/priorities", { text });
+  return hub;
+}
+
+// ---------- Edge over the DevTools protocol ----------
+
+async function launchEdge(edge, profile) {
+  const proc = spawn(edge, ["--headless=new", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check",
+    "--disable-extensions", "--window-size=1440,900", "about:blank"], { stdio: "ignore" });
+  const portFile = path.join(profile, "DevToolsActivePort");
+  let port = 0;
+  for (let i = 0; i < 150 && !port; i++) {
+    await sleep(100);
+    try {
+      port = Number(fs.readFileSync(portFile, "utf8").split(/\r?\n/)[0]) || 0;
+    } catch {}
+  }
+  if (!port) throw new Error("Edge didn't open its DevTools port");
+  const page = (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).find((t) => t.type === "page");
+  const ws = new WebSocket(page.webSocketDebuggerUrl);
+  await new Promise((resolve, reject) => {
+    ws.onopen = resolve;
+    ws.onerror = reject;
+  });
+  let nextId = 0;
+  const pending = new Map();
+  ws.onmessage = (e) => {
+    const m = JSON.parse(e.data);
+    const p = m.id ? pending.get(m.id) : null;
+    if (!p) return;
+    pending.delete(m.id);
+    if (m.error) p.reject(new Error(m.error.message));
+    else p.resolve(m.result);
+  };
+  const send = (method, params = {}) => new Promise((resolve, reject) => {
+    const id = ++nextId;
+    pending.set(id, { resolve, reject });
+    ws.send(JSON.stringify({ id, method, params }));
+  });
+  const evaluate = async (fn, ...args) => {
+    const expression = typeof fn === "function" ? `(${fn.toString()})(...${JSON.stringify(args)})` : fn;
+    const r = await send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
+    if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text);
+    return r.result?.value;
+  };
+  const KEYS = { Tab: 9, Escape: 27, Enter: 13, k: 75 };
+  const press = async (key, { shift = false, ctrl = false } = {}) => {
+    const code = key.length === 1 ? `Key${key.toUpperCase()}` : key;
+    const base = { key, code, windowsVirtualKeyCode: KEYS[key], nativeVirtualKeyCode: KEYS[key], modifiers: (shift ? 8 : 0) | (ctrl ? 2 : 0) };
+    await send("Input.dispatchKeyEvent", key === "Enter" ? { type: "keyDown", text: "\r", ...base } : { type: "rawKeyDown", ...base });
+    await send("Input.dispatchKeyEvent", { type: "keyUp", ...base });
+    await sleep(60);
+  };
+  return {
+    send, evaluate, press,
+    close() {
+      try {
+        ws.close();
+      } catch {}
+      proc.kill();
+    },
+  };
+}
+
+// ---------- what each page is checked for (runs in the page) ----------
+
+function pageChecks(expect) {
+  const out = { sideways: [], smallText: [], unnamed: [], lowPills: [], cutNames: [], pipeline: [], lowText: [] };
+  const describe = (el) => `${el.tagName.toLowerCase()}${el.className && typeof el.className === "string" ? `.${el.className.trim().split(/\s+/).slice(0, 2).join(".")}` : ""}`;
+  const shown = (el) => {
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== "hidden";
+  };
+  const decorative = (el) => !!el.closest('[aria-hidden="true"]');
+  const rgba = (s) => {
+    const m = /rgba?\(([^)]+)\)/.exec(s || "");
+    if (!m) return null;
+    const [r, g, b, a = 1] = m[1].split(/[\s,/]+/).filter(Boolean).map(Number);
+    return [r, g, b, a];
+  };
+  const lum = ([r, g, b]) => {
+    const f = (c) => ((c /= 255) <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
+    return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+  };
+  const over = (top, under) => [0, 1, 2].map((i) => top[i] * top[3] + under[i] * (1 - top[3])).concat(1);
+  // The colour behind an element: its own background and its ancestors', blended down to the page.
+  const backdrop = (el) => {
+    const layers = [];
+    for (let e = el; e; e = e.parentElement) {
+      const cs = getComputedStyle(e);
+      if (Number(cs.opacity) < 1) return null;
+      const c = rgba(cs.backgroundColor);
+      if (c && c[3] > 0) {
+        layers.push(c);
+        if (c[3] >= 1) break;
+      }
+    }
+    let bg = [255, 255, 255, 1];
+    for (const c of layers.reverse()) bg = over(c, bg);
+    return bg;
+  };
+  const ratio = (el) => {
+    const fg = rgba(getComputedStyle(el).color);
+    const bg = backdrop(el);
+    if (!fg || !bg) return null;
+    const [a, b] = [lum(over(fg, bg)), lum(bg)].sort((x, y) => y - x);
+    return (a + 0.05) / (b + 0.05);
+  };
+
+  const doc = document.scrollingElement;
+  if (doc.scrollWidth > doc.clientWidth + 1) out.sideways.push(`the page is ${doc.scrollWidth}px wide in ${doc.clientWidth}px`);
+  const main = document.querySelector("main");
+  if (main && main.scrollWidth > main.clientWidth + 1) out.sideways.push(`main is ${main.scrollWidth}px wide in ${main.clientWidth}px`);
+
+  const walker = document.createTreeWalker(document.getElementById("app"), NodeFilter.SHOW_TEXT);
+  const seen = new Set();
+  for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+    const el = n.parentElement;
+    if (!n.nodeValue.trim() || !el || seen.has(el) || decorative(el) || !shown(el)) continue;
+    seen.add(el);
+    const cs = getComputedStyle(el);
+    if (parseFloat(cs.fontSize) < 11.95) out.smallText.push(`${describe(el)} at ${cs.fontSize}: “${n.nodeValue.trim().slice(0, 30)}”`);
+    const r = ratio(el);
+    const large = parseFloat(cs.fontSize) >= 24 || (parseFloat(cs.fontSize) >= 18.66 && Number(cs.fontWeight) >= 700);
+    if (r && r < (large ? 3 : 4.5) && !el.closest(":disabled, [aria-disabled='true'], .skip-link")) out.lowText.push(`${describe(el)} ${r.toFixed(2)}:1 “${n.nodeValue.trim().slice(0, 24)}”`);
+  }
+  for (const el of document.querySelectorAll("#app .pill, #app .badge")) {
+    if (!shown(el) || decorative(el)) continue;
+    const r = ratio(el);
+    if (r && r < 4.5) out.lowPills.push(`${describe(el)} “${el.textContent.trim().slice(0, 24)}” ${r.toFixed(2)}:1`);
+  }
+  for (const el of document.querySelectorAll("#app a[href], #app button, #app input, #app select, #app textarea, #app [role=button], #app [role=option]")) {
+    if (!shown(el) || decorative(el)) continue;
+    const labelled = el.getAttribute("aria-labelledby")?.split(/\s+/).map((id) => document.getElementById(id)?.textContent || "").join(" ");
+    const name = (el.getAttribute("aria-label") || labelled || (el.labels ? [...el.labels].map((l) => l.textContent).join(" ") : "") || el.textContent || el.getAttribute("title") || el.getAttribute("placeholder") || "").trim();
+    if (!name) out.unnamed.push(`${describe(el)}${el.type ? `[${el.type}]` : ""} in “${(el.closest(".card, .panel, section")?.querySelector("h2, h3, .flabel")?.textContent || "").trim().slice(0, 40)}”`);
+  }
+  for (const el of document.querySelectorAll("#app .rcard-name, #app .tc-agent-name, #app .acard-name, #app .hrow-name")) {
+    if (!shown(el)) continue;
+    if (el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1) out.cutNames.push(`“${el.textContent.trim().slice(0, 40)}”`);
+  }
+
+  const kanban = document.querySelector(".kanban");
+  const cols = [...document.querySelectorAll(".kcol")];
+  if (expect && kanban && cols.length) {
+    const k = kanban.getBoundingClientRect();
+    if (expect === "columns") {
+      if (kanban.scrollWidth > kanban.clientWidth + 1) out.pipeline.push(`the pipeline scrolls sideways (${kanban.scrollWidth} in ${kanban.clientWidth})`);
+      for (const c of cols) {
+        const r = c.getBoundingClientRect();
+        if (r.left < k.left - 1 || r.right > k.right + 1) out.pipeline.push(`${c.className} isn't whole`);
+      }
+      if (new Set(cols.map((c) => Math.round(c.getBoundingClientRect().left))).size !== cols.length) out.pipeline.push("the columns aren't side by side");
+    } else {
+      const lefts = new Set(cols.map((c) => Math.round(c.getBoundingClientRect().left)));
+      if (lefts.size !== 1) out.pipeline.push("the lanes aren't stacked");
+      const order = [...cols].sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top).map((c) => c.className.match(/k-(\w+)/)[1]);
+      if (order.join() !== "needs,review,working,queued,done") out.pipeline.push(`lanes in the order ${order.join(", ")}`);
+      for (const body of document.querySelectorAll(".kcol-body")) {
+        if (body.scrollHeight > body.clientHeight + 1) out.pipeline.push("a lane scrolls on its own");
+      }
+      const review = document.querySelector(".k-review");
+      const cards = [...review.querySelectorAll(".tcard")].filter(shown).length;
+      if (cards > 3) out.pipeline.push(`To review shows ${cards} cards before "Show more"`);
+      const more = review.querySelector(".kshow");
+      if (review.querySelectorAll(".tcard").length > 3 && (!more || !shown(more))) out.pipeline.push(`To review has no "Show N more"`);
+    }
+  }
+  return out;
+}
+
+// ---------- the run ----------
+
+async function main() {
+  const edge = findEdge();
+  if (!edge) {
+    console.log("check:ui skipped: Microsoft Edge isn't installed here (set EDGE_PATH to point at it).");
+    return 0;
+  }
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-ui-home-"));
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-ui-edge-"));
+  fs.mkdirSync(SHOTS, { recursive: true });
+  const failures = [];
+  const fail = (where, what) => failures.push(`${where}: ${what}`);
+  let hub = null;
+  let browser = null;
+  try {
+    hub = await fixtureHub(home);
+    browser = await launchEdge(edge, profile);
+    const { send, evaluate, press } = browser;
+    await send("Page.enable");
+    const size = (w, hgt) => send("Emulation.setDeviceMetricsOverride", { width: w, height: hgt, deviceScaleFactor: 1, mobile: false });
+    await size(1440, 900);
+    await send("Page.navigate", { url: hub.signInUrl() });
+    for (let i = 0; i < 60 && !(await evaluate("!!document.querySelector('main')").catch(() => false)); i++) await sleep(250);
+    // Team in its "All" scope, so every fixture card is on the board whatever the time of day.
+    await evaluate("localStorage.setItem('agenthub.scope', 'all'); localStorage.setItem('agenthub.teamView', 'roster'); location.reload(); true");
+    for (let i = 0; i < 60 && !(await evaluate("!!document.querySelector('main')").catch(() => false)); i++) await sleep(250);
+    const go = async (hash) => {
+      await evaluate(`location.hash = ${JSON.stringify(hash)}`);
+      await sleep(700);
+    };
+    const pages = [["today", "#/"], ["week", "#/week"], ["team", "#/team"], ["review", "#/review"], ["schedule", "#/schedule"], ["usage", "#/usage"],
+      ["settings", "#/settings"], ["home", "#/home"], ["agent", "#/agent/fx-quokka"]];
+    // Team in its two looks: the roster (the default), then the big cards.
+    for (const [w, hgt] of SIZES) {
+      await size(w, hgt);
+      for (const [name, hash] of pages) {
+        await go(hash);
+        const where = `${name} at ${w}×${hgt}`;
+        const expect = name === "team" ? (w >= 1280 ? "columns" : "stacked") : null;
+        const r = await evaluate(pageChecks, w === 1280 || w < 1000 ? expect : null);
+        for (const [key, label] of [["sideways", "sideways scroll"], ["smallText", "text under 12 px"], ["unnamed", "controls without a name"], ["lowPills", "pills under 4.5:1"],
+          ["cutNames", "agent names cut"], ["pipeline", "pipeline"], ["lowText", "text under 4.5:1"]]) {
+          if (r[key].length) fail(where, `${label}: ${[...new Set(r[key])].slice(0, 4).join("; ")}${r[key].length > 4 ? ` (+${r[key].length - 4} more)` : ""}`);
+        }
+        const { data } = await send("Page.captureScreenshot", { format: "png" });
+        fs.writeFileSync(path.join(SHOTS, `${name}-${w}x${hgt}.png`), Buffer.from(data, "base64"));
+      }
+      // P5: the big cards, behind Team's toggle.
+      await go("#/team");
+      await evaluate("[...document.querySelectorAll('.seg.view button')].find((b) => b.textContent.trim() === 'Big cards').click(), true");
+      await sleep(500);
+      const r = await evaluate(pageChecks, null);
+      for (const key of ["sideways", "smallText", "unnamed", "lowPills", "cutNames", "lowText"]) {
+        if (r[key].length) fail(`team big cards at ${w}×${hgt}`, `${key}: ${[...new Set(r[key])].slice(0, 4).join("; ")}`);
+      }
+      const { data } = await send("Page.captureScreenshot", { format: "png" });
+      fs.writeFileSync(path.join(SHOTS, `team-cards-${w}x${hgt}.png`), Buffer.from(data, "base64"));
+      await evaluate("[...document.querySelectorAll('.seg.view button')].find((b) => b.textContent.trim() === 'Roster').click(), true");
+      await sleep(300);
+    }
+
+    // Keyboard: skip link, palette, a dialog and the bell.
+    await size(1440, 900);
+    await go("#/team");
+    const focused = (sel) => evaluate(`!!document.activeElement?.closest(${JSON.stringify(sel)})`);
+    const focusName = () => evaluate("document.activeElement === document.body ? 'body' : (document.activeElement.getAttribute('data-key') || document.activeElement.textContent.trim().slice(0, 30))");
+    await evaluate("document.activeElement?.blur(), true");
+    await press("Tab");
+    if (!(await focused(".skip-link"))) fail("keyboard", `the first Tab stop isn't "Skip to content" (it's ${await focusName()})`);
+    await press("Enter");
+    if (!(await evaluate("document.activeElement?.id === 'main'"))) fail("keyboard", `"Skip to content" doesn't lead to the page (focus is on ${await focusName()})`);
+
+    const trapped = async (label, opener, inside, layer) => {
+      await evaluate(`(() => { const b = document.querySelector(${JSON.stringify(opener)}); b.focus(); b.click(); return true; })()`);
+      await sleep(400);
+      if (!(await focused(inside))) return fail("keyboard", `${label} doesn't take focus (it's on ${await focusName()})`);
+      for (let i = 0; i < 8; i++) {
+        await press("Tab", { shift: i % 3 === 2 });
+        if (!(await focused(layer))) return fail("keyboard", `Tab leaves ${label} (focus went to ${await focusName()})`);
+      }
+      await press("Escape");
+      await sleep(200);
+      if (!(await evaluate(`document.activeElement === document.querySelector(${JSON.stringify(opener)})`))) fail("keyboard", `closing ${label} doesn't give focus back (it's on ${await focusName()})`);
+    };
+    await trapped("the palette", '[data-key="ask"]', ".pal", ".pal-overlay");
+    await trapped("the New task dialog", ".pipeline .panel-head .btn.primary", ".modal", ".overlay");
+    await trapped("the bell", '[data-key="bell"]', ".pop", ".layer");
+    if (!(await evaluate("document.querySelector('[data-key=\"bell\"]').getAttribute('aria-expanded') === 'false'"))) fail("keyboard", "the bell doesn't say it's closed (aria-expanded)");
+    const askName = await evaluate("document.querySelector('[data-key=\"ask\"]').getAttribute('aria-label') || ''");
+    if (!/Ask .+ anything .+K/.test(askName)) fail("names", `the Ask button's name is “${askName}”`);
+
+    // Ask Atlas over a dialog: closing it gives focus back inside the dialog.
+    await evaluate("(() => { const b = document.querySelector('.pipeline .panel-head .btn.primary'); b.focus(); b.click(); return true; })()");
+    await sleep(300);
+    await evaluate("document.querySelector('.modal textarea').focus(), true");
+    await press("k", { ctrl: true });
+    await sleep(300);
+    if (!(await focused(".pal"))) fail("keyboard", "Ask Atlas doesn't open over a dialog");
+    await press("Escape");
+    await sleep(200);
+    if (!(await evaluate("document.activeElement === document.querySelector('.modal textarea')"))) fail("keyboard", `closing Ask Atlas over a dialog loses focus (it's on ${await focusName()})`);
+    await press("Escape");
+    await sleep(200);
+
+    // The side panel: Tab reaches the lanes in the order they're shown, Needs you first, and "Show N more" keeps focus.
+    await size(560, 800);
+    await go("#/team");
+    await evaluate("document.querySelector('.pipeline .panel-head .btn.primary').focus(), true");
+    await press("Tab");
+    const lane = await evaluate("document.activeElement?.closest('.kcol')?.className || document.activeElement?.className || ''");
+    if (!/k-needs/.test(lane)) fail("keyboard", `in the side panel, Tab after New task goes to “${lane}”, not Needs you`);
+    await evaluate("document.querySelector('.k-review .kshow').focus(), true");
+    await press("Enter");
+    await sleep(300);
+    if (!(await evaluate("!!document.activeElement?.matches('.k-review .kshow')"))) fail("keyboard", `"Show N more" loses focus (it's on ${await focusName()})`);
+  } finally {
+    browser?.close();
+    await hub?.close?.();
+    await sleep(500);
+    for (const dir of [home, profile]) {
+      try {
+        fs.rmSync(dir, { recursive: true, force: true });
+      } catch {}
+    }
+  }
+  console.log(`check:ui: ${SIZES.length} sizes, screenshots in ${path.relative(root, SHOTS)}`);
+  if (!failures.length) {
+    console.log("check:ui passed");
+    return 0;
+  }
+  console.log(`check:ui found ${failures.length} problem${failures.length === 1 ? "" : "s"}:`);
+  for (const f of failures) console.log(`  - ${f}`);
+  return 1;
+}
+
+process.exitCode = await main();

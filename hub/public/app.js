@@ -238,10 +238,19 @@
   function bar(pct, tone) {
     return h("div", { class: "bar" }, h("i", { class: `bar-fill t-${tone}`, style: { width: `${clampPct(pct)}%` } }));
   }
+  // P4: progress is a todo list's steps, said in words ("3 of 5 steps"); a bar only ever sits beside those words.
+  const stepsText = (todo) => (todo?.total ? `${todo.done} of ${todo.total} steps` : null);
+  function stepsBar(todo, tone = "blue") {
+    if (!todo?.total) return null;
+    const text = stepsText(todo);
+    return h("div", { class: "steps-line", title: todo.current ? `Now: ${todo.current}` : null },
+      h("span", { class: "steps-text" }, text),
+      h("div", { class: "bar", role: "progressbar", "aria-label": text, "aria-valuemin": "0", "aria-valuemax": String(todo.total), "aria-valuenow": String(todo.done) },
+        h("i", { class: `bar-fill t-${tone}`, style: { width: `${clampPct((todo.done / todo.total) * 100)}%` } })));
+  }
   function avatar(agent, size = "md") {
     return h("span", { class: `av av-${size} c-${agent?.color || "slate"}`, title: size === "xs" ? agent?.name : null }, icon(agent?.icon || "sparkle"));
   }
-  const agentChip = (a) => h("span", { class: "achip" }, avatar(a, "xs"), h("span", { class: "achip-name" }, a?.name || "Unknown agent"));
   const stat = (n, label) => h("div", { class: "stat" }, h("div", { class: "stat-n" }, n), h("div", { class: "stat-l" }, label));
   const onEnter = (fn) => (e) => {
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
@@ -351,6 +360,25 @@
   }
   // A small link to the hub's own page, inside a card or row whose click opens Copilot.
   const detailsLink = (href) => h("a", { class: "details-link", href, title: "Open its page in the hub", onclick: (e) => e.stopPropagation() }, "Details");
+
+  // 5. The agent row (UX-6): a row about an agent opens it in Copilot, where you act (Enter too); its Details link opens
+  //    the hub's page. With no session to open (an automation whose session is gone), the row isn't a link: it shows
+  //    what it knows (its error, inline) and Details.
+  function agentRowProps(a, cls, sessionId = null, key = null) {
+    const sid = sessionId || (a ? agentSession(a) : null);
+    if (!sid || !SESSION_UUID.test(sid)) return { class: cls, "data-key": key };
+    const open = (e) => openSession(e, sid, a ? agentHref(a.key) : null);
+    return {
+      class: `${cls} clickable`,
+      role: "button",
+      tabindex: "0",
+      "data-key": key,
+      "data-session": sid,
+      title: `Open ${a?.name || "it"} in Copilot`,
+      onclick: open,
+      onkeydown: (e) => e.target === e.currentTarget && onEnter(open)(e),
+    };
+  }
   function emptyCard(title, text, ...actions) {
     return h("section", { class: "card empty-card" }, h("h2", { class: "col-title" }, title), text ? h("p", { class: "muted" }, text) : null,
       actions.length ? h("div", { class: "row gap" }, actions) : null);
@@ -499,6 +527,10 @@
     route: parseRoute(),
     agent: "all", // pipeline agent filter
     scope: SCOPES.some((x) => x.id === localStorage.getItem("agenthub.scope")) ? localStorage.getItem("agenthub.scope") : "today",
+    // P5: Team shows a roster of small cards, or the big cards (remembered).
+    teamView: localStorage.getItem("agenthub.teamView") === "cards" ? "cards" : "roster",
+    // D10: the stacked pipeline's lanes opened past their first three cards.
+    openLanes: new Set(),
     rtab: "all", // review tab
     picked: new Map(), // agent key -> selected task id
     expanded: new Set(),
@@ -775,11 +807,20 @@
       console.error(err);
       page = emptyCard("This page hit a snag", String(err?.message || err));
     }
-    const main = h("main", { class: `main page-${ui.route.page}`, "data-scroll": `main:${pageKey}` }, page);
+    const main = h("main", { class: `main page-${ui.route.page}`, id: "main", tabindex: "-1", "data-scroll": `main:${pageKey}` }, page);
     // The one-page home has no rail: everything it offers is on the page, and a button leads back.
     const home = ui.route.page === "home";
+    // A11Y-6: "Skip to content" is the first Tab stop on every page.
+    const skip = h("a", {
+      class: "skip-link",
+      href: "#",
+      onclick: (e) => {
+        e.preventDefault();
+        document.getElementById("main")?.focus();
+      },
+    }, "Skip to content");
     const frame = h("div", { class: `frame${home ? " home-frame" : ""}${conn.online === false ? " is-offline" : ""}` },
-      home ? null : rail(), h("div", { class: "content" }, home ? homeHeader() : header(), banners(), main));
+      skip, home ? null : rail(), h("div", { class: "content" }, home ? homeHeader() : header(), banners(), main));
     const needs = S.model.counts.needs;
     document.title = needs ? `(${needs}) Agent Hub` : "Agent Hub";
     // A push that changes nothing on this page leaves the page alone, so focus, selection and the reading position stay.
@@ -994,10 +1035,12 @@
       "aria-label": title,
       "aria-current": on ? "page" : null,
     }, icon(ic), h("span", { class: "rail-label", "aria-hidden": "true" }, label), extra);
-    return h("nav", { class: "rail" },
-      h("a", { class: "logo", href: "#/", title: "Agent Hub" }, icon("logo")),
+    return h("nav", { class: "rail", "aria-label": "Pages" },
+      h("a", { class: "logo", href: "#/", title: "Agent Hub", "aria-label": "Agent Hub: Today" }, icon("logo")),
       h("div", { class: "rail-items" },
-        item("today", "sun", "Today", todayDot, "#/", page === "today"),
+        // A11Y-7: Today's dot is said, not only shown.
+        item("today", "sun", "Today", todayDot, "#/", page === "today",
+          todayDot ? `Today: ${P.counts.needs ? "an agent on your list needs you" : "needs your attention"}` : "Today"),
         item("week", "target", "Week", null, "#/week", page === "week", "Weekly review"),
         item("team", "grid", "Team", null, "#/team", page === "overview" || page === "agent", "Your AI team"),
         item("review", "review", "Review", badge, "#/review", page === "review", `Review queue: ${both}`),
@@ -1011,13 +1054,13 @@
   function titles() {
     const visible = scopeNow().agents.size;
     const home = h("a", { href: "#/" }, "Agent Hub");
-    const sep = h("span", { class: "sep" }, "›");
+    const sep = h("span", { class: "sep", "aria-hidden": "true" }, "›");
     switch (ui.route.page) {
       case "today": return [[home, sep, h("span", {}, S.planner ? longDate(S.planner.date) : "Today")], greeting()];
-      case "week": return [[home, sep, h("a", { href: "#/" }, "Today"), h("span", { class: "sep" }, "›"), h("span", {}, "Week")], "Weekly review"];
+      case "week": return [[home, sep, h("a", { href: "#/" }, "Today"), h("span", { class: "sep", "aria-hidden": "true" }, "›"), h("span", {}, "Week")], "Weekly review"];
       case "agent": {
         const a = D.agents.get(ui.route.key);
-        return [[home, sep, h("a", { href: "#/team" }, "Team"), h("span", { class: "sep" }, "›"),
+        return [[home, sep, h("a", { href: "#/team" }, "Team"), h("span", { class: "sep", "aria-hidden": "true" }, "›"),
           h("span", {}, a ? (a.kind === "project" ? "Project" : a.kind === "automation" ? "Automation" : a.kind === "workflow" ? "Workflow" : "Agent") : "Agent")], a?.name || "Agent"];
       }
       case "review": return [[home, sep, h("span", {}, "Review")], "Review queue"];
@@ -1034,14 +1077,23 @@
     // The bell's dot means only what waits on you. Results to review and nudges are listed inside, quietly.
     const label = needs ? needsText(needs) : "Nothing needs you";
     const f = freshness();
+    const askName = `Ask ${orchName()} anything (${IS_MAC ? "⌘K" : "Ctrl+K"})`;
     return h("header", { class: "head" },
       h("div", { class: "head-l" }, h("div", { class: "crumbs" }, crumbs), h("h1", { class: "title" }, title)),
       h("div", { class: "head-r" },
         h("span", { class: `fresh${f.stale ? " stale" : ""}`, id: "fresh", title: f.title }, f.text),
-        h("button", { class: "ask", "data-key": "ask", onclick: () => openPalette() }, icon("sparkle", "spark"),
-          h("span", { class: "ask-text" }, `Ask ${orchName()} anything…`), h("kbd", {}, IS_MAC ? "⌘K" : "Ctrl K")),
-        h("button", { class: "icon-btn bell", "data-key": "bell", title: `${label} · ${review} to review`, "aria-label": `${label}. ${review} to review.`, onclick: toggleBell },
-          icon("bell"), needs ? h("i", { class: "bell-dot" }) : null)));
+        // A11Y-5: named even when the panel is too narrow for its words.
+        h("button", { class: "ask", "data-key": "ask", "aria-label": askName, title: askName, "aria-keyshortcuts": IS_MAC ? "Meta+K" : "Control+K", "aria-haspopup": "dialog", onclick: () => openPalette() },
+          icon("sparkle", "spark"), h("span", { class: "ask-text", "aria-hidden": "true" }, `Ask ${orchName()} anything…`), h("kbd", { "aria-hidden": "true" }, IS_MAC ? "⌘K" : "Ctrl K")),
+        h("button", {
+          class: "icon-btn bell",
+          "data-key": "bell",
+          title: `${label} · ${review} to review`,
+          "aria-label": `${label}. ${review} to review.`,
+          "aria-haspopup": "dialog",
+          "aria-expanded": bell.close ? "true" : "false",
+          onclick: toggleBell,
+        }, icon("bell"), needs ? h("i", { class: "bell-dot" }) : null)));
   }
 
   function banners() {
@@ -1085,12 +1137,21 @@
     const sc = scopeNow();
     const scope = SCOPES.find((x) => x.id === ui.scope) || SCOPES[0];
     const agents = S.model.agents.filter((a) => sc.agents.has(a.key));
+    // P5: every agent as a small card by default; the big cards sit behind the toggle, which is remembered.
+    const roster = ui.teamView !== "cards";
     return h("div", { class: "overview" },
       scopeBar(sc),
       agents.length
-        ? h("div", { class: "strip", "data-scroll": "strip" }, agents.map(agentCard))
+        ? roster ? h("div", { class: "roster", role: "list", "aria-label": "Your agents" }, agents.map(rosterCard))
+          : h("div", { class: "strip", "data-scroll": "strip" }, agents.map(agentCard))
         : emptyCard(scope.empty[0], scope.empty[1], ...(ui.scope === "all" ? [] : [h("button", { class: "btn soft", onclick: () => setScope("all") }, "Show all")])),
       pipeline(agents, sc, scope));
+  }
+
+  function setTeamView(view) {
+    ui.teamView = view;
+    localStorage.setItem("agenthub.teamView", view);
+    rerender();
   }
 
   function scopeBar(sc) {
@@ -1105,26 +1166,60 @@
       h("div", { class: "grow" }),
       // Needs-you items stay one click away even when the scope leaves them out.
       sc.moreNeeds ? h("a", { class: "more-needs", href: "#/review", title: "Open the review queue" }, h("i", { class: "pdot t-purple" }),
-        `${sc.moreNeeds} more need${sc.moreNeeds === 1 ? "s" : ""} you`, icon("forward")) : null);
+        `${sc.moreNeeds} more need${sc.moreNeeds === 1 ? "s" : ""} you`, icon("forward")) : null,
+      h("div", { class: "seg view", role: "group", "aria-label": "How agents are shown" }, [["roster", "Roster", "Every agent as a small card"], ["cards", "Big cards", "Bigger cards with what each is doing"]]
+        .map(([id, label, title]) => h("button", { class: ui.teamView === id ? "on" : null, "aria-pressed": ui.teamView === id ? "true" : "false", title, onclick: () => setTeamView(id) }, label))));
+  }
+
+  // What a sessionless automation can't open in Copilot shows instead: its schedule's last error, inline.
+  function agentError(a) {
+    const s = (a?.schedules || []).find((x) => x.blocked || x.failing);
+    if (!s) return null;
+    return `${s.blocked ? "Blocked" : "Last run failed"}${s.latestRun?.error ? `: ${oneLine(s.latestRun.error, 140)}` : ""}`;
+  }
+
+  // P5: the roster's small white card: the agent, its status and what it's doing. A click opens it in Copilot.
+  function rosterCard(a) {
+    const session = agentSession(a);
+    const open = (e) => openAgent(e, a);
+    const error = session ? null : agentError(a);
+    const line = error || (a.todo ? `${stepsText(a.todo)} · ${a.nowLine || ""}` : a.nowLine);
+    return h("div", {
+      class: `rcard${a.flagged ? " flagged" : ""}`,
+      role: "listitem",
+      "data-key": `roster:${a.key}`,
+      "data-session": session,
+    },
+    h("button", {
+      class: "rcard-open",
+      title: session ? `Open ${a.name} in Copilot` : `Open ${a.name}'s page`,
+      "aria-label": `${a.name}, ${STATUS_LABEL[a.status] || a.status}${session ? "" : ". Opens its page"}`,
+      onclick: open,
+    }),
+    h("div", { class: "rcard-top" }, avatar(a, "sm"), h("span", { class: "rcard-name" }, a.name)),
+    h("div", { class: "rcard-meta" }, statusPill(a.status), detailsLink(agentHref(a.key))),
+    line ? h("div", { class: `rcard-line${error ? " t-red" : ""}`, title: a.nowDetail || line }, error ? icon("alert") : null, line) : null);
   }
 
   function agentCard(a) {
     const open = (e) => openAgent(e, a);
+    const session = agentSession(a);
+    const error = session ? null : agentError(a);
     return h("div", {
       class: `card acard${a.flagged ? " flagged" : ""}`,
       role: "button",
       tabindex: "0",
       "data-key": `agent:${a.key}`,
-      "data-session": agentSession(a),
-      title: `Open ${a.name} in Copilot`,
+      "data-session": session,
+      title: session ? `Open ${a.name} in Copilot` : `Open ${a.name}'s page`,
       onclick: open,
       onkeydown: (e) => e.target === e.currentTarget && onEnter(open)(e),
     },
       h("div", { class: "acard-top" }, avatar(a), h("div", { class: "acard-tr" }, flagAgent(a), statusPill(a.status))),
       h("div", { class: "acard-name" }, a.name),
-      h("div", { class: "acard-now", title: a.nowDetail || null }, a.nowLine),
-      h("div", { class: "acard-foot" }, h("span", {}, `${plural(a.tasksToday, "task")} today`), detailsLink(agentHref(a.key)), h("b", {}, `${a.progressPct ?? 0}%`)),
-      bar(a.progressPct ?? 0, TONE[a.status]));
+      h("div", { class: `acard-now${error ? " t-red" : ""}`, title: a.nowDetail || error || null }, error || a.nowLine),
+      h("div", { class: "acard-foot" }, h("span", {}, `${plural(a.tasksToday, "task")} today`), detailsLink(agentHref(a.key))),
+      stepsBar(a.todo, TONE[a.status] || "blue"));
   }
 
   function pipeline(agents, sc, scope) {
@@ -1166,17 +1261,30 @@
       h("div", { class: "kanban" }, COLUMNS.map((c) => column(c, by[c.id], c.id === "review" ? elsewhere : []))));
   }
 
+  // D10: under 1,050 px the lanes stack by urgency (see style.css), each showing its first three cards and "Show N more".
+  const LANE_CARDS = 3;
+  const LANE_ICON = { queued: "clock", working: "bolt", review: "checks", needs: "help", done: "check" };
+  function toggleLane(id) {
+    if (ui.openLanes.has(id)) ui.openLanes.delete(id);
+    else ui.openLanes.add(id);
+    rerender();
+  }
+
   function column(col, list, elsewhere = []) {
     const shown = list.slice(0, 40);
     // Needs you counts requests (a card can hold more than one), like every other page; the rest count cards.
     const n = col.id === "needs" ? list.reduce((x, t) => x + (t.needs?.length || 0), 0) : list.length + elsewhere.length;
     const where = elsewhere.length ? h("a", { class: "kmore", href: "#/review", title: "Open them in the review queue" },
       `+${plural(elsewhere.length, "result")} on ${elsewhere.length === 1 ? "a card" : "cards"} in another column`) : null;
-    return h("div", { class: `kcol k-${col.id}` },
-      h("div", { class: "kcol-head" }, h("i", { class: `pdot t-${col.tone}` }), h("span", {}, col.label), h("span", { class: "kcount" }, n)),
+    const open = ui.openLanes.has(col.id);
+    const hidden = Math.max(0, shown.length - LANE_CARDS);
+    return h("section", { class: `kcol k-${col.id}${open ? " open" : ""}`, "aria-label": `${col.label}: ${n}` },
+      h("h3", { class: "kcol-head" }, h("i", { class: `pdot t-${col.tone}` }), h("span", {}, col.label), h("span", { class: "kcount" }, n)),
       h("div", { class: "kcol-body", "data-scroll": `col:${col.id}` },
-        shown.length ? shown.map(taskCard) : elsewhere.length ? null : h("div", { class: "kempty" }, col.empty),
-        list.length > shown.length ? h("div", { class: "kempty" }, `+${list.length - shown.length} more`) : null,
+        shown.length ? shown.map(taskCard) : elsewhere.length ? null : infoLine(col.empty, { ic: LANE_ICON[col.id] || "checks", tone: "grey", cls: "kempty" }),
+        list.length > shown.length ? h("div", { class: "kmore kcap" }, `+${list.length - shown.length} more`) : null,
+        hidden ? h("button", { class: "kshow", "data-key": `lane:${col.id}`, "aria-expanded": open ? "true" : "false", onclick: () => toggleLane(col.id) },
+          open ? "Show fewer" : `Show ${hidden} more`, icon(open ? "arrowUp" : "arrowDown")) : null,
         where));
   }
 
@@ -1187,7 +1295,7 @@
     const stopped = need ? need.stopped ?? t.stopped : t.stopped;
     let right;
     if (t.column === "queued") right = t.startsAt ? `Starts ${timeLabel(t.startsAt)}` : "Requested";
-    else if (t.column === "working") right = t.progressPct != null ? h("b", {}, `${t.progressPct}%`) : null;
+    else if (t.column === "working") right = t.startedAt ? h("span", { title: `Started ${timeLabel(t.startedAt)}` }, `Started ${ago(t.startedAt)}`) : null;
     else if (t.column === "review") right = h("span", { title: `To review since ${timeLabel(t.readyAt)}` }, agoText(t.readyAt));
     else if (t.column === "needs") right = stopped ? h("span", { class: "tc-stopped", title: "Its session isn't running any more" }, icon("stop"), `Not running · ${ago(need?.since)}`)
       : `${NEED_LABEL[need?.kind] || "Needs you"}${t.needs.length > 1 ? ` +${t.needs.length - 1}` : ""} · ${ago(need?.since)}`;
@@ -1197,11 +1305,12 @@
     const ask = t.column === "review" ? t.result?.ask : null;
     const line = project && t.column !== "review" ? t.oneLiner : t.column === "needs" ? need?.text : t.column === "working" || t.column === "queued" ? t.oneLiner
       : t.column === "review" ? (ask ? `“${ask.text}”` : t.result?.line || t.oneLiner) : null;
-    // A Project's card names the sub-session it's about, where other cards name their agent.
-    const meta = project
-      ? h("span", { class: "achip", title: t.focus?.title || a?.name }, avatar(a, "xs"),
-        h("span", { class: "achip-name" }, need?.via || (t.sessions?.total ? `${plural(t.sessions.total, "sub-session")}${t.sessions.working > 1 ? ` · ${t.sessions.working} working` : ""}` : "Project")))
-      : agentChip(a);
+    // UX-5: the agent gets its own line, whole and wrapping, never cut; a Project's card names the sub-session it's
+    // about. A card whose title already names its agent skips the line.
+    const who = project
+      ? need?.via || (t.sessions?.total ? `${plural(t.sessions.total, "sub-session")}${t.sessions.working > 1 ? ` · ${t.sessions.working} working` : ""}` : "Project")
+      : a?.name || "Unknown agent";
+    const namesAgent = !project && a?.name && String(t.title || "").toLowerCase().includes(a.name.toLowerCase());
     return h("div", {
       class: `tcard tc-${t.column}${t.flagged ? " flagged" : ""}`,
       role: "button",
@@ -1215,9 +1324,10 @@
     },
     // Queued runs and requests are replaced when they start, so only their agent can carry a flag.
     h("div", { class: "tc-head" }, h("div", { class: "tc-title" }, t.title), t.kind === "scheduled" || t.kind === "request" ? null : flagTask(t.id, t.flagged, t.title)),
+    namesAgent ? null : h("div", { class: "tc-agent", title: project ? t.focus?.title || a?.name : null }, avatar(a, "xs"), h("span", { class: "tc-agent-name" }, who)),
     line ? h("div", { class: `tc-line${ask ? " tc-ask" : ""}` }, ask ? [h("span", { class: "pill t-orange pill-outline tc-ask-pill" }, "Asks you"), " ", line] : line) : null,
-    h("div", { class: "tc-meta" }, meta, h("span", { class: "tc-right" }, right, detailsLink(hubTaskHref(t)))),
-    t.column === "working" && t.progressPct != null ? bar(t.progressPct, "blue") : null,
+    t.column === "working" ? stepsBar(t.todo, "blue") : null,
+    h("div", { class: "tc-meta" }, h("span", { class: "tc-right" }, right), detailsLink(hubTaskHref(t))),
     (t.column === "review" || t.column === "done") && t.result?.prs?.length ? h("div", { class: "tc-prs" }, t.result.prs.slice(0, 3).map(prLink)) : null,
     t.column === "needs" && need ? needButtons(t, need) : null);
   }
@@ -1291,14 +1401,15 @@
       a.note ? noteCard(a) : null,
       h("div", { class: "grow" }),
       h("div", { class: "prof-actions" },
+        // UX-6: the labelled black way into Copilot comes first.
+        openInCopilot(a.targetSessionId || t?.sessionId || a.sessionIds[0], "btn primary", "Open in Copilot"),
         h("button", {
           class: "btn soft",
           disabled: !sessionWorking(a.targetSessionId),
           title: sessionWorking(a.targetSessionId) ? "Stop its current turn" : "It isn't running a turn, so there's nothing to stop",
           onclick: (e) => stopSession(a.targetSessionId, a.name, e.currentTarget),
         }, icon("stop"), "Stop"),
-        h("button", { class: "btn ghost", onclick: () => openEdit(a) }, icon("edit"), "Edit"),
-        openInCopilot(a.targetSessionId || t?.sessionId || a.sessionIds[0], "btn ghost", "Open in Copilot")));
+        h("button", { class: "btn ghost", onclick: () => openEdit(a) }, icon("edit"), "Edit")));
   }
 
   function limitRows(a) {
@@ -1404,7 +1515,7 @@
       : t.column === "review" ? `Ready ${agoText(t.readyAt)}`
       : t.column === "needs" ? `Waiting on you since ${timeLabel(t.needs[0]?.since)}`
       : t.doneAt ? `Done ${timeLabel(t.doneAt)}` : "";
-    const top = t.todo ? pill(TONE[t.column] || "grey", `${t.todo.done} of ${t.todo.total} done`) : statusPill(t.column);
+    const top = statusPill(t.column);
     const result = d?.result;
     const showResult = !!result && (t.column === "review" || t.column === "done");
     // Skip the latest message only when the result card above already shows that same message.
@@ -1412,7 +1523,7 @@
     return box(
       switcher,
       taskHead(t, sub, top),
-      t.todo ? bar((t.todo.done / t.todo.total) * 100, TONE[t.column] || "blue") : null,
+      stepsBar(t.todo, TONE[t.column] || "blue"),
       h("div", { class: "task-scroll", "data-scroll": `task:${t.id}` },
         t.needs.map((n) => h("div", { class: "callout t-purple" }, icon(n.kind === "plan" ? "list" : n.kind === "permission" ? "shield" : "help"),
           h("div", { class: "grow" }, h("b", {}, `${NEED_LABEL[n.kind] || "Needs you"}: `), cut(n.text, 400)),
@@ -1672,7 +1783,7 @@
     const a = D.agents.get(i.agentKey);
     const type = i.ask ? "Asks you" : TYPE_LABEL[i.type] || i.type;
     const line = isBlocking(i) ? null : itemLine(i);
-    return h("a", { class: `rq-item${sel?.id === i.id ? " on" : ""}${isBlocking(i) ? " blocking" : ""}${i.ask ? " asks" : ""}`, href: reviewHref(i.id), "data-key": `rq:${i.id}`, "data-session": i.sessionId || null, title: "Open in Copilot", onclick: (e) => openSession(e, i.sessionId, reviewHref(i.id)) },
+    return h("a", { class: `rq-item${sel?.id === i.id ? " on" : ""}${isBlocking(i) ? " blocking" : ""}${i.ask ? " is-ask" : ""}`, href: reviewHref(i.id), "data-key": `rq:${i.id}`, "data-session": i.sessionId || null, title: "Open in Copilot", onclick: (e) => openSession(e, i.sessionId, reviewHref(i.id)) },
       avatar(a, "sm"),
       h("div", { class: "rq-body" },
         h("div", { class: "rq-title" }, i.flagged ? icon("flag", "rq-flag") : null, i.title),
@@ -1737,8 +1848,9 @@
       itemPill(i),
       // Flags the pipeline card this item belongs to (a Project's card for its sub-sessions).
       flagTask(i.cardId || i.taskId, i.flagged, D.tasks.get(i.cardId)?.title || i.title, "round-btn flag-round"),
-      h("a", { class: "round-btn", href: agentHref(i.agentKey, i.taskId), title: "Open the task on its agent page", "aria-label": "Open task" }, icon("forward")),
-      openInCopilot(i.sessionId, "round-btn", null));
+      // UX-6: the labelled way into Copilot first; Details opens the task on its agent page.
+      openInCopilot(i.sessionId, "btn sm primary", "Open in Copilot"),
+      h("a", { class: "btn sm ghost", href: agentHref(i.agentKey, i.taskId), title: "Open the task on its agent page" }, "Details"));
     let parts;
     if (i.type === "question" && (need?.kind || pending?.kind) === "elicitation") parts = formDetail(i, pending, a);
     else if (i.type === "question") parts = questionDetail(i, pending, a);
@@ -2072,18 +2184,17 @@
     const a = s.agentKey ? D.agents.get(s.agentKey) : null;
     const lastRun = s.latestRun?.sessionId && (s.failing || s.blocked) ? s.latestRun.sessionId : null;
     const pillFor = s.blocked ? pill("purple", "Blocked") : s.failing ? pill("red", "Failing") : pill("orange", "Overdue");
-    return h("div", { class: "srow od" },
+    return h("div", agentRowProps(a, "srow od", s.kind === "automation" && !s.sessionState ? s.sessionId : null, `od:${s.id}`),
       a ? avatar(a, "sm") : h("span", { class: "av av-sm c-slate" }, icon(s.kind === "workflow" ? "repeat" : "clock")),
       h("div", { class: "srow-body" },
-        h("div", { class: "srow-title" }, a ? h("a", { href: agentHref(a.key) }, s.name) : s.name, scheduleTags(s)),
+        h("div", { class: "srow-title" }, s.name, scheduleTags(s), a ? detailsLink(agentHref(a.key)) : null),
         cadence(s),
         h("div", { class: "srow-runs" }, lastRunsFull(s)),
         healthLine(s),
         s.wakesAtlas ? wakeLine(S.atlas?.wake?.last) : null),
       s.overdue ? h("div", { class: "srow-when" }, h("div", { class: "od-late" }, `Overdue ${spanText(Date.now() - ms(s.nextRunAt))}`), h("div", { class: "sub" }, `Was due ${timeLabel(s.nextRunAt)}`))
         : h("div", { class: "srow-when" }, h("div", {}, s.nextRunAt ? timeLabel(s.nextRunAt) : "–"), h("div", { class: "sub" }, s.nextRunAt ? "Next run" : "Manual")),
-      lastRun ? openInCopilot(lastRun, "btn sm soft", "Open last run")
-        : s.kind === "automation" ? openInCopilot(s.sessionId, "btn sm soft", "Open in Copilot") : pillFor);
+      lastRun ? openInCopilot(lastRun, "btn sm soft", "Open last run") : pillFor);
   }
 
   function schedRow(s) {
@@ -2092,9 +2203,9 @@
       : s.blocked ? pill("purple", "Blocked") : s.failing ? pill("red", "Failing")
       : s.overdue ? pill("orange", "Overdue") : s.nextRunAt ? pill("blue", "Scheduled") : pill("grey", "Manual");
     const when = s.nextRunAt && !s.sessionState ? (s.overdue ? `Was due ${timeLabel(s.nextRunAt)}` : timeLabel(s.nextRunAt)) : "–";
-    return h(a ? "a" : "div", { class: "srow", href: a ? agentHref(a.key) : null },
+    return h("div", agentRowProps(a, "srow", s.kind === "automation" && !s.sessionState ? s.sessionId : null, `sched:${s.id}`),
       a ? avatar(a, "sm") : h("span", { class: "av av-sm c-slate" }, icon(s.kind === "workflow" ? "repeat" : "clock")),
-      h("div", { class: "srow-body" }, h("div", { class: "srow-title" }, s.name, scheduleTags(s)), cadence(s), healthLine(s),
+      h("div", { class: "srow-body" }, h("div", { class: "srow-title" }, s.name, scheduleTags(s), a ? detailsLink(agentHref(a.key)) : null), cadence(s), healthLine(s),
         s.wakesAtlas ? wakeLine(S.atlas?.wake?.last) : null),
       h("div", { class: "srow-when" }, h("div", {}, when), h("div", { class: "sub" }, lastRunShort(s))),
       status);
@@ -2115,13 +2226,13 @@
           h("div", { class: "sub" }, "Input plus output tokens from each session's usage records, last 7 days"))),
         u.agents.length ? h("div", { class: "usage" },
           h("div", { class: "urow uhead" }, h("span", {}, "Agent"), u.days.map((d) => h("span", { class: "uday" }, dayLabel(d))), h("span", { class: "utotal" }, "Total")),
-          u.agents.map((a) => h("a", { class: "urow", href: agentHref(a.key) },
-            h("span", { class: "uname" }, avatar(a, "xs"), h("span", {}, a.name)),
+          u.agents.map((a) => h("div", agentRowProps(D.agents.get(a.key) || null, "urow", null, `usage:${a.key}`),
+            h("span", { class: "uname" }, avatar(a, "xs"), h("span", {}, a.name), detailsLink(agentHref(a.key))),
             a.byDay.map((n) => h("span", { class: "ucell", title: `${n.toLocaleString()} tokens` },
               h("i", { class: `ubar c-${a.color}`, style: { height: `${n ? Math.max(4, Math.round((n / max) * 100)) : 0}%` } }))),
             h("span", { class: "utotal" }, fmtNum(a.total)))),
           h("div", { class: "urow ufoot" }, h("span", {}, "All agents"), totals.map((n) => h("span", { class: "uday" }, fmtNum(n))), h("span", { class: "utotal" }, fmtNum(week))))
-          : h("p", { class: "muted" }, "No token usage recorded in the last 7 days.")));
+          : infoLine("No token usage recorded in the last 7 days.", { ic: "usage", tone: "grey" })));
   }
 
   // ---------- page: settings ----------
@@ -2219,7 +2330,7 @@
           flaggedTasks.slice(0, 30).map((t) => h("div", { class: "lrow" }, icon("flag"), h("span", { class: "grow" }, t.title, h("span", { class: "tag" }, "flagged task")), h("button", { class: "btn sm soft", onclick: (e) => unflagTask(t, e.currentTarget) }, "Unflag"))),
           hiddenAgents.map((a) => h("div", { class: "lrow" }, avatar(a, "xs"), h("span", { class: "grow" }, a.name, h("span", { class: "tag" }, "hidden agent")), h("button", { class: "btn sm soft", onclick: (e) => unhideAgent(a, e.currentTarget) }, "Show"))),
           hiddenTasks.slice(0, 30).map((t) => h("div", { class: "lrow" }, icon("eyeOff"), h("span", { class: "grow" }, t.title, h("span", { class: "tag" }, "hidden task")), h("button", { class: "btn sm soft", onclick: (e) => unhideTask(t, e.currentTarget) }, "Show"))))
-          : h("p", { class: "muted" }, "Nothing is hidden or flagged. Flag agents and tasks with their flag button; hide an agent with Edit on its page.")),
+          : infoLine("Nothing is hidden or flagged. Flag agents and tasks with their flag button; hide an agent with Edit on its page.", { ic: "flag", tone: "grey" })),
       accessCard(row),
       h("section", { class: "card pad" },
         h("h2", { class: "panel-title" }, "Hub"),
@@ -2378,11 +2489,12 @@
     const s = P.settings;
     const FIELDS = ["plan_at", "checkin_at", "wrapup_at", "weekly_day", "weekly_at", "notifications"];
     const val = (k) => (drafts.has(`plan:${k}`) ? drafts.get(`plan:${k}`) : s[k]);
-    const time = (k) => draftInput("input", `plan:${k}`, { class: "input", type: "time", step: "300", value: s[k] });
+    const time = (k, name = null) => draftInput("input", `plan:${k}`, { class: "input", type: "time", step: "300", value: s[k], "aria-label": name });
     const field = (label, ...kids) => h("label", { class: "ffield" }, h("span", { class: "flabel" }, label), ...kids);
     const day = h("select", {
       class: "input",
       "data-k": "plan:weekly_day",
+      "aria-label": "Weekly review day",
       onchange: (e) => {
         drafts.set("plan:weekly_day", Number(e.target.value));
         e.target.blur();
@@ -2408,7 +2520,7 @@
         field("Plan your day (only if nothing is planned)", time("plan_at")),
         field("Check-in (priorities nobody has touched)", time("checkin_at")),
         field("Wrap-up and diary", time("wrapup_at")),
-        field("Weekly review", h("div", { class: "row gap-s nowrap" }, day, time("weekly_at"))),
+        field("Weekly review", h("div", { class: "row gap-s nowrap" }, day, time("weekly_at", "Weekly review time"))),
         field("Leave out meetings whose title contains (comma-separated)", leaveOut)),
       h("label", { class: "check" }, notif, h("span", {}, "Show nudges as Windows notifications too (they always show in the bell), and one when something new needs you")),
       h("p", { class: "muted small" }, "Something new that needs you (a question, plan, permission or blocked automation still waiting after a minute) comes as one notification, batched, never at night or on a muted day. Clicking a notification opens the dashboard in your default browser. If that browser isn't signed in to the hub yet, run ",
@@ -2463,7 +2575,7 @@
       stageHeader(P),
       atlasBar(P),
       P.plan?.day ? dayBlockView(P.plan.day) : null,
-      !planning && c.total ? h("div", { class: "plan-bar" }, bar((c.done / c.total) * 100, "green")) : null,
+      !planning && c.total ? h("div", { class: "plan-bar steps-line" }, h("span", { class: "steps-text" }, `${c.done} of ${c.total} done`), bar((c.done / c.total) * 100, "green")) : null,
       P.focusGoals.length ? h("div", { class: "focus" }, h("span", { class: "focus-l" }, icon("target"), "This week's focus"), P.focusGoals.map((g) => h("span", { class: "goal" }, g))) : null,
       pendingCallout(P),
       rows.length ? h("div", { class: "prio-head" }, h("h2", { class: "panel-title" }, "Today's priorities"), h("span", { class: "sub" }, dayLine(c))) : null,
@@ -2738,8 +2850,7 @@
       p.why && ui.editing !== p.id ? h("div", { class: "prio-why" }, p.why) : null,
       prioLine(p),
       open ? evidenceChips(p) : null,
-      open ? suggestionChips(p) : null,
-      open && p.live?.status === "working" && partway(p.live.progressPct) ? h("div", { class: "prio-bar" }, bar(p.live.progressPct, "blue")) : null),
+      open ? suggestionChips(p) : null),
     h("div", { class: "prio-right" }, ownerChip(p), prioPill(p),
       h("button", { class: "more-btn", title: "More", "aria-label": `More for “${cut(p.text, 40)}”`, "aria-haspopup": "menu", onclick: (e) => openMenu(e.currentTarget, prioMenu(p, P, rows)) }, icon("more"))));
   }
@@ -2803,9 +2914,6 @@
     return p.links.length ? h("div", { class: "prio-links" }, p.links.map(linkChip)) : null;
   }
 
-  // A percentage says something only while it's under way; 100% while still working reads as a glitch.
-  const partway = (pct) => pct > 0 && pct < 100;
-
   function linkChip(l) {
     if (l.missing) return h("span", { class: "lchip missing", title: "It's no longer in view" }, icon("alert"), l.name);
     const need = l.needs?.[0];
@@ -2813,7 +2921,7 @@
     const session = need ? S.model.review.items.find((i) => i.id === need.itemId)?.sessionId
       : l.kind === "task" ? taskSession(D.tasks.get(l.taskId)) : agentSession(D.agents.get(l.agentKey));
     const label = need ? `needs you: ${oneLine(need.text, 70)}`
-      : l.status === "working" ? `working${partway(l.progressPct) ? ` · ${l.progressPct}%` : ""}${l.line ? ` · ${oneLine(l.line, 60)}` : ""}`
+      : l.status === "working" ? `working${l.todo ? ` · ${stepsText(l.todo)}` : ""}${l.line ? ` · ${oneLine(l.line, 60)}` : ""}`
       : LINK_STATUS[l.status] || l.status || "";
     return h("a", { class: `lchip t-${need ? "purple" : TONE[l.status] || "grey"}`, href, "data-session": session || null, title: `Open in Copilot: ${l.kind === "task" && l.agentName ? `${l.agentName}: ${l.name}` : l.name}`, onclick: (e) => openSession(e, session, href) },
       avatar({ icon: l.icon, color: l.color, name: l.name }, "xs"),
@@ -2823,7 +2931,7 @@
 
   function ownerChip(p) {
     const o = p.owner;
-    if (o.kind === "you") return h("span", { class: "owner you", title: "You're doing this yourself" }, h("span", { class: "owner-me" }, initials()), "You");
+    if (o.kind === "you") return h("span", { class: "owner you", title: "You're doing this yourself" }, h("span", { class: "owner-me", "aria-hidden": "true" }, initials()), "You");
     if (o.kind === "agent") {
       return h("span", { class: "owner", title: o.more ? `${o.name} and ${plural(o.more, "more link")}` : o.name },
         avatar(o, "xs"), h("span", { class: "owner-name" }, o.name), o.more ? h("span", { class: "muted" }, `+${o.more}`) : null);
@@ -3462,10 +3570,10 @@
         h("p", { class: "sub" }, "By what shipped: the pull requests each agent's sessions opened, then tasks with activity this week. Tokens measure context more than work. The hub keeps about 7 days of this."),
         w.effort.length ? h("div", { class: "list" },
           h("div", { class: "effort-row head" }, h("span", {}, "Agent"), h("span", {}, "PRs"), h("span", {}, "Tasks"), h("span", {}, "Tokens")),
-          w.effort.map((e) => h("a", { class: "effort-row", href: agentHref(e.agentKey) },
-            h("span", { class: "achip" }, avatar(e, "xs"), h("span", { class: "achip-name" }, e.name)),
+          w.effort.map((e) => h("div", agentRowProps(D.agents.get(e.agentKey) || null, "effort-row", null, `effort:${e.agentKey}`),
+            h("span", { class: "effort-name" }, avatar(e, "xs"), h("span", { class: "effort-agent" }, e.name), detailsLink(agentHref(e.agentKey))),
             h("span", {}, e.prs || "–"), h("span", {}, e.tasks), h("span", {}, e.tokens ? fmtNum(e.tokens) : "–"))))
-          : h("p", { class: "muted" }, "No agent activity recorded for this week.")));
+          : infoLine("No agent activity recorded for this week.", { ic: "people", tone: "grey" })));
   }
 
   // PLAN-5: the week leads with what shipped: the PRs the agents' sessions opened that were merged this week, and the
@@ -3479,7 +3587,7 @@
       sh.merged.length || sh.opened.length
         ? [sh.merged.length ? h("div", { class: "list" }, h("div", { class: "label" }, `Merged · ${sh.merged.length}`), sh.merged.map(row)) : null,
           sh.opened.length ? h("div", { class: "list" }, h("div", { class: "label" }, `Opened, still open · ${sh.opened.length}`), sh.opened.map(row)) : null]
-        : h("p", { class: "muted" }, "No pull requests were merged or opened this week."));
+        : infoLine("No pull requests were merged or opened this week.", { ic: "pr", tone: "grey" }));
   }
 
   // Then what has waited on you for over 2 days (this week only): requests, and results that ask you something.
@@ -3527,11 +3635,18 @@
     const P = S.planner;
     return h("header", { class: "head" },
       h("div", { class: "head-l" },
-        h("div", { class: "crumbs" }, h("span", {}, "Agent Hub"), h("span", { class: "sep" }, "›"), h("span", {}, P ? longDate(P.date) : "Today")),
+        h("div", { class: "crumbs" }, h("span", {}, "Agent Hub"), h("span", { class: "sep", "aria-hidden": "true" }, "›"), h("span", {}, P ? longDate(P.date) : "Today")),
         h("h1", { class: "title" }, greeting())),
       h("div", { class: "head-r" },
-        h("button", { class: "ask", onclick: () => openPalette() }, icon("sparkle", "spark"),
-          h("span", { class: "ask-text" }, `Ask ${atlasName()}…`), h("kbd", {}, IS_MAC ? "⌘K" : "Ctrl K")),
+        h("button", {
+          class: "ask",
+          "data-key": "ask",
+          "aria-label": `Ask ${atlasName()} (${IS_MAC ? "⌘K" : "Ctrl+K"})`,
+          title: `Ask ${atlasName()} (${IS_MAC ? "⌘K" : "Ctrl+K"})`,
+          "aria-keyshortcuts": IS_MAC ? "Meta+K" : "Control+K",
+          "aria-haspopup": "dialog",
+          onclick: () => openPalette(),
+        }, icon("sparkle", "spark"), h("span", { class: "ask-text", "aria-hidden": "true" }, `Ask ${atlasName()}…`), h("kbd", { "aria-hidden": "true" }, IS_MAC ? "⌘K" : "Ctrl K")),
         h("a", { class: "icon-btn", href: "#/settings", title: "Settings", "aria-label": "Settings" }, icon("settings")),
         h("a", { class: "btn soft", href: "#/", title: "Back to the full dashboard" }, "Full dashboard")));
   }
@@ -3652,7 +3767,7 @@
         meta: h("span", { title: timeLabel(r.since) }, ago(r.since)),
         sessionId: r.sessionId,
         key: `review:${r.id}`,
-        cls: r.ask ? "asks" : "",
+        cls: r.ask ? "is-ask" : "",
       })),
       more > 0 ? h("button", { class: "home-more", onclick: toggle(true) }, `Show ${plural(more, "more result")}`)
         : ui.homeMore && rows.length > RESULTS_SHOWN ? h("button", { class: "home-more", onclick: toggle(false) }, "Show fewer") : null,
@@ -3735,10 +3850,50 @@
     if (i >= 0) overlays.splice(i, 1);
   }
 
+  // A11Y-4: a dialog, the palette or the bell takes focus when it opens and gives it back when it closes. The page
+  // behind is inert meanwhile, so Tab stays inside the open one.
+  const traps = [];
+  function trapFocus(container, first = null) {
+    const active = document.activeElement;
+    const opener = active && active !== document.body && !container.contains(active) ? active : null;
+    // A render may replace the opener while the dialog is open: then it's found again by its name.
+    const openerName = opener && app.contains(opener) ? focusName(opener) : null;
+    traps.push(container);
+    app.inert = true;
+    (first || container.querySelector(FOCUSABLE))?.focus();
+    return {
+      release() {
+        const i = traps.indexOf(container);
+        if (i < 0) return;
+        traps.splice(i, 1);
+        if (!traps.length) app.inert = false;
+        let back = opener?.isConnected ? opener : null;
+        if (!back && openerName) back = [...app.querySelectorAll(FOCUSABLE)].find((x) => focusName(x) === openerName) || null;
+        // Over another open one (Ask Atlas over a dialog), focus goes back into that one.
+        const top = traps[traps.length - 1];
+        if (top && !(back && top.contains(back))) back = top.querySelector(FOCUSABLE);
+        back?.focus({ preventScroll: true });
+      },
+    };
+  }
+  // Tab and Shift+Tab wrap around inside the open one instead of leaving it.
+  function keepTabIn(container, e) {
+    const items = [...container.querySelectorAll(FOCUSABLE)].filter((x) => !x.disabled && x.tabIndex >= 0 && x.getClientRects().length);
+    if (!items.length) return e.preventDefault();
+    const first = items[0];
+    const last = items[items.length - 1];
+    const inside = container.contains(document.activeElement);
+    if (e.shiftKey ? !inside || document.activeElement === first : !inside || document.activeElement === last) {
+      e.preventDefault();
+      (e.shiftKey ? last : first).focus();
+    }
+  }
+
   function modal(title, body, foot, cls = "") {
     const close = () => {
       overlay.remove();
       popOverlay(close);
+      trap.release();
     };
     const overlay = h("div", {
       class: "overlay",
@@ -3751,6 +3906,7 @@
       foot ? h("div", { class: "modal-foot" }, foot) : null));
     document.body.append(overlay);
     pushOverlay(close);
+    const trap = trapFocus(overlay);
     return close;
   }
 
@@ -3871,22 +4027,32 @@
 
   // ---------- "Ask anything" palette (Ctrl/⌘+K) ----------
 
-  const pal = { open: false, q: "", sel: 0, items: [], nodes: [], overlay: null, input: null, list: null, convo: null };
+  const pal = { open: false, q: "", sel: 0, items: [], nodes: [], overlay: null, input: null, list: null, convo: null, trap: null };
 
   function openPalette() {
     if (pal.open) return pal.input.focus();
     pal.open = true;
     pal.q = drafts.get("palette") || "";
     pal.sel = 0;
-    pal.input = h("input", { class: "pal-input", value: pal.q, placeholder: `Ask ${orchName()} anything, or jump to an agent or task…`, "aria-label": "Ask or search" });
-    pal.list = h("div", { class: "pal-list" });
-    pal.convo = h("div", { class: "pal-convo" });
+    // A11Y-5: a combobox over a listbox, the selected option named by aria-activedescendant.
+    pal.input = h("input", {
+      class: "pal-input",
+      value: pal.q,
+      placeholder: `Ask ${orchName()} anything, or jump to an agent or task…`,
+      "aria-label": `Ask ${orchName()} or search agents and tasks`,
+      role: "combobox",
+      "aria-expanded": "true",
+      "aria-controls": "pal-list",
+      "aria-autocomplete": "list",
+    });
+    pal.list = h("div", { class: "pal-list", id: "pal-list", role: "listbox", "aria-label": "Results" });
+    pal.convo = h("div", { class: "pal-convo", "aria-live": "polite" });
     pal.overlay = h("div", {
       class: "overlay pal-overlay",
       onmousedown: (e) => {
         if (e.target === pal.overlay) closePalette();
       },
-    }, h("div", { class: "pal", role: "dialog", "aria-modal": "true", "aria-label": "Ask or search" },
+    }, h("div", { class: "pal", role: "dialog", "aria-modal": "true", "aria-label": `Ask ${orchName()} or search` },
       h("div", { class: "pal-top" }, icon("sparkle", "spark"), pal.input, h("kbd", {}, "Esc")), pal.list, pal.convo));
     pal.input.addEventListener("input", () => {
       pal.q = pal.input.value;
@@ -3901,13 +4067,15 @@
         paintSelection();
       } else if (e.key === "Enter" && !e.isComposing) {
         e.preventDefault();
-        pal.items[pal.sel]?.run();
+        // UX-6: Enter opens an agent or task in Copilot; Shift+Enter opens its Details page in the hub.
+        const it = pal.items[pal.sel];
+        (e.shiftKey && it?.details ? it.details : it?.run)?.();
       }
     });
     document.body.append(pal.overlay);
     pushOverlay(closePalette);
+    pal.trap = trapFocus(pal.overlay, pal.input);
     paintPalette();
-    pal.input.focus();
     pal.input.select();
   }
 
@@ -3916,11 +4084,19 @@
     pal.open = false;
     pal.overlay.remove();
     popOverlay(closePalette);
+    pal.trap?.release();
+    pal.trap = null;
   }
 
   function paintSelection() {
-    pal.nodes.forEach((n, j) => n.classList.toggle("on", j === pal.sel));
-    pal.nodes[pal.sel]?.scrollIntoView({ block: "nearest" });
+    pal.nodes.forEach((n, j) => {
+      n.classList.toggle("on", j === pal.sel);
+      n.setAttribute("aria-selected", j === pal.sel ? "true" : "false");
+    });
+    const on = pal.nodes[pal.sel];
+    if (on) pal.input.setAttribute("aria-activedescendant", on.id);
+    else pal.input.removeAttribute("aria-activedescendant");
+    on?.scrollIntoView({ block: "nearest" });
   }
 
   function paintPalette() {
@@ -3933,12 +4109,18 @@
     for (const a of agents) {
       items.push({ group: "Agents", agent: a, label: a.name, sub: a.nowLine, run: () => {
         closePalette();
+        openSession(null, agentSession(a), agentHref(a.key));
+      }, details: () => {
+        closePalette();
         go(agentHref(a.key));
       } });
     }
     const tasks = S.model.tasks.filter((t) => !t.hidden && (q ? has(t.title) || has(t.oneLiner) : t.cardId === t.id && (t.column === "needs" || t.column === "working"))).slice(0, q ? 8 : 6);
     for (const t of tasks) {
       items.push({ group: "Tasks", agent: D.agents.get(t.agentKey), label: t.title, sub: `${COLUMN_LABEL[t.column]} · ${D.agents.get(t.agentKey)?.name || ""}`, run: () => {
+        closePalette();
+        openSession(null, taskSession(t), hubTaskHref(t));
+      }, details: () => {
         closePalette();
         openTask(t);
       } });
@@ -3951,23 +4133,29 @@
     items.forEach((it, idx) => {
       if (it.group !== group) {
         group = it.group;
-        out.push(h("div", { class: "pal-group" }, group));
+        out.push(h("div", { class: "pal-group", role: "presentation" }, group));
       }
       const node = h("div", {
         class: `pal-item${idx === pal.sel ? " on" : ""}`,
+        id: `pal-opt-${idx}`,
+        role: "option",
+        "aria-selected": idx === pal.sel ? "true" : "false",
+        title: it.details ? "Enter opens it in Copilot · Shift+Enter opens its Details" : null,
         onmouseenter: () => {
           pal.sel = idx;
           paintSelection();
         },
-        onclick: () => it.run(),
+        onclick: (e) => (e.shiftKey && it.details ? it.details() : it.run()),
       }, it.agent ? avatar(it.agent, "sm") : h("span", { class: "pal-ic" }, icon(it.ic)),
       h("div", { class: "pal-body" }, h("div", { class: "pal-label" }, it.label), it.sub ? h("div", { class: "pal-sub" }, it.sub) : null),
-      h("kbd", { class: "pal-enter" }, "↵"));
+      h("kbd", { class: "pal-enter", "aria-hidden": "true" }, "↵"));
       pal.nodes.push(node);
       out.push(node);
     });
-    if (!items.length) out.push(h("div", { class: "pal-empty" }, q ? "No matches" : "Type to search agents and tasks, or to ask a question."));
+    if (!items.length) out.push(h("div", { class: "pal-empty", role: "presentation" }, q ? "No matches" : "Type to search agents and tasks, or to ask a question."));
+    else if (items.some((it) => it.details)) out.push(h("div", { class: "pal-hint", role: "presentation" }, "Enter opens in Copilot · Shift+Enter opens Details"));
     pal.list.replaceChildren(...out);
+    paintSelection();
     paintConvo();
   }
 
@@ -4013,7 +4201,8 @@
 
   // ---------- bell ----------
 
-  const bell = { close: null, pop: null };
+  const bell = { close: null, pop: null, trap: null };
+  const bellButton = () => app.querySelector('[data-key="bell"]');
   function toggleBell() {
     if (bell.close) return closeBell();
     const layer = h("div", {
@@ -4028,10 +4217,15 @@
       layer.remove();
       popOverlay(bell.close);
       bell.close = null;
+      bellButton()?.setAttribute("aria-expanded", "false");
+      bell.trap?.release();
+      bell.trap = null;
     };
     pushOverlay(bell.close);
     document.body.append(layer);
     paintBell();
+    bellButton()?.setAttribute("aria-expanded", "true");
+    bell.trap = trapFocus(layer);
     if (S?.planner?.nudges?.unread) api("POST", "/api/planner/nudges/read", {}).catch(() => {});
   }
   function closeBell() {
@@ -4058,6 +4252,8 @@
     });
     const more = (n, what) => (n > 0 ? h("a", { class: "pop-more", href: "#/review", onclick: () => closeBell() }, `${n} more ${what} in the review queue`) : null);
     const askCount = S.model.counts.asks || 0;
+    // A push repaints the bell while it's open: focus stays on the same row or link.
+    const focused = bell.pop.contains(document.activeElement) ? focusName(document.activeElement) : null;
     bell.pop.replaceChildren(
       // Only Needs you lights the bell. Results to review (those that ask you something first) and nudges follow, quietly.
       h("div", { class: "pop-head" }, h("b", {}, "Needs you"), h("span", { class: "muted small" }, needs ? needsText(needs) : "")),
@@ -4076,6 +4272,10 @@
             h("span", { class: "rq-age" }, clockOnly(n.at)));
         }))) : null,
       h("a", { class: "pop-foot", href: "#/review", onclick: () => closeBell() }, "Open the review queue", icon("forward")));
+    if (focused) {
+      const again = [...bell.pop.querySelectorAll(FOCUSABLE)].find((x) => focusName(x) === focused) || bell.pop.querySelector(FOCUSABLE);
+      again?.focus({ preventScroll: true });
+    }
   }
 
   // ---------- start ----------
@@ -4088,6 +4288,8 @@
     } else if (e.key === "Escape" && overlays.length) {
       e.preventDefault();
       overlays[overlays.length - 1]();
+    } else if (e.key === "Tab" && traps.length) {
+      keepTabIn(traps[traps.length - 1], e);
     }
   });
   window.matchMedia?.("(prefers-color-scheme: dark)").addEventListener?.("change", () => rerender());
