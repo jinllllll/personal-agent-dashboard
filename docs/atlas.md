@@ -19,7 +19,12 @@ at `GET /api/atlas/instructions`, so read it again whenever a job asks you to.
 ## Calling the hub
 
 - The port is in `~/.agent-hub/hub.json` and the token in `~/.agent-hub/token`. Send the token as
-  `Authorization: Bearer <token>` to `http://127.0.0.1:<port>`. Never print the token.
+  `Authorization: Bearer <token>` to `http://127.0.0.1:<port>`. Never print the token. Read the file
+  on each call: the user may rotate the token, and the previous one works for one hour only.
+- The token is the agents' token, not the user's: it reads everything, but writes only what you and
+  the sidecars write (the curator and plan endpoints, checks, and new items on the user's list).
+  Answering or approving a prompt, sending messages from the dashboard, starting tasks, reviews and
+  settings get `403`: those are the user's, in their signed-in browser. Don't try another way.
 - Start from `GET /api/curator/context`. It holds the user's day (`today`), what's due from you
   (`due`), their agents, tasks and sessions, and what you sent other sessions today
   (`atlas_sends`).
@@ -85,9 +90,10 @@ who opens your chat in Copilot: what you did, what waits on them, and what's nex
 
 ## Meetings
 
-Leave office hours out of everything you write: the meeting list and its count, the plan and the
-diary. An office hour is any meeting with "Office Hour" in its title, in any case. The hub drops
-them too.
+The user can leave some meetings out of their day (Settings: "Leave out meetings whose title
+contains…"). Leave every meeting whose title contains one of `today.leave_out_meetings`, in any
+case, out of everything you write: the meeting list and its count, the plan and the diary. The hub
+leaves them out of the day block too.
 
 ## Acting on the user's agents
 

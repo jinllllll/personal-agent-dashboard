@@ -19,6 +19,8 @@
     "atlas": "node scripts/settings.mjs atlas",
     "orchestrator": "node scripts/settings.mjs orchestrator",
     "stats": "node scripts/stats.mjs",
+    "rotate-token": "node scripts/rotate-token.mjs",
+    "release": "node tools/release/release.mjs",
     "test": "node --test"
   }
 }

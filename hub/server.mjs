@@ -15,6 +15,7 @@ import { Planner, PlannerError, CANT_REASONS, MAX_PLAN_ITEMS, MAX_PICKS, MAX_MAR
 import { homeView } from "./home.mjs";
 import { rotateLog, startupLines, tidyLogs } from "./hublog.mjs";
 import { windowsToast } from "./notify.mjs";
+import { AgentToken, scopeOf, isSidecarTraffic, signInCode, readSignInCode, sha256, SESSION_IDLE_MS } from "./auth.mjs";
 
 const PUBLIC_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), "public");
 // Atlas's standing instructions, served at GET /api/atlas/instructions.
@@ -76,9 +77,9 @@ const SUMMARY = "End your reply with a three-line summary: what you did, what wa
 export function triggerText(t, port) {
   const tag = `[Agent Hub schedule: ${t.kind}, ${t.day}]`;
   switch (t.kind) {
-    case "plan": return `${tag} Draft today's plan: read GET /api/curator/context, then write PUT /api/plan/draft (see due.plan). If the hub's fallback plan is there and untouched, your first draft replaces it. Give every item an owner, pick at most 5 items the day doesn't have yet, and leave office hours out of the meetings. ${SUMMARY} ${STANDING}`;
+    case "plan": return `${tag} Draft today's plan: read GET /api/curator/context, then write PUT /api/plan/draft (see due.plan). If the hub's fallback plan is there and untouched, your first draft replaces it. Give every item an owner, pick at most 5 items the day doesn't have yet, and leave out the meetings the user leaves out (today.leave_out_meetings). ${SUMMARY} ${STANDING}`;
     case "midday": return `${tag} Midday re-plan: if the afternoon needs changes, write a midday revision with PUT /api/plan/draft (see due.midday); it waits for the user's Apply. ${SUMMARY} ${STANDING}`;
-    case "diary": return `${tag} Draft today's work diary with PUT /api/curator/diary-draft (see due.diary). List what you sent other sessions (atlas_sends), and leave office hours out. ${SUMMARY} ${STANDING}`;
+    case "diary": return `${tag} Draft today's work diary with PUT /api/curator/diary-draft (see due.diary). List what you sent other sessions (atlas_sends), and leave out the meetings the user leaves out (today.leave_out_meetings). ${SUMMARY} ${STANDING}`;
     case "weekly": return `${tag} Draft this week's review with PUT /api/curator/weekly-review-draft (see due.weekly_review). ${SUMMARY} ${STANDING}`;
     case "curate": return `${tag} Curation pass: sessions changed since your last overlay. Refresh it with PUT /api/curator/overlay and handle anything else in due. ${STANDING}`;
     case "check":
@@ -120,12 +121,6 @@ class HttpError extends Error {
     this.status = status;
     this.extra = extra;
   }
-}
-
-function safeEqual(a, b) {
-  const ha = crypto.createHash("sha256").update(String(a)).digest();
-  const hb = crypto.createHash("sha256").update(String(b)).digest();
-  return crypto.timingSafeEqual(ha, hb);
 }
 
 /**
@@ -373,10 +368,11 @@ export async function startHub(options = {}) {
     });
   });
 
-  let token;
+  let agentToken;
   let store;
   try {
-    token = loadOrCreateToken(home);
+    loadOrCreateToken(home);
+    agentToken = new AgentToken(path.join(home, "token"), { now: options.clock ?? Date.now, log: (...a) => log(...a) });
     store = new Store(path.join(home, "hub.db"));
   } catch (err) {
     server.close();
@@ -389,7 +385,8 @@ export async function startHub(options = {}) {
 
   const allowedHosts = new Set();
   const allowedOrigins = new Set();
-  const sseClients = new Set();
+  // Open event streams, each with the credential it opened with.
+  const sseClients = new Map();
   const viewCache = new Map();
   const pendingViews = new Set();
   let modelDirty = true;
@@ -873,7 +870,17 @@ export async function startHub(options = {}) {
   }
 
   function emit(event, json) {
-    for (const res of sseClients) res.write(`event: ${event}\ndata: ${json}\n\n`);
+    closeRevokedStreams();
+    for (const res of sseClients.keys()) res.write(`event: ${event}\ndata: ${json}\n\n`);
+  }
+
+  /** Ends the streams of browsers signed out since, and of a rotated token once its hour is over. */
+  function closeRevokedStreams() {
+    for (const [res, auth] of sseClients) {
+      if (stillValid(auth)) continue;
+      sseClients.delete(res);
+      res.end();
+    }
   }
 
   // ---------- curator context ----------
@@ -1042,21 +1049,36 @@ export async function startHub(options = {}) {
 
   // ---------- http helpers ----------
 
+  /** Who's calling: { kind: "agent", token } for the agent token, { kind: "you", browser } for a signed-in browser, or null. */
   function authenticate(req) {
     const header = req.headers.authorization;
-    if (typeof header === "string" && header.startsWith("Bearer ") && safeEqual(header.slice(7).trim(), token)) return "bearer";
+    if (typeof header === "string" && header.startsWith("Bearer ")) {
+      const token = header.slice(7).trim();
+      return agentToken.check(token) ? { kind: "agent", token } : null;
+    }
     const cookie = parseCookies(req.headers.cookie)[COOKIE];
-    if (cookie && safeEqual(cookie, token)) return "cookie";
-    return null;
+    const browser = cookie ? store.browser(sha256(cookie), SESSION_IDLE_MS) : null;
+    return browser ? { kind: "you", browser } : null;
+  }
+
+  /** Whether a credential checked earlier still holds: a browser signed out, or a token past its hour, doesn't. */
+  function stillValid(auth) {
+    return auth.kind === "agent" ? agentToken.check(auth.token) : store.browsers.has(auth.browser.hash);
   }
 
   function checkWrite(req, auth) {
     const origin = req.headers.origin;
     if (origin !== undefined && !allowedOrigins.has(String(origin).toLowerCase())) throw new HttpError(403, "cross-origin request rejected");
-    if (auth === "cookie" && origin === undefined) throw new HttpError(403, "Origin header required");
+    if (auth.kind === "you" && origin === undefined) throw new HttpError(403, "Origin header required");
     if (!String(req.headers["content-type"] || "").toLowerCase().startsWith("application/json")) {
       throw new HttpError(415, "expected application/json");
     }
+  }
+
+  /** Every write but the sidecars' own traffic says who made it. */
+  function logWrite(req, p, auth) {
+    if (isSidecarTraffic(req.method, p)) return;
+    log(`[agent-hub] ${req.method} ${p} by ${auth.kind === "you" ? `you (browser ${auth.browser.hash.slice(0, 6)})` : "the agent token"}`);
   }
 
   function sendStatic(res, file, type) {
@@ -1072,19 +1094,63 @@ export async function startHub(options = {}) {
     res.end(body);
   }
 
-  function login(res, url) {
-    if (!safeEqual(url.searchParams.get("token") || "", token)) {
-      res.writeHead(401, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store", ...SECURITY_HEADERS });
-      res.end("Invalid token. Run `npm run url` in the agent-hub folder to print a fresh login link.");
-      return;
+  function plainPage(res, status, text) {
+    res.writeHead(status, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store", ...SECURITY_HEADERS });
+    res.end(text);
+  }
+
+  /**
+   * Signs a browser in with a single-use link from `npm run url`. The agent token never signs a browser in. Each new
+   * sign-in goes to the bell, and to a notification when they're on, so one you didn't make doesn't go unseen.
+   */
+  function login(req, res, url) {
+    if (url.searchParams.has("token")) {
+      return plainPage(res, 403, "The agent token can't sign a browser in. Run `npm run url` in the agent-hub folder and open the sign-in link it prints (it works once).");
     }
+    const code = readSignInCode(home, url.searchParams.get("code"));
+    if (!code.ok) {
+      return plainPage(res, 401, code.reason === "expired"
+        ? "This sign-in link has expired: they work for 15 minutes. Run `npm run url` in the agent-hub folder for a new one."
+        : "This isn't a valid sign-in link. Run `npm run url` in the agent-hub folder for a new one.");
+    }
+    if (!store.useSignIn(code.nonce, code.exp)) {
+      return plainPage(res, 401, "This sign-in link was already used: each one works once. Run `npm run url` in the agent-hub folder for a new one.");
+    }
+    const secret = crypto.randomBytes(32).toString("base64url");
+    const agent = String(req.headers["user-agent"] || "");
+    const browser = store.addBrowser(sha256(secret), agent);
+    log(`[agent-hub] a browser signed in (browser ${browser.hash.slice(0, 6)})`);
+    announceSignIn(agent);
     res.writeHead(302, {
-      "Set-Cookie": `${COOKIE}=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=31536000`,
+      "Set-Cookie": `${COOKIE}=${secret}; HttpOnly; SameSite=Strict; Path=/; Max-Age=31536000`,
       Location: "/",
       "Cache-Control": "no-store",
       ...SECURITY_HEADERS,
     });
     res.end();
+  }
+
+  /** "Edge on Windows", from a user agent, for the sign-in notice. */
+  function browserName(agent) {
+    const name = /Edg\//.test(agent) ? "Edge" : /Chrome\//.test(agent) ? "Chrome" : /Firefox\//.test(agent) ? "Firefox" : /Safari\//.test(agent) ? "Safari" : "A browser";
+    const os = /Windows/.test(agent) ? " on Windows" : /Mac OS X/.test(agent) ? " on macOS" : /Linux/.test(agent) ? " on Linux" : "";
+    return `${name}${os}`;
+  }
+
+  function announceSignIn(agent) {
+    const now = clock();
+    const n = {
+      key: `signin:${now}:${crypto.randomUUID().slice(0, 8)}`,
+      kind: "signin",
+      day: planner.today(),
+      title: "A browser signed in to Agent Hub",
+      body: `${browserName(agent)} at ${clockOf(now)}. If it wasn't you, sign out other browsers in Settings.`,
+      link: "#/settings",
+    };
+    planner.recordNudge(n, true);
+    if (notify && planner.settings().notifications) {
+      notify({ title: n.title, body: n.body, link: `${baseUrl()}/#/settings`, tag: n.key }).catch((err) => planner.nudgeError(n.key, err?.message || err));
+    }
   }
 
   function knownSession(id) {
@@ -1228,7 +1294,7 @@ export async function startHub(options = {}) {
     sendJson(res, 200, { ok: true, message });
   }
 
-  function stream(req, res) {
+  function stream(req, res, auth) {
     res.writeHead(200, {
       "Content-Type": "text/event-stream; charset=utf-8",
       "Cache-Control": "no-store",
@@ -1238,7 +1304,7 @@ export async function startHub(options = {}) {
     res.write("retry: 3000\n\n");
     res.write(`event: state\ndata: ${current().json}\n\n`);
     res.write(`event: tick\ndata: ${JSON.stringify(tickPayload())}\n\n`);
-    sseClients.add(res);
+    sseClients.set(res, auth);
     res.on("close", () => sseClients.delete(res));
   }
 
@@ -1368,7 +1434,7 @@ export async function startHub(options = {}) {
     });
   }
 
-  async function plannerRoute(req, res, p, url, auth = "cookie") {
+  async function plannerRoute(req, res, p, url, auth = { kind: "you" }) {
     const done = (extra = {}, status = 200) => sendJson(res, status, { ok: true, ...extra });
     const method = req.method;
     let m;
@@ -1387,9 +1453,9 @@ export async function startHub(options = {}) {
       const day = plannerDay(body.date);
       if (body.mine !== undefined && typeof body.mine !== "boolean") fail("mine must be true or false");
       const links = body.agent_key !== undefined || body.task_id !== undefined ? [linkTarget(body)] : [];
-      // From the dashboard (its cookie) it's the user's; with the token, one of their agents added it. Neither counts
+      // From a signed-in browser it's the user's; with the agent token, one of their agents added it. Neither counts
       // against the plan's picks.
-      const pr = planner.add(day, body.text, { mine: body.mine === true, links, origin: auth === "bearer" ? "agent" : "you" });
+      const pr = planner.add(day, body.text, { mine: body.mine === true, links, origin: auth.kind === "agent" ? "agent" : "you" });
       const curator = planner.dayInfo(day).startedAt && !links.length && !pr.mine ? askForMatches(MATCH_DELAY_MS) : null;
       return done({ id: pr.id, curator }, 201);
     }
@@ -1970,22 +2036,62 @@ export async function startHub(options = {}) {
     if (!allowedHosts.has(String(req.headers.host || "").toLowerCase())) throw new HttpError(421, "unexpected Host header");
     if (req.method === "GET" && p === "/healthz") return sendJson(res, 200, { ok: true, version: VERSION, pid: process.pid });
     if (req.method === "GET" && STATIC[p]) return sendStatic(res, ...STATIC[p]);
-    if (req.method === "GET" && p === "/login") return login(res, url);
+    if (req.method === "GET" && p === "/login") return login(req, res, url);
     if (!p.startsWith("/api/")) throw new HttpError(404, "not found");
 
     const auth = authenticate(req);
-    if (!auth) throw new HttpError(401, "missing or invalid token");
-    if (req.method !== "GET") checkWrite(req, auth);
+    if (!auth) throw new HttpError(401, "Sign in first: run `npm run url` in the agent-hub folder and open the link it prints.");
+    const scope = scopeOf(req.method, p);
+    if (scope === "agent" && auth.kind !== "agent") throw new HttpError(403, "This is for the hub's sidecars and Atlas, with the agent token.");
+    if (scope === "you" && auth.kind !== "you") throw new HttpError(403, "Only you can do this, from a signed-in browser. The agent token can't.");
+    if (req.method !== "GET") {
+      checkWrite(req, auth);
+      logWrite(req, p, auth);
+    }
     let m;
 
-    // Sidecar
+    // Sidecar. Since 0.6 sidecars claim their messages with a POST; older ones with a GET that names their pid.
     if (req.method === "POST" && p === "/api/ingest") return ingest(req, res);
-    if (req.method === "GET" && (m = p.match(/^\/api\/outbox\/([^/]+)$/))) return poll(req, res, url, idParam(m[1]));
+    if (req.method === "POST" && (m = p.match(/^\/api\/outbox\/([^/]+)$/))) {
+      await readJson(req, 1000);
+      return poll(req, res, url, idParam(m[1]));
+    }
+    if (req.method === "GET" && (m = p.match(/^\/api\/outbox\/([^/]+)$/))) {
+      if (!/^\d+$/.test(url.searchParams.get("pid") || "")) throw new HttpError(400, "pid is required: a read never claims messages");
+      return poll(req, res, url, idParam(m[1]));
+    }
     if (req.method === "POST" && (m = p.match(/^\/api\/outbox\/([^/]+)\/ack$/))) return ack(req, res, idParam(m[1], MESSAGE_ID_RE));
+
+    // Who's signed in, and the agent token
+    if (req.method === "GET" && p === "/api/access") {
+      return sendJson(res, 200, {
+        you: auth.kind === "you",
+        browsers: [...store.browsers.values()].map((b) => ({
+          id: b.hash.slice(0, 6),
+          current: auth.kind === "you" && b.hash === auth.browser.hash,
+          name: browserName(b.agent || ""),
+          createdAt: new Date(b.createdAt).toISOString(),
+          lastSeen: new Date(b.lastSeen).toISOString(),
+        })).sort((a, b) => ms(b.lastSeen) - ms(a.lastSeen)),
+        token: { fingerprint: agentToken.fingerprint, rotatedAt: agentToken.rotatedAt },
+      });
+    }
+    if (req.method === "POST" && p === "/api/access/sign-out-others") {
+      await readJson(req, 1000);
+      const n = store.dropBrowsersExcept(auth.browser.hash);
+      closeRevokedStreams();
+      log(`[agent-hub] signed out ${n} other browser${n === 1 ? "" : "s"}`);
+      return sendJson(res, 200, { ok: true, signedOut: n });
+    }
+    if (req.method === "POST" && p === "/api/access/rotate-token") {
+      await readJson(req, 1000);
+      agentToken.rotate();
+      return sendJson(res, 200, { ok: true, fingerprint: agentToken.fingerprint, rotatedAt: agentToken.rotatedAt });
+    }
 
     // Dashboard state
     if (req.method === "GET" && p === "/api/state") return sendJson(res, 200, current().payload);
-    if (req.method === "GET" && p === "/api/stream") return stream(req, res);
+    if (req.method === "GET" && p === "/api/stream") return stream(req, res, auth);
 
     // Sessions
     if (req.method === "GET" && (m = p.match(/^\/api\/sessions\/([^/]+)\/activity$/))) {
@@ -2366,9 +2472,14 @@ export async function startHub(options = {}) {
     setInterval(guard("prompt-scan", scanPromptsTick), 2000),
     setInterval(guard("sweep", () => store.sweep()), 10_000),
     setInterval(guard("persist", () => store.persist()), 2000),
-    setInterval(guard("prune", () => store.pruneActivity()), 60_000),
+    setInterval(guard("prune", () => {
+      store.pruneActivity();
+      if (store.pruneBrowsers(SESSION_IDLE_MS)) closeRevokedStreams();
+    }), 60_000),
     setInterval(guard("tick", () => {
       noteAtlasLive();
+      // A token rotated by `npm run rotate-token` takes over here, if no caller brought it up first.
+      agentToken.load();
       if (sseClients.size) emit("tick", JSON.stringify(tickPayload()));
     }), options.tickIntervalMs ?? 15_000),
   ];
@@ -2392,7 +2503,7 @@ export async function startHub(options = {}) {
     scanStopped = true;
     for (const t of timers) clearInterval(t);
     clearTimeout(matchTimer);
-    for (const res of sseClients) res.end();
+    for (const res of sseClients.keys()) res.end();
     sseClients.clear();
     await new Promise((resolve) => {
       server.close(() => resolve());
@@ -2405,7 +2516,15 @@ export async function startHub(options = {}) {
     store.close();
   }
 
-  return { port, token, url: `http://127.0.0.1:${port}`, store, server, close, state: () => current().payload, scanPrompts: scanAllPrompts, planner, tickPlanner, tickNudges, tickAtlas, tickAutomations, noteAtlasLive, tickNeedsToast };
+  return {
+    port,
+    // The agent token as it is now (rotating it changes this).
+    get token() {
+      return agentToken.current;
+    },
+    signInUrl: (opts) => `http://127.0.0.1:${port}/login?code=${signInCode(home, opts)}`,
+    url: `http://127.0.0.1:${port}`, store, server, close, state: () => current().payload, scanPrompts: scanAllPrompts, planner, tickPlanner, tickNudges, tickAtlas, tickAutomations, noteAtlasLive, tickNeedsToast,
+  };
 }
 
 function extensionInstallDir() {
@@ -2415,12 +2534,19 @@ function extensionInstallDir() {
 async function main() {
   const home = hubHome();
   if (process.argv.includes("--print-url")) {
-    const token = loadOrCreateToken(home);
+    // A single-use sign-in link. `--valid <minutes>` keeps it longer than the usual 15 minutes (at most a day).
+    const i = process.argv.indexOf("--valid");
+    const minutes = i > 0 ? Number(process.argv[i + 1]) : 15;
+    if (!Number.isFinite(minutes) || minutes < 1 || minutes > 1440) {
+      console.error("--valid takes a number of minutes from 1 to 1440");
+      process.exit(1);
+    }
+    loadOrCreateToken(home);
     let port = Number(process.env.AGENT_HUB_PORT || DEFAULT_PORT);
     try {
       port = JSON.parse(fs.readFileSync(path.join(home, "hub.json"), "utf8")).port || port;
     } catch {}
-    console.log(`http://127.0.0.1:${port}/login?token=${token}`);
+    console.log(`http://127.0.0.1:${port}/login?code=${signInCode(home, { ttlMs: minutes * 60_000 })}`);
     return;
   }
   // Output that isn't a terminal is the log a sidecar opened (hub.log): it never gets the token, and it's kept small.
@@ -2442,7 +2568,7 @@ async function main() {
   }
   const installed = fs.existsSync(path.join(extensionInstallDir(), "extension.mjs"));
   const disabled = fs.existsSync(path.join(home, "disabled"));
-  for (const line of startupLines({ version: VERSION, url: hub.url, token: hub.token, autostarted: !!process.env.AGENT_HUB_AUTOSTARTED, toTerminal })) console.log(line);
+  for (const line of startupLines({ version: VERSION, url: hub.url, token: hub.token, signInUrl: toTerminal ? hub.signInUrl() : null, autostarted: !!process.env.AGENT_HUB_AUTOSTARTED, toTerminal })) console.log(line);
   console.log(
     installed
       ? `Sidecar extension: installed (${extensionInstallDir()})`

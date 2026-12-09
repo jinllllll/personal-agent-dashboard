@@ -16,15 +16,15 @@ function withHome(fn) {
   }
 }
 
-test("the sign-in link goes to a terminal only; a log gets the token's fingerprint", () => {
+test("the sign-in link goes to a terminal only, and never holds the token; a log gets the token's fingerprint", () => {
   const url = "http://127.0.0.1:7788";
   const logged = startupLines({ version: "9.9.9", url, token: TOKEN, autostarted: true, toTerminal: false }).join("\n");
   assert.ok(!logged.includes(TOKEN));
   assert.match(logged, /started by a sidecar/);
   assert.ok(logged.includes(`token ${tokenFingerprint(TOKEN)}`) && /npm run url/.test(logged));
   assert.match(tokenFingerprint(TOKEN), /^[0-9a-f]{8}$/);
-  const shown = startupLines({ version: "9.9.9", url, token: TOKEN, toTerminal: true }).join("\n");
-  assert.ok(shown.includes(`${url}/login?token=${TOKEN}`));
+  const shown = startupLines({ version: "9.9.9", url, token: TOKEN, signInUrl: `${url}/login?code=one-time`, toTerminal: true }).join("\n");
+  assert.ok(shown.includes(`${url}/login?code=one-time`) && !shown.includes(TOKEN));
 });
 
 test("at start the hub scrubs the token from every log it kept, and keeps hub.log under 1 MB", () => {

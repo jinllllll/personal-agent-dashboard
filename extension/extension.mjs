@@ -25,7 +25,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-const VERSION = "0.5.0";
+const VERSION = "0.6.0";
 const TRIGGER_SOURCE = "automation-agent-hub";
 const HOME = process.env.AGENT_HUB_HOME || path.join(os.homedir(), ".agent-hub");
 const FILES = {
@@ -766,7 +766,12 @@ async function pollLoop() {
       }
       const url = `${hub.base}/api/outbox/${encodeURIComponent(sessionId)}?wait=${POLL_WAIT_MS}&pid=${process.pid}${runtimePid ? `&ppid=${runtimePid}` : ""}`;
       const started = Date.now();
-      const res = await fetch(url, { headers: { Authorization: `Bearer ${hub.token}` }, signal: AbortSignal.timeout(POLL_WAIT_MS + 10_000) });
+      // Messages are claimed with a POST (a read never takes them); a hub before 0.10 only knows the GET.
+      let res = await fetch(url, { method: "POST", headers: headers(hub), body: "{}", signal: AbortSignal.timeout(POLL_WAIT_MS + 10_000) });
+      if (res.status === 404 || res.status === 405) {
+        await res.body?.cancel?.();
+        res = await fetch(url, { headers: { Authorization: `Bearer ${hub.token}` }, signal: AbortSignal.timeout(POLL_WAIT_MS + 10_000) });
+      }
       if (!res.ok) {
         await res.body?.cancel?.();
         throw new Error(`HTTP ${res.status}`);

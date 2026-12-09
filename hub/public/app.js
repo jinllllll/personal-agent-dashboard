@@ -481,8 +481,9 @@
   };
   const drag = { id: null }; // the priority being dragged
   const drafts = new Map(); // text typed into inputs, kept across re-renders
+  const prefillsApplied = new Set(); // Settings choices prefilled from a command-line link, each applied once
   const sent = new Map(); // review item id -> time an answer was posted from this page
-  const cache = { task: new Map(), activity: new Map(), week: new Map(), sessions: new Map() };
+  const cache = { task: new Map(), activity: new Map(), week: new Map(), sessions: new Map(), access: new Map() };
   const overlays = []; // close functions, topmost last
 
   const orchName = () => S?.settings?.orchestrator_name || S?.orchestrator?.name || "Atlas";
@@ -841,7 +842,9 @@
     if (parts[0] === "week") return { page: "week", key: parts[1] || null };
     if (parts[0] === "agent" && parts[1]) return { page: "agent", key: parts[1], task: q.get("task") };
     if (parts[0] === "review") return { page: "review", item: parts[1] || null };
-    if (["schedule", "usage", "settings"].includes(parts[0])) return { page: parts[0] };
+    // `npm run atlas` and `npm run curator` print a Settings link that prefills the choice (it isn't saved until Save).
+    if (parts[0] === "settings") return { page: "settings", prefill: { atlas: q.get("atlas"), curator: q.get("curator") } };
+    if (["schedule", "usage"].includes(parts[0])) return { page: parts[0] };
     return { page: "today" };
   }
   function go(hash) {
@@ -1027,7 +1030,7 @@
     const logo = h("span", { class: "logo big" }, icon("logo"));
     if (!conn.auth) {
       return h("div", { class: "boot" }, h("div", { class: "boot-card" }, logo, h("h1", {}, "Sign in to Agent Hub"),
-        h("p", {}, "This browser doesn't have the hub's token yet. In the agent-hub folder run ", h("code", {}, "npm run url"), " and open the link it prints.")));
+        h("p", {}, "This browser isn't signed in. In the agent-hub folder run ", h("code", {}, "npm run url"), " and open the link it prints: it works once, for 15 minutes.")));
     }
     if (conn.online === false) {
       return h("div", { class: "boot" }, h("div", { class: "boot-card" }, logo, h("h1", {}, "Agent Hub is offline"),
@@ -2081,7 +2084,20 @@
     const unflagAgent = (a, btn) => act(btn, () => api("POST", `/api/agents/${enc(a.key)}/override`, { flagged: false }), `${a.name} unflagged`);
     const unflagTask = (t, btn) => act(btn, () => api("POST", `/api/tasks/${enc(t.id)}/flag`, { flagged: false }), "Task unflagged");
     const unhideTask = (t, btn) => act(btn, () => api("POST", `/api/tasks/${enc(t.id)}/review`, { action: "unhide" }), "Task is visible again");
+    // A choice prefilled from the command line (P10): it's a draft until Save, and applied only once.
+    const pre = ui.route.prefill || {};
+    const prefilled = [];
+    for (const [k, draft, card] of [["atlas", "set:planner", "Atlas"], ["curator", "set:curator", "Curator"]]) {
+      const id = pre[k];
+      if (!id) continue;
+      if (!prefillsApplied.has(`${draft}:${id}`)) {
+        prefillsApplied.add(`${draft}:${id}`);
+        drafts.set(draft, id);
+      }
+      if (drafts.get(draft) === id) prefilled.push(card);
+    }
     return h("div", { class: "narrow settings" },
+      prefilled.length ? infoLine(`Prefilled from the command line: press Save in the ${prefilled.join(" and the ")} card${prefilled.length > 1 ? "s" : ""} to keep it. Nothing changes until you do.`, { ic: "edit", tone: "blue" }) : null,
       atlasSettingsCard(sessionSelect, allSessions),
       h("section", { class: "card pad" },
         h("h2", { class: "panel-title" }, "Curator"),
@@ -2123,6 +2139,7 @@
           hiddenAgents.map((a) => h("div", { class: "lrow" }, avatar(a, "xs"), h("span", { class: "grow" }, a.name, h("span", { class: "tag" }, "hidden agent")), h("button", { class: "btn sm soft", onclick: (e) => unhideAgent(a, e.currentTarget) }, "Show"))),
           hiddenTasks.slice(0, 30).map((t) => h("div", { class: "lrow" }, icon("eyeOff"), h("span", { class: "grow" }, t.title, h("span", { class: "tag" }, "hidden task")), h("button", { class: "btn sm soft", onclick: (e) => unhideTask(t, e.currentTarget) }, "Show"))))
           : h("p", { class: "muted" }, "Nothing is hidden or flagged. Flag agents and tasks with their flag button; hide an agent with Edit on its page.")),
+      accessCard(row),
       h("section", { class: "card pad" },
         h("h2", { class: "panel-title" }, "Hub"),
         h("div", { class: "kvs" },
@@ -2132,6 +2149,36 @@
           row("Auto-start", S.hub.autostart ? "On: a sidecar restarts the hub when it's down" : "Off (run npm run install-extension to turn it on)"),
           row("Kill switch", S.hub.killSwitch ? "On: sidecars are inert (npm run enable)" : "Off (npm run disable turns it on)"),
           row("Copilot app data", S.hub.appDb?.ok ? "Readable (read-only)" : `Unavailable${S.hub.appDb?.error ? `: ${cut(S.hub.appDb.error, 80)}` : ""}`))));
+  }
+
+  // Who can use the hub: the browsers you signed in, and the agent token the sidecars and Atlas read.
+  function accessCard(row) {
+    const c = ensure(cache.access, "me", "/api/access", 10_000);
+    const a = c.data;
+    const head = [h("h2", { class: "panel-title" }, "Access"),
+      h("p", { class: "sub" }, "A browser signs in with a single-use link from ", h("code", {}, "npm run url"), ". The sidecars and Atlas use the agent token in ",
+        h("code", {}, "~/.agent-hub/token"), ": it can report in, deliver messages, write Atlas's drafts and add to your list, but it can't answer, approve, message sessions or change settings.")];
+    if (!a) return h("section", { class: "card pad" }, head, h("p", { class: "muted small" }, c.error ? cut(c.error.message, 160) : "Loading…"));
+    const others = a.browsers.filter((b) => !b.current).length;
+    const refresh = () => {
+      cache.access.clear();
+      rerender();
+    };
+    const rotate = (btn) => {
+      if (!window.confirm("Rotate the agent token? The sidecars and Atlas move to the new one by themselves, and the old one keeps working for an hour.")) return;
+      act(btn, () => api("POST", "/api/access/rotate-token", {}), "Agent token rotated").then(refresh);
+    };
+    return h("section", { class: "card pad" }, head,
+      h("div", { class: "kvs" },
+        row("Signed-in browsers", h("div", {}, a.browsers.map((b) => h("div", {}, `${b.name}${b.current ? " (this one)" : ""} · since ${timeLabel(b.createdAt)} · last seen ${agoText(b.lastSeen) || "just now"}`)))),
+        row("Agent token", `fingerprint ${a.token.fingerprint}${a.token.rotatedAt ? ` · rotated ${timeLabel(a.token.rotatedAt)}` : ""}`)),
+      h("div", { class: "row gap" },
+        h("button", {
+          class: "btn soft",
+          disabled: !others,
+          onclick: (e) => act(e.currentTarget, () => api("POST", "/api/access/sign-out-others", {}), (r) => `Signed out ${plural(r.signedOut, "browser")}`).then(refresh),
+        }, others ? `Sign out ${plural(others, "other browser")}` : "No other browsers"),
+        h("button", { class: "btn soft", onclick: (e) => rotate(e.currentTarget) }, icon("refresh"), "Rotate the agent token")));
   }
 
   function atlasSettingsCard(sessionSelect, allSessions = []) {
@@ -2261,12 +2308,15 @@
       },
     }, WEEKDAY_NAMES.map((name, i) => h("option", { value: String(i), selected: Number(val("weekly_day")) === i }, name)));
     const notif = h("input", { type: "checkbox", checked: !!val("notifications"), onchange: (e) => drafts.set("plan:notifications", e.target.checked) });
+    // Comma-separated in the box, a list in the settings.
+    const leaveOut = draftInput("input", "plan:leave_out_meetings", { class: "input", value: (s.leave_out_meetings || []).join(", "), placeholder: "None", maxlength: "600" });
     const save = async (btn) => {
       const body = Object.fromEntries(FIELDS.map((k) => [k, val(k)]));
       body.weekly_day = Number(body.weekly_day);
       body.notifications = notif.checked;
+      body.leave_out_meetings = String(leaveOut.value || "").split(",").map((x) => x.trim()).filter(Boolean);
       if (await act(btn, () => api("PUT", "/api/planner/settings", body), "Planning times saved")) {
-        for (const k of FIELDS) drafts.delete(`plan:${k}`);
+        for (const k of [...FIELDS, "leave_out_meetings"]) drafts.delete(`plan:${k}`);
         rerender();
       }
     };
@@ -2277,7 +2327,8 @@
         field("Plan your day (only if nothing is planned)", time("plan_at")),
         field("Check-in (priorities nobody has touched)", time("checkin_at")),
         field("Wrap-up and diary", time("wrapup_at")),
-        field("Weekly review", h("div", { class: "row gap-s nowrap" }, day, time("weekly_at")))),
+        field("Weekly review", h("div", { class: "row gap-s nowrap" }, day, time("weekly_at"))),
+        field("Leave out meetings whose title contains (comma-separated)", leaveOut)),
       h("label", { class: "check" }, notif, h("span", {}, "Show nudges as Windows notifications too (they always show in the bell), and one when something new needs you")),
       h("p", { class: "muted small" }, "Something new that needs you (a question, plan, permission or blocked automation still waiting after a minute) comes as one notification, batched, never at night or on a muted day. Clicking a notification opens the dashboard in your default browser. If that browser isn't signed in to the hub yet, run ",
         h("code", {}, "npm run url"), " once and open the link it prints there. Notifications never contain your token."),

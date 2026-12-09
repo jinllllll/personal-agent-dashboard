@@ -5,8 +5,9 @@ import path from "node:path";
 import { newSessionState, applyEvent, activityLine } from "./reducer.mjs";
 
 // hub.db's schema version (PRAGMA user_version). Raise it with every change to the tables here or in planner.mjs; an
-// existing hub.db from before is copied to backups/ first. 0 is every hub.db before Agent Hub 0.8.
-export const SCHEMA_VERSION = 1;
+// existing hub.db from before is copied to backups/ first. 0 is every hub.db before Agent Hub 0.8; 2 adds signed-in
+// browsers and used sign-in links (0.10).
+export const SCHEMA_VERSION = 2;
 
 /** "20261207-091500" in local time, for backup names. */
 function stamp(t = Date.now()) {
@@ -125,6 +126,16 @@ export class Store {
         kind TEXT,
         resolution TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS browser_sessions (
+        hash TEXT PRIMARY KEY,
+        created_at INTEGER NOT NULL,
+        last_seen INTEGER NOT NULL,
+        agent TEXT
+      );
+      CREATE TABLE IF NOT EXISTS signin_used (
+        nonce TEXT PRIMARY KEY,
+        expires_at INTEGER NOT NULL
+      );
     `);
     // Columns added after v0.2; ALTER is a no-op error when they already exist.
     for (const sql of ["ALTER TABLE activity ADD COLUMN kind TEXT", "ALTER TABLE outbox ADD COLUMN ref TEXT"]) {
@@ -183,7 +194,15 @@ export class Store {
       setOverride: this.db.prepare(
         "INSERT INTO item_overrides (key, json, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET json = excluded.json, updated_at = excluded.updated_at"),
       deleteOverride: this.db.prepare("DELETE FROM item_overrides WHERE key = ?"),
+      addBrowser: this.db.prepare("INSERT INTO browser_sessions (hash, created_at, last_seen, agent) VALUES (?, ?, ?, ?)"),
+      seeBrowser: this.db.prepare("UPDATE browser_sessions SET last_seen = ? WHERE hash = ?"),
+      dropBrowser: this.db.prepare("DELETE FROM browser_sessions WHERE hash = ?"),
+      useSignIn: this.db.prepare("INSERT OR IGNORE INTO signin_used (nonce, expires_at) VALUES (?, ?)"),
+      pruneSignIns: this.db.prepare("DELETE FROM signin_used WHERE expires_at < ?"),
     };
+    // Signed-in browsers, by the hash of their cookie (the cookie itself is never stored).
+    this.browsers = new Map(this.db.prepare("SELECT hash, created_at, last_seen, agent FROM browser_sessions").all()
+      .map((r) => [r.hash, { hash: r.hash, createdAt: r.created_at, lastSeen: r.last_seen, savedAt: r.last_seen, agent: r.agent ?? null }]));
     this.settings = new Map(this.db.prepare("SELECT key, value FROM settings").all().map((r) => [r.key, parse(r.value, null)]));
     this.overrides = Object.fromEntries(this.db.prepare("SELECT key, json FROM item_overrides").all().map((r) => [r.key, parse(r.json, {})]));
     // v0.4: flags replace pins. A pinned agent becomes a flagged one, once.
@@ -436,6 +455,65 @@ export class Store {
       this.settings.set(key, value);
       this.q.setSetting.run(key, JSON.stringify(value));
     }
+  }
+
+  // ----- signed-in browsers -----
+
+  addBrowser(hash, agent = null, now = Date.now()) {
+    const b = { hash, createdAt: now, lastSeen: now, savedAt: now, agent: agent ? String(agent).slice(0, 300) : null };
+    this.q.addBrowser.run(hash, now, now, b.agent);
+    this.browsers.set(hash, b);
+    return b;
+  }
+
+  /** The signed-in browser with this cookie hash, or null once it's been idle too long. Notes that it's back. */
+  browser(hash, idleMs, now = Date.now()) {
+    const b = this.browsers.get(hash);
+    if (!b) return null;
+    if (now - b.lastSeen > idleMs) {
+      this.dropBrowser(hash);
+      return null;
+    }
+    b.lastSeen = now;
+    // Saved at most every 10 minutes.
+    if (now - b.savedAt > 10 * 60_000) {
+      this.q.seeBrowser.run(now, hash);
+      b.savedAt = now;
+    }
+    return b;
+  }
+
+  /** Signs out the browsers that haven't been back for `idleMs`; returns how many. */
+  pruneBrowsers(idleMs, now = Date.now()) {
+    let n = 0;
+    for (const b of [...this.browsers.values()]) {
+      if (now - b.lastSeen <= idleMs) continue;
+      this.dropBrowser(b.hash);
+      n += 1;
+    }
+    return n;
+  }
+
+  dropBrowser(hash) {
+    this.browsers.delete(hash);
+    this.q.dropBrowser.run(hash);
+  }
+
+  /** Signs out every browser but `keep`; returns how many. */
+  dropBrowsersExcept(keep) {
+    let n = 0;
+    for (const hash of [...this.browsers.keys()]) {
+      if (hash === keep) continue;
+      this.dropBrowser(hash);
+      n += 1;
+    }
+    return n;
+  }
+
+  /** Marks a sign-in link used. False if it already was. */
+  useSignIn(nonce, expiresAt, now = Date.now()) {
+    this.q.pruneSignIns.run(now);
+    return this.q.useSignIn.run(nonce, expiresAt).changes === 1;
   }
 
   /**

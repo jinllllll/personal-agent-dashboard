@@ -38,6 +38,8 @@ export const DEFAULT_SETTINGS = Object.freeze({
   work_from: "08:00",
   work_until: "18:00",
   curate_every: 30,
+  // Meetings whose title contains any of these, in any case, never show in your day (none by default).
+  leave_out_meetings: Object.freeze([]),
 });
 // Nudges never fire at night, not even one that was missed while the hub was down.
 export const QUIET_FROM = "21:00";
@@ -196,6 +198,17 @@ export function validateSettings(patch, current) {
     if (!Number.isInteger(patch.curate_every) || patch.curate_every < 15 || patch.curate_every > 240) bad("curate_every must be 15 to 240 minutes");
     next.curate_every = patch.curate_every;
   }
+  if ("leave_out_meetings" in patch) {
+    const list = patch.leave_out_meetings;
+    if (!Array.isArray(list) || list.length > 10) bad("leave_out_meetings must be a list of at most 10 words or phrases");
+    const seen = new Set();
+    next.leave_out_meetings = list.map((w, i) => {
+      if (typeof w !== "string") bad(`leave_out_meetings[${i}] must be a string`);
+      const s = w.replace(/\s+/g, " ").trim();
+      if (s.length > 60) bad(`leave_out_meetings[${i}] is longer than 60 characters`);
+      return s;
+    }).filter((s) => s && !seen.has(s.toLowerCase()) && seen.add(s.toLowerCase()));
+  }
   if (!(next.plan_at < next.checkin_at && next.checkin_at < next.wrapup_at)) bad("the plan prompt, check-in and wrap-up must come in that order");
   if (!(next.atlas_plan_at <= next.plan_at)) bad("Atlas drafts the plan before the plan prompt, so atlas_plan_at can't be after plan_at");
   if (!(next.work_from < next.work_until)) bad("work_from must come before work_until");
@@ -256,12 +269,14 @@ const optText = (value, max, where) => {
  * The optional "your day" block Atlas can add to a plan: a line about the day, meetings, asks waiting on the user (from
  * email or Teams, through WorkIQ), and notes. It's kept in hub.db only and never logged.
  */
-// The user doesn't want office hours in their day: any meeting with "Office Hour" in its title, in any case.
-const OFFICE_HOUR = /office hour/i;
-/** A day block without the office hours, so they're never shown or counted (blocks stored before the rule included). */
-export function withoutOfficeHours(block) {
-  if (!block?.meetings?.length) return block;
-  const meetings = block.meetings.filter((m) => !OFFICE_HOUR.test(m?.title || ""));
+/**
+ * A day block without the meetings the user leaves out (Settings: "Leave out meetings whose title contains…", none by
+ * default): any meeting whose title contains one of `patterns`, in any case. They're never shown or counted.
+ */
+export function withoutLeftOut(block, patterns = []) {
+  const words = (patterns || []).map((p) => String(p).toLowerCase()).filter(Boolean);
+  if (!block?.meetings?.length || !words.length) return block;
+  const meetings = block.meetings.filter((m) => !words.some((w) => String(m?.title || "").toLowerCase().includes(w)));
   if (meetings.length === block.meetings.length) return block;
   const rest = { ...block, meetings };
   return rest.summary || rest.meetings.length || rest.asks?.length || rest.notes ? rest : null;
@@ -294,7 +309,7 @@ export function cleanDayBlock(value, where = "day") {
     }),
     notes: optText(value.notes, 1000, `${where}.notes`),
   };
-  return withoutOfficeHours(block.summary || block.meetings.length || block.asks.length || block.notes ? block : null);
+  return block.summary || block.meetings.length || block.asks.length || block.notes ? block : null;
 }
 
 const parse = (json, fallback) => {
@@ -1304,9 +1319,10 @@ export class Planner {
       draftAt: r?.draft_at ?? null,
       // The hub's diary draft, kept as the record when the day closed itself without one from the user or Atlas.
       recordMd: r?.record_md ?? null,
-      // Atlas's "your day" block, what the user removed from its plans, the deferrals they chose to keep, and when
-      // they last reordered (after which Atlas keeps their order).
-      dayBlock: withoutOfficeHours(parse(r?.day_json, null)),
+      // Atlas's "your day" block (as sent, and without the meetings the user leaves out), what the user removed from
+      // its plans, the deferrals they chose to keep, and when they last reordered (after which Atlas keeps their order).
+      dayBlockSent: parse(r?.day_json, null),
+      dayBlock: withoutLeftOut(parse(r?.day_json, null), this.settings().leave_out_meetings),
       removed: parse(r?.removed_json, []),
       kept: parse(r?.kept_json, []),
       reorderedAt: r?.reordered_at ?? null,
@@ -1321,8 +1337,10 @@ export class Planner {
   }
   _setDay(day, patch) {
     const d = { ...this.dayInfo(day), ...patch };
+    // The block is kept as Atlas sent it, so changing which meetings are left out applies to earlier days too.
+    const block = "dayBlock" in patch ? patch.dayBlock : d.dayBlockSent;
     this.q.putDay.run(day, d.startedAt, d.finishedAt, d.muted ? 1 : 0, d.diaryMd, d.diaryAt, d.draftMd, d.draftAt,
-      d.dayBlock ? JSON.stringify(d.dayBlock) : null, d.removed.length ? JSON.stringify(d.removed) : null,
+      block ? JSON.stringify(block) : null, d.removed.length ? JSON.stringify(d.removed) : null,
       d.kept.length ? JSON.stringify(d.kept) : null, d.reorderedAt ?? null, d.startedAt ? d.startedBy ?? "you" : null,
       d.confirmedAt ?? null, d.finishedAt ? d.finishedBy ?? "you" : d.finishedBy === "reopened" ? "reopened" : null, d.recordMd ?? null);
     this._changed();
@@ -2289,6 +2307,9 @@ export class Planner {
         user_prompted_at: promptAt ? iso(promptAt) : null,
         directions: plan.directions.map((d) => ({ id: d.id, text: d.text, at: d.at, status: d.status, revision: d.revision, applied_revision: d.appliedRevision })),
         day: info.dayBlock,
+        // Leave meetings whose title contains any of these out of everything you write, in any case (the user's
+        // setting; the hub leaves them out of the day block too).
+        leave_out_meetings: this.settings().leave_out_meetings,
         inputs: inputsFor(idx, today),
         diary: { source: diary.source, markdown: diary.markdown, drafted_at: diary.draftedAt, edited_at: diary.editedAt, finished_at: diary.finishedAt },
         focus_goals: this.focusFor(today),

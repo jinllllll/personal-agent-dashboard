@@ -11,6 +11,7 @@ import { startHub, triggerText } from "../hub/server.mjs";
 import { Store } from "../hub/store.mjs";
 import { toastXml } from "../hub/notify.mjs";
 import { readAppDb } from "../hub/appdb.mjs";
+import { sha256 as hashOf, signInCode } from "../hub/auth.mjs";
 
 function request(port, { method = "GET", path: p, headers = {}, body } = {}) {
   return new Promise((resolve, reject) => {
@@ -49,7 +50,10 @@ async function withHub(fn, extra = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-test-"));
   const hub = await startHub({ home, copilotHome: home, appDbPath: null, tail: false, port: 0, writeHubInfo: false, runtimeTtlMs: 0, log: () => {}, ...extra });
   const bearer = { Authorization: `Bearer ${hub.token}` };
-  const browser = { Cookie: `agent_hub=${hub.token}`, Origin: `http://127.0.0.1:${hub.port}` };
+  // A signed-in browser. The sign-in link itself, and its notice, have their own test.
+  const cookie = crypto.randomBytes(32).toString("base64url");
+  hub.store.addBrowser(hashOf(cookie), "test");
+  const browser = { Cookie: `agent_hub=${cookie}`, Origin: `http://127.0.0.1:${hub.port}` };
   const state = async () => (await request(hub.port, { path: "/api/state", headers: bearer })).json;
   const sessions = async () => (await request(hub.port, { path: "/api/sessions", headers: bearer })).json;
   try {
@@ -96,13 +100,122 @@ test("rejects missing tokens, foreign Hosts and cross-origin browser writes", as
 });
 
 test("the dashboard page is served with a strict CSP", async () => {
-  await withHub(async ({ port }) => {
+  await withHub(async ({ port, browser }) => {
     const page = await request(port, { path: "/" });
     assert.equal(page.status, 200);
     assert.match(page.headers["content-security-policy"], /script-src 'self'; style-src 'self'/);
     assert.equal(page.headers["x-frame-options"], "DENY");
   });
 });
+
+test("scopes: the agent token reports in, takes messages, writes Atlas's drafts and adds to your list; everything else is yours alone", async () => {
+  const logs = [];
+  await withHub(async ({ port, bearer, browser, state }) => {
+    const call = (method, p, headers, body = method === "GET" ? undefined : {}) => request(port, { method, path: p, headers, body }).then((r) => r.status);
+    // The agent token: 403 where only you may act, including signing a browser in with it.
+    for (const [method, p] of [
+      ["POST", "/api/answers"], ["PUT", "/api/settings"], ["PUT", "/api/planner/settings"], ["POST", "/api/sessions/s1/messages"],
+      ["POST", "/api/tasks"], ["POST", "/api/open-in-copilot"], ["POST", "/api/review/mark-all"], ["POST", "/api/plan/directions"],
+      ["POST", "/api/atlas/check"], ["POST", "/api/curator/refresh"], ["POST", "/api/access/rotate-token"], ["PATCH", "/api/planner/priorities/x"],
+    ]) assert.equal(await call(method, p, bearer), 403, `${method} ${p}`);
+    assert.equal((await request(port, { path: `/login?token=${encodeURIComponent(bearer.Authorization.slice(7))}` })).status, 403, "the agent token never signs a browser in");
+    const added = await request(port, { method: "POST", path: "/api/planner/priorities", headers: bearer, body: { text: "Read the wombat notes" } });
+    assert.equal(added.status, 201, "but it still adds to your list");
+    assert.equal((await state()).planner.priorities.find((p) => p.id === added.json.id).origin, "agent");
+    // Your browser: 403 on what only the sidecars and Atlas do.
+    for (const [method, p] of [["POST", "/api/ingest"], ["POST", "/api/outbox/s1?wait=0"], ["GET", "/api/outbox/s1?wait=0&pid=7"], ["PUT", "/api/plan/draft"],
+      ["PUT", "/api/plan/day"], ["PUT", "/api/curator/overlay"], ["PUT", "/api/curator/diary-draft"], ["POST", "/api/atlas/check/x"]]) {
+      assert.equal(await call(method, p, browser), 403, `${method} ${p}`);
+    }
+    assert.equal(await call("PUT", "/api/settings", browser), 200);
+    assert.equal(await call("GET", "/api/state", {}), 401);
+
+    // A sidecar from 0.6 claims with a POST; an older one with a GET that names its pid. A read without one claims nothing.
+    await ingest(port, bearer, "s1", []);
+    const send = (text) => request(port, { method: "POST", path: "/api/sessions/s1/messages", headers: browser, body: { text, mode: "enqueue" } });
+    await send("by post");
+    assert.deepEqual((await request(port, { method: "POST", path: "/api/outbox/s1?wait=0&pid=42", headers: bearer, body: {} })).json.messages.map((m) => m.text), ["by post"]);
+    await send("by get");
+    assert.equal(await call("GET", "/api/outbox/s1?wait=0", bearer), 400);
+    assert.deepEqual((await request(port, { path: "/api/outbox/s1?wait=0&pid=42", headers: bearer })).json.messages.map((m) => m.text), ["by get"]);
+    assert.ok(logs.some((l) => /PUT \/api\/settings by you \(browser [0-9a-f]{6}\)/.test(l)) && logs.some((l) => /POST \/api\/planner\/priorities by the agent token/.test(l)),
+      "writes say who made them");
+    assert.ok(!logs.some((l) => /\/api\/outbox|\/api\/ingest/.test(l)), "but not the sidecars' own traffic");
+  }, { log: (...a) => logs.push(a.join(" ")) });
+});
+
+test("sign-in: a link works once, for 15 minutes; each new browser is announced; you can sign the others out", async () => {
+  const notes = [];
+  await withHub(async ({ hub, home, port, browser }) => {
+    const open = (url) => request(port, { path: new URL(url).pathname + new URL(url).search, headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0) Chrome/130.0 Edg/130.0" } });
+    const otherStream = openStream(port, browser);
+    const link = hub.signInUrl();
+    const first = await open(link);
+    assert.equal(first.status, 302);
+    const cookie = /agent_hub=([^;]+)/.exec(first.headers["set-cookie"][0])[1];
+    assert.match(first.headers["set-cookie"][0], /HttpOnly; SameSite=Strict/);
+    assert.notEqual(cookie, hub.token, "the cookie is the browser's own, not the agent token");
+    assert.equal((await open(link)).status, 401, "once");
+    assert.equal((await open(`http://127.0.0.1:${port}/login?code=${signInCode(home, { now: Date.now() - 16 * 60_000 })}`)).status, 401, "expired");
+    assert.equal((await open(link.replace(/.$/, (c) => (c === "A" ? "B" : "A")))).status, 401, "tampered");
+    assert.deepEqual(notes.map((n) => [n.title, n.body.startsWith("Edge on Windows at ")]), [["A browser signed in to Agent Hub", true]]);
+
+    const mine = { Cookie: `agent_hub=${cookie}`, Origin: browser.Origin };
+    const access = (await request(port, { path: "/api/access", headers: mine })).json;
+    assert.deepEqual([access.browsers.length, access.browsers.filter((b) => b.current).length, access.token.fingerprint.length], [2, 1, 8]);
+    assert.deepEqual((await request(port, { method: "POST", path: "/api/access/sign-out-others", headers: mine, body: {} })).json.signedOut, 1);
+    assert.equal((await request(port, { path: "/api/state", headers: browser })).status, 401, "the other browser is signed out");
+    assert.equal(await otherStream.ended, "ended", "and its open stream ends with it");
+    assert.equal((await request(port, { path: "/api/state", headers: mine })).status, 200);
+  }, { notify: async (n) => notes.push(n) });
+});
+
+test("rotating the agent token: the new one works at once, the previous one for an hour, and browsers stay signed in", async () => {
+  const clock = { now: nov(24, 10, 0) };
+  await withHub(async ({ hub, home, port, bearer, browser }) => {
+    const before = hub.token;
+    const oldStream = openStream(port, bearer, 10_000);
+    const rotated = await request(port, { method: "POST", path: "/api/access/rotate-token", headers: browser, body: {} });
+    assert.equal(rotated.status, 200);
+    assert.notEqual(hub.token, before);
+    assert.equal(fs.readFileSync(path.join(home, "token"), "utf8").trim(), hub.token, "the file the sidecars and Atlas read");
+    const withToken = (t) => request(port, { path: "/api/state", headers: { Authorization: `Bearer ${t}` } }).then((r) => r.status);
+    assert.deepEqual([await withToken(hub.token), await withToken(before)], [200, 200]);
+    clock.now += 61 * 60_000;
+    assert.equal(await withToken(before), 401, "an hour later the previous one is done");
+    assert.equal(await oldStream.ended, "ended", "and a stream it opened ends");
+    assert.equal((await request(port, { path: "/api/state", headers: browser })).status, 200, "the browser is still signed in");
+    // npm run rotate-token just writes the file: the next call with the new token brings the hub along.
+    fs.writeFileSync(path.join(home, "token"), `${"n".repeat(43)}\n`);
+    clock.now += 2000;
+    assert.equal(await withToken("n".repeat(43)), 200);
+    assert.equal(bearer.Authorization.slice(7), before);
+  }, { clock: () => clock.now, tickIntervalMs: 100 });
+});
+
+/** Opens the event stream and reads it; `ended` resolves to "ended" when the hub ends it, and rejects if it's still open after `ms`. */
+function openStream(port, headers, ms = 5000) {
+  let req;
+  const ended = new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      req.destroy();
+      reject(new Error("the stream is still open"));
+    }, ms);
+    req = http.request({ host: "127.0.0.1", port, path: "/api/stream", headers: { Host: `127.0.0.1:${port}`, ...headers } }, (res) => {
+      res.resume();
+      res.on("end", () => {
+        clearTimeout(timer);
+        resolve(res.statusCode === 200 ? "ended" : `status ${res.statusCode}`);
+      });
+    });
+    req.on("error", (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    req.end();
+  });
+  return { ended };
+}
 
 /** Reads the event stream until `count` events of `type` have arrived. Returns every event read, parsed. */
 function readStream(port, headers, type, count) {
@@ -133,7 +246,7 @@ function readStream(port, headers, type, count) {
 }
 
 test("the state push leaves out the session list; GET /api/sessions has it, and the stream ticks with freshness and the live count", async () => {
-  await withHub(async ({ port, bearer, state, sessions }) => {
+  await withHub(async ({ port, bearer, state, sessions, browser }) => {
     await ingest(port, bearer, "s1", [e("user.message", { content: "hello" })]);
     const s = await state();
     assert.ok(!("sessions" in s) && !("liveSidecars" in s.hub), "the push no longer carries what changes with every event");
@@ -150,7 +263,7 @@ test("the state push leaves out the session list; GET /api/sessions has it, and 
 });
 
 test("a second hub on the same port fails before it opens its database", async () => {
-  await withHub(async ({ port }) => {
+  await withHub(async ({ port, browser }) => {
     const other = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-test-"));
     try {
       await assert.rejects(startHub({ home: other, copilotHome: other, appDbPath: null, tail: false, port, writeHubInfo: false, log: () => {} }), { code: "EADDRINUSE" });
@@ -162,7 +275,7 @@ test("a second hub on the same port fails before it opens its database", async (
 });
 
 test("the app's internal helper sessions under the Copilot home are hidden, even with a \\\\?\\ path", async () => {
-  await withHub(async ({ home, port, bearer, sessions }) => {
+  await withHub(async ({ home, port, bearer, sessions, browser }) => {
     const probe = `\\\\?\\${path.join(home, "canvas-catalog-probe")}`;
     await ingest(port, bearer, "probe", [e("session.start", { context: { cwd: probe } }), e("user.message", { content: "probe" })]);
     await ingest(port, bearer, "real", [e("session.start", { context: { cwd: "C:\\repo\\project" } }), e("user.message", { content: "work" })]);
@@ -177,7 +290,7 @@ test("a dashboard message is claimed once, then confirmed by the matching user.m
     const created = await request(port, { method: "POST", path: "/api/sessions/s1/messages", headers: browser, body: { text: "please add tests", mode: "immediate" } });
     assert.equal(created.json.message.status, "pending");
 
-    const other = await request(port, { path: "/api/outbox/s2?wait=0", headers: bearer });
+    const other = await request(port, { path: "/api/outbox/s2?wait=0&pid=42", headers: bearer });
     assert.deepEqual(other.json.messages, []);
     const first = await request(port, { path: "/api/outbox/s1?wait=0&pid=42", headers: bearer });
     assert.equal(first.json.messages.length, 1);
@@ -197,7 +310,7 @@ test("a dashboard message is claimed once, then confirmed by the matching user.m
 test("a waiting long-poll is woken by a new message", async () => {
   await withHub(async ({ port, bearer, browser }) => {
     await ingest(port, bearer, "s1", []);
-    const poll = request(port, { path: "/api/outbox/s1?wait=5000", headers: bearer });
+    const poll = request(port, { path: "/api/outbox/s1?wait=5000&pid=42", headers: bearer });
     await new Promise((r) => setTimeout(r, 100));
     await request(port, { method: "POST", path: "/api/sessions/s1/messages", headers: browser, body: { text: "wake up", mode: "enqueue" } });
     const res = await poll;
@@ -207,11 +320,11 @@ test("a waiting long-poll is woken by a new message", async () => {
 });
 
 test("a sidecar that drops its long-poll goes stale after a short grace period", async () => {
-  await withHub(async ({ hub, port, bearer }) => {
+  await withHub(async ({ hub, port, bearer, browser }) => {
     await ingest(port, bearer, "s1", []);
     const rec = hub.store.sessions.get("s1");
     await new Promise((resolve) => {
-      const req = http.request({ host: "127.0.0.1", port, path: "/api/outbox/s1?wait=5000", headers: { Host: `127.0.0.1:${port}`, ...bearer } });
+      const req = http.request({ host: "127.0.0.1", port, path: "/api/outbox/s1?wait=5000&pid=42", headers: { Host: `127.0.0.1:${port}`, ...bearer } });
       req.on("error", () => {});
       req.end();
       setTimeout(() => {
@@ -249,7 +362,7 @@ test("a sidecar that outlives its runtime doesn't keep the session live or worki
 });
 
 test("a sidecar that goes quiet without a shutdown, with no runtime pid to check, leaves its session not running", async () => {
-  await withHub(async ({ hub, port, bearer, state }) => {
+  await withHub(async ({ hub, port, bearer, state, browser }) => {
     await ingest(port, bearer, "w", [e("assistant.turn_start", { turnId: "1" })]);
     await ingest(port, bearer, "q", [e("assistant.turn_start", { turnId: "1" }), e("user_input.requested", { requestId: "q1", question: "Ship it?" })]);
     for (const id of ["w", "q"]) hub.store.sessions.get(id).sidecar.lastSeen = 0;
@@ -279,7 +392,7 @@ test("messages wait for a running runtime: an orphaned sidecar can't take them, 
 });
 
 test("a runtime pid seen dead stays dead, even if Windows reuses the number", async () => {
-  await withHub(async ({ hub, home, port, bearer, sessions }) => {
+  await withHub(async ({ hub, home, port, bearer, sessions, browser }) => {
     // The lock predates the death, so a live process with that pid now is a different process.
     inuseLock(home, "r", process.pid, new Date(Date.now() - 60_000));
     await ingest(port, bearer, "r", []);
@@ -457,7 +570,7 @@ test("opening a session from any hub page reads its result; Reopen brings it bac
 });
 
 test("a pending question puts its task in Needs you and the review queue until it completes", async () => {
-  await withHub(async ({ port, bearer, state, sessions }) => {
+  await withHub(async ({ port, bearer, state, sessions, browser }) => {
     await ingest(port, bearer, "s1", [e("assistant.turn_start", { turnId: "1" }), e("user_input.requested", { requestId: "q1", question: "Ship it?" })]);
     let s = await state();
     assert.equal((await sessions()).sessions.find((x) => x.id === "s1").state, "needs_input");
@@ -608,7 +721,7 @@ test("New task goes to the chosen agent's session or the orchestrator, and says 
     const task = (body) => request(port, { method: "POST", path: "/api/tasks", headers: browser, body });
     assert.equal((await task({ text: "Do X" })).status, 409, "no orchestrator yet");
     assert.equal((await task({ text: "Do X", agent_key: "other" })).status, 409, "'Other sessions' has no session to message");
-    await request(port, { method: "PUT", path: "/api/settings", headers: bearer, body: { orchestrator_session_id: "orch-1" } });
+    await request(port, { method: "PUT", path: "/api/settings", headers: browser, body: { orchestrator_session_id: "orch-1" } });
     const sent = await task({ text: "Do X", repo: "agent-hub" });
     assert.equal(sent.status, 201);
     assert.deepEqual([sent.json.target.sessionId, sent.json.target.live], ["orch-1", false]);
@@ -620,7 +733,7 @@ test("Ask anything goes to the orchestrator, and its reply is matched to the que
   await withHub(async ({ port, bearer, browser, state }) => {
     const ask = (text) => request(port, { method: "POST", path: "/api/orchestrator/ask", headers: browser, body: { text } });
     assert.equal((await ask("What's blocked?")).status, 409);
-    await request(port, { method: "PUT", path: "/api/settings", headers: bearer, body: { orchestrator_session_id: "orch-1", orchestrator_name: "Atlas" } });
+    await request(port, { method: "PUT", path: "/api/settings", headers: browser, body: { orchestrator_session_id: "orch-1", orchestrator_name: "Atlas" } });
     await ingest(port, bearer, "orch-1", []);
     assert.equal((await ask("What's blocked?")).status, 201);
     const polled = await request(port, { path: "/api/outbox/orch-1?wait=0&pid=42", headers: bearer });
@@ -636,8 +749,8 @@ test("Ask anything goes to the orchestrator, and its reply is matched to the que
 
 test("one Atlas: Ask Atlas and Let Atlas decide go to the session that plans the day; a separate orchestrator from before is only remembered until dismissed", async () => {
   await withHub(async ({ hub, port, bearer, browser, state }) => {
-    const settings = (body) => request(port, { method: "PUT", path: "/api/settings", headers: bearer, body }).then((r) => r.json);
-    const outbox = async (id) => (await request(port, { path: `/api/outbox/${id}?wait=0`, headers: bearer })).json.messages.map((m) => m.text);
+    const settings = (body) => request(port, { method: "PUT", path: "/api/settings", headers: browser, body }).then((r) => r.json);
+    const outbox = async (id) => (await request(port, { path: `/api/outbox/${id}?wait=0&pid=42`, headers: bearer })).json.messages.map((m) => m.text);
     // Before 0.9: the curator plans the day, and Ask went to a separate orchestrator, last asked a question there.
     await settings({ curator_session_id: "atlas-1" });
     hub.store.setSetting("orchestrator_session_id", "wombat-1");
@@ -663,16 +776,16 @@ test("one Atlas: Ask Atlas and Let Atlas decide go to the session that plans the
 test("Refresh queues one normal message to the curator session, only once it is configured", async () => {
   await withHub(async ({ port, bearer, browser }) => {
     assert.equal((await request(port, { method: "POST", path: "/api/curator/refresh", headers: browser, body: {} })).status, 409);
-    const bad = await request(port, { method: "PUT", path: "/api/settings", headers: bearer, body: { item_cutoff_days: 500 } });
+    const bad = await request(port, { method: "PUT", path: "/api/settings", headers: browser, body: { item_cutoff_days: 500 } });
     assert.equal(bad.status, 400);
-    const set = await request(port, { method: "PUT", path: "/api/settings", headers: bearer, body: { curator_session_id: "cur-1", item_cutoff_days: 2 } });
+    const set = await request(port, { method: "PUT", path: "/api/settings", headers: browser, body: { curator_session_id: "cur-1", item_cutoff_days: 2 } });
     assert.deepEqual(set.json, { curator_session_id: "cur-1", planner_session_id: null, orchestrator_session_id: "cur-1", legacy_orchestrator_session_id: null, orchestrator_name: "Atlas", item_cutoff_days: 2 });
 
     const first = await request(port, { method: "POST", path: "/api/curator/refresh", headers: browser, body: {} });
     assert.equal(first.status, 201);
     const again = await request(port, { method: "POST", path: "/api/curator/refresh", headers: browser, body: {} });
     assert.equal(again.json.deduplicated, true);
-    const polled = await request(port, { path: "/api/outbox/cur-1?wait=0", headers: bearer });
+    const polled = await request(port, { path: "/api/outbox/cur-1?wait=0&pid=42", headers: bearer });
     assert.equal(polled.json.messages.length, 1);
     assert.equal(polled.json.messages[0].mode, "enqueue");
     assert.match(polled.json.messages[0].text, /Refresh the Agent Hub agents and tasks/);
@@ -688,11 +801,11 @@ test("planner: starting the day asks the curator once; its suggestions are check
   await withHub(async ({ port, bearer, browser }) => {
     const call = (method, p, body) => request(port, { method, path: p, headers: browser, body });
     await ingest(port, bearer, "s1", [e("user.message", { content: "hello" })]);
-    await request(port, { method: "PUT", path: "/api/settings", headers: bearer, body: { curator_session_id: "cur-1" } });
+    await request(port, { method: "PUT", path: "/api/settings", headers: browser, body: { curator_session_id: "cur-1" } });
     const added = await call("POST", "/api/planner/priorities", { text: "  Ship   the export  " });
     assert.deepEqual([added.status, added.json.curator], [201, null], "the day hasn't started, so nobody is asked yet");
     assert.equal((await call("POST", "/api/planner/start", {})).json.curator, "asked");
-    const polled = await request(port, { path: "/api/outbox/cur-1?wait=0", headers: bearer });
+    const polled = await request(port, { path: "/api/outbox/cur-1?wait=0&pid=42", headers: bearer });
     assert.deepEqual(polled.json.messages.map((m) => m.text), ["Refresh the Agent Hub agents and tasks (requested from the dashboard)."]);
 
     const id = added.json.id;
@@ -714,7 +827,7 @@ test("planner: starting the day asks the curator once; its suggestions are check
 });
 
 test("planner: the curator's diary and weekly drafts are checked, and the context says what's due", async () => {
-  await withHub(async ({ port, bearer, state }) => {
+  await withHub(async ({ port, bearer, state, browser }) => {
     const put = (p, body) => request(port, { method: "PUT", path: p, headers: bearer, body });
     let ctx = (await request(port, { path: "/api/curator/context", headers: bearer })).json;
     assert.deepEqual([ctx.today.date, ctx.due.weekly_review, ctx.week?.start], ["2026-11-27", "2026-11-23", "2026-11-23"]);
@@ -760,14 +873,14 @@ test("nudges go to the desktop notifier with a dashboard link and never the toke
 
 test("giving a priority to an agent sends the task and links the priority to whoever takes it", async () => {
   await withHub(async ({ port, bearer, browser }) => {
-    await request(port, { method: "PUT", path: "/api/settings", headers: bearer, body: { orchestrator_session_id: "orch-1" } });
+    await request(port, { method: "PUT", path: "/api/settings", headers: browser, body: { orchestrator_session_id: "orch-1" } });
     await ingest(port, bearer, "orch-1", [e("user.message", { content: "hi" })]);
     const id = (await request(port, { method: "POST", path: "/api/planner/priorities", headers: browser, body: { text: "Fix the export" } })).json.id;
     const missing = await request(port, { method: "POST", path: "/api/tasks", headers: browser, body: { text: "Fix the export", priority_id: "a1b2c3d4-0000-4000-8000-000000000000" } });
     assert.equal(missing.status, 404);
     const sent = await request(port, { method: "POST", path: "/api/tasks", headers: browser, body: { text: "Fix the export", priority_id: id } });
     assert.deepEqual([sent.status, sent.json.target.sessionId, sent.json.linked_agent_key], [201, "orch-1", "other"]);
-    const polled = await request(port, { path: "/api/outbox/orch-1?wait=0", headers: bearer });
+    const polled = await request(port, { path: "/api/outbox/orch-1?wait=0&pid=42", headers: bearer });
     assert.equal(polled.json.messages.length, 1, "the unknown priority sent nothing");
     const p = (await request(port, { path: "/api/planner", headers: bearer })).json.priorities[0];
     assert.deepEqual(p.links.map((l) => l.agentKey), ["other"]);
@@ -777,7 +890,7 @@ test("giving a priority to an agent sends the task and links the priority to who
 test("Atlas's plan: drafts are checked and applied, directions reach Atlas as the user's own words, and its reply can be undone", async () => {
   await withHub(async ({ port, bearer, browser, state }) => {
     await ingest(port, bearer, "s1", [e("user.message", { content: "hello" })]);
-    await request(port, { method: "PUT", path: "/api/settings", headers: bearer, body: { curator_session_id: "cur-1" } });
+    await request(port, { method: "PUT", path: "/api/settings", headers: browser, body: { curator_session_id: "cur-1" } });
     const draft = (body) => request(port, { method: "PUT", path: "/api/plan/draft", headers: bearer, body });
     assert.equal((await draft({ revision: 0, priorities: [{ title: " " }] })).status, 400);
     const r1 = await draft({
@@ -796,7 +909,7 @@ test("Atlas's plan: drafts are checked and applied, directions reach Atlas as th
 
     const sent = await request(port, { method: "POST", path: "/api/plan/directions", headers: browser, body: { text: "Move inbox zero to the afternoon" } });
     assert.equal(sent.status, 201);
-    const polled = await request(port, { path: "/api/outbox/cur-1?wait=0", headers: bearer });
+    const polled = await request(port, { path: "/api/outbox/cur-1?wait=0&pid=42", headers: bearer });
     const msg = polled.json.messages.at(-1);
     assert.equal(msg.kind, "prompt", "the user's own words: a normal message, no automation source");
     assert.ok(msg.text.startsWith(`Plan directions from the Agent Hub dashboard (direction ${sent.json.direction.id}, for revision 1 of the plan for 2026-11-24).`));
@@ -821,7 +934,7 @@ test("Atlas's schedule: a plan job missed while Atlas is offline goes out once w
     const recorded = async () => (await state()).atlas.triggers.map((t) => [t.key, t.status]);
     const take = async () => (await request(port, { path: "/api/outbox/atlas-1?wait=0&pid=42", headers: bearer })).json.messages[0];
     const delivered = (m) => request(port, { method: "POST", path: `/api/outbox/${m.id}/ack`, headers: bearer, body: { phase: "delivered" } });
-    await request(port, { method: "PUT", path: "/api/settings", headers: bearer, body: { planner_session_id: "atlas-1" } });
+    await request(port, { method: "PUT", path: "/api/settings", headers: browser, body: { planner_session_id: "atlas-1" } });
     let r = await tick();
     assert.deepEqual([r.kind, r.status, r.reason], ["plan", "missed", "Atlas isn't running"], "offline at 8:00: missed, not queued");
     clock.now = nov(24, 8, 20);
@@ -889,8 +1002,8 @@ test("Atlas's schedule: a plan job missed while Atlas is offline goes out once w
 
 test("a scheduled job whose message expired before Atlas picked it up goes out again inside its window", async () => {
   const clock = { now: nov(24, 8, 0) };
-  await withHub(async ({ hub, port, bearer }) => {
-    await request(port, { method: "PUT", path: "/api/settings", headers: bearer, body: { planner_session_id: "atlas-1" } });
+  await withHub(async ({ hub, port, bearer, browser }) => {
+    await request(port, { method: "PUT", path: "/api/settings", headers: browser, body: { planner_session_id: "atlas-1" } });
     await ingest(port, bearer, "atlas-1", [e("session.start", {})], "0.5.0");
     const first = await hub.tickAtlas();
     assert.deepEqual([first.kind, first.status], ["plan", "sent"]);
@@ -912,7 +1025,7 @@ test("a daily job Atlas misses because it isn't running gets one notification 10
       const r = await hub.tickAtlas();
       return r && [r.kind, r.status];
     };
-    await request(port, { method: "PUT", path: "/api/settings", headers: bearer, body: { planner_session_id: atlas } });
+    await request(port, { method: "PUT", path: "/api/settings", headers: browser, body: { planner_session_id: atlas } });
     assert.deepEqual(await tick(), ["plan", "missed"]);
     clock.now = nov(24, 8, 9);
     await tick();
@@ -952,7 +1065,7 @@ test("missed jobs announced together share one notification; with notifications 
       await hub.tickAtlas();
     };
     const bell = async () => (await state()).planner.nudges.recent.map((n) => n.title);
-    await request(port, { method: "PUT", path: "/api/settings", headers: bearer, body: { planner_session_id: "atlas-1" } });
+    await request(port, { method: "PUT", path: "/api/settings", headers: browser, body: { planner_session_id: "atlas-1" } });
     await request(port, { method: "POST", path: "/api/planner/priorities", headers: browser, body: { text: "Ship the report" } });
     // Friday after 5 PM: the diary and the weekly review are both due.
     await missTwice(nov(27, 17, 0), nov(27, 17, 10));
@@ -1060,7 +1173,7 @@ test("the day block takes meetings and asks (email or Teams, https links only), 
     const d = (await state()).planner.plan.day;
     assert.deepEqual([d.meetings[0].title, d.asks[0].from, d.asks[0].source, d.asks[0].link], ["Standup", "Robin Sample", "teams", "https://example.com/messages/1"]);
 
-    await request(port, { method: "PUT", path: "/api/settings", headers: bearer, body: { planner_session_id: "atlas-2" } });
+    await request(port, { method: "PUT", path: "/api/settings", headers: browser, body: { planner_session_id: "atlas-2" } });
     await ingest(port, bearer, "atlas-2", [e("session.start", {})], "0.5.0");
     const check = await request(port, { method: "POST", path: "/api/atlas/check", headers: browser, body: { kind: "workiq" } });
     assert.equal(check.status, 201);
@@ -1142,8 +1255,8 @@ test("overdue automations come from data.db, read-only; a changed count puts one
   const notes = [];
   try {
     let unchanged = sha256(file);
-    await withHub(async ({ hub, port, bearer, state }) => {
-      const reread = () => request(port, { method: "PUT", path: "/api/settings", headers: bearer, body: {} });
+    await withHub(async ({ hub, port, bearer, state, browser }) => {
+      const reread = () => request(port, { method: "PUT", path: "/api/settings", headers: browser, body: {} });
       const tick = () => hub.tickAutomations();
       const wait = (ms) => (clock.now += ms);
       const schedule = (await state()).model.schedule;
@@ -1218,7 +1331,7 @@ test("an automation blocked on trust or a permission waits on the user, counted 
     automationRuns: [{ id: "sa-perm", run: { id: "x1", status: "failed", startedAt: minutesAgo(45), completedAt: minutesAgo(44), error: "permission denied: the shell tool needs your approval", result: "never kept" } }],
   });
   try {
-    await withHub(async ({ state }) => {
+    await withHub(async ({ state, browser }) => {
       const s = await state();
       const { model, home } = s;
       const entry = (id) => model.schedule.find((x) => x.id === id);
@@ -1262,9 +1375,9 @@ test("a wake-up counts only if Atlas came up within 5 minutes: one whose send wa
   const notes = [];
   const at = (t) => ({ timestamp: iso(t) });
   try {
-    await withHub(async ({ hub, port, bearer, state }) => {
+    await withHub(async ({ hub, port, bearer, state, browser }) => {
       const wake = async () => (await state()).atlas.wake;
-      await request(port, { method: "PUT", path: "/api/settings", headers: bearer, body: { planner_session_id: ATLAS } });
+      await request(port, { method: "PUT", path: "/api/settings", headers: browser, body: { planner_session_id: ATLAS } });
       // The run "completes", but its send was refused, so Atlas never got the message; the run's last tool is its
       // task_complete, but the send is what says why.
       await ingest(port, bearer, RUN1, [
@@ -1313,8 +1426,8 @@ test("Atlas's wake-up automation: only the session ids its prompt names are kept
 
     // A Wednesday at 13:45: the plan window has closed and the day hasn't started, so only a curation pass can be due.
     const clock = { now: nov(25, 13, 45) };
-    await withHub(async ({ hub, port, bearer, state, sessions }) => {
-      await request(port, { method: "PUT", path: "/api/settings", headers: bearer, body: { planner_session_id: ATLAS } });
+    await withHub(async ({ hub, port, bearer, state, sessions, browser }) => {
+      await request(port, { method: "PUT", path: "/api/settings", headers: browser, body: { planner_session_id: ATLAS } });
       await ingest(port, bearer, ATLAS, [e("session.start", {})], "0.5.0");
       await ingest(port, bearer, RUN, [e("session.start", {}), e("assistant.message", { content: "awake" }), e("session.task_complete", { summary: "Sent the wake-up." })], "0.5.0");
       const { model } = await state();
@@ -1339,8 +1452,8 @@ test("the curator context tells Atlas who named each session and what it sent ot
   const NAMED = "6e5d4c3b-2a19-4f08-a7e6-d5c4b3a29180";
   const file = fakeAppDb(dir, { sessions: [{ id: NAMED, title: "wombat weekly", title_source: "user", updated_at: minutesAgo(5), is_running: 1 }] });
   try {
-    await withHub(async ({ port, bearer }) => {
-      await request(port, { method: "PUT", path: "/api/settings", headers: bearer, body: { planner_session_id: ATLAS } });
+    await withHub(async ({ port, bearer, browser }) => {
+      await request(port, { method: "PUT", path: "/api/settings", headers: browser, body: { planner_session_id: ATLAS } });
       await ingest(port, bearer, NAMED, [e("user.message", { content: "Peter asked: please rename this session to Wombat report.", source: `agent-${ATLAS}` })]);
       await ingest(port, bearer, "s-other", [e("user.message", { content: "A coordinator's kickoff", source: "agent-9d8c7b6a-5f4e-4d3c-8b2a-1f0e9d8c7b6a" })]);
       const ctx = (await request(port, { path: "/api/curator/context", headers: bearer })).json;
@@ -1352,12 +1465,16 @@ test("the curator context tells Atlas who named each session and what it sent ot
   }
 });
 
-test("Atlas's standing instructions are served to it, and every scheduled job points at them; plan and diary keep office hours out", async () => {
-  await withHub(async ({ port, bearer }) => {
+test("Atlas's standing instructions are served to it, and every scheduled job points at them; plan and diary leave out the meetings you leave out", async () => {
+  await withHub(async ({ port, bearer, browser }) => {
     const res = await request(port, { path: "/api/atlas/instructions", headers: bearer });
     assert.deepEqual([res.status, res.headers["content-type"]], [200, "text/markdown; charset=utf-8"]);
     assert.ok(res.text.startsWith("# Atlas's standing instructions") && res.text.includes("only when the user asks you to"));
+    assert.ok(res.text.includes("today.leave_out_meetings"));
     assert.equal((await request(port, { path: "/api/atlas/instructions" })).status, 401, "the token is required");
+    await request(port, { method: "PUT", path: "/api/planner/settings", headers: browser, body: { leave_out_meetings: ["Wombat Hour"] } });
+    const ctx = (await request(port, { path: "/api/curator/context", headers: bearer })).json;
+    assert.deepEqual(ctx.today.leave_out_meetings, ["Wombat Hour"]);
   });
   for (const kind of ["plan", "midday", "diary", "weekly", "curate"]) {
     assert.ok(triggerText({ kind, day: "2026-11-24" }, 7788).endsWith("Standing instructions: GET /api/atlas/instructions."), kind);
@@ -1365,8 +1482,8 @@ test("Atlas's standing instructions are served to it, and every scheduled job po
   for (const kind of ["plan", "midday", "diary", "weekly"]) {
     assert.match(triggerText({ kind, day: "2026-11-24" }, 7788), /three-line summary/, `${kind} ends with a summary in Atlas's chat`);
   }
-  assert.match(triggerText({ kind: "plan", day: "2026-11-24" }), /leave office hours out/i);
-  assert.match(triggerText({ kind: "diary", day: "2026-11-24" }), /atlas_sends.*office hours out/);
+  assert.match(triggerText({ kind: "plan", day: "2026-11-24" }), /leave out the meetings the user leaves out \(today\.leave_out_meetings\)/);
+  assert.match(triggerText({ kind: "diary", day: "2026-11-24" }), /atlas_sends.*today\.leave_out_meetings/);
 });
 
 // ---------- the day runs itself (0.8) ----------
@@ -1376,7 +1493,7 @@ test("PUT /api/plan/draft: at most 5 picks, marks only on today's items, and it 
   const clock = { now: nov(24, 10, 0) };
   const iso = (t) => new Date(t).toISOString();
   await withHub(async ({ port, bearer, browser }) => {
-    await request(port, { method: "PUT", path: "/api/settings", headers: bearer, body: { planner_session_id: atlas } });
+    await request(port, { method: "PUT", path: "/api/settings", headers: browser, body: { planner_session_id: atlas } });
     const add = async (text, headers) => (await request(port, { method: "POST", path: "/api/planner/priorities", headers, body: { text } })).json.id;
     const mine = await add("Mine", browser);
     const agents = await add("From an agent", bearer);

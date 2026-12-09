@@ -1,0 +1,17 @@
+{
+  "//": "Copy this file to private.json next to it (git ignores that one) and fill it in. Everything that names you, your employer, your hosts or your repos belongs there, never in the code.",
+  "remotes": ["origin"],
+  "source": "https://git.example.com/you/agent-hub.git",
+  "github": { "login": "your-login", "repo": "your-login/agent-hub" },
+  "identities": { "you@example.com": "Your Name <12345+your-login@users.noreply.github.com>" },
+  "textMap": [
+    ["https://git.example.com/you/agent-hub", "https://github.com/your-login/agent-hub"]
+  ],
+  "exclude": [],
+  "forbidden": [
+    ["git\\.example\\.com", "i", "your internal git host"]
+  ],
+  "allowedTerms": ["Your Name"],
+  "allowedWords": [],
+  "tokenHosts": ["github.com"]
+}

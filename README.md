@@ -5,7 +5,9 @@ is an agent with its own tasks, a pipeline shows where every task stands, and a 
 collects everything that's waiting on you. You can answer questions, approve plans, review results
 and send messages without leaving the browser.
 
-Everything runs on `127.0.0.1`. Nothing leaves your machine.
+The hub and the dashboard run on `127.0.0.1`, and the hub connects to nothing else. Your sessions,
+Atlas included, are ordinary Copilot sessions: see
+[What the hub reads, keeps and sends](#what-the-hub-reads-keeps-and-sends).
 
 > **A personal project.** This isn't an official GitHub or Microsoft product, and neither company
 > supports it. It reads the GitHub Copilot app's undocumented local data, so an app update can
@@ -23,9 +25,9 @@ npm run install-extension   # the sidecar loads into every new Copilot session
 npm start                   # the hub; keep this terminal open (a running session also starts it)
 ```
 
-1. **Sign in:** run `npm run url` and open the link it prints, once. That browser stays signed in
-   to `http://127.0.0.1:7788`. New sessions load the sidecar by themselves; running ones do after
-   a restart or an extension reload.
+1. **Sign in:** run `npm run url` and open the link it prints. The link works once, within 15
+   minutes, and that browser stays signed in to `http://127.0.0.1:7788`. New sessions load the
+   sidecar by themselves; running ones do after a restart or an extension reload.
 2. **Choose Atlas:** open a Copilot session in this folder and tell it: *"You're Atlas, my Agent Hub
    assistant. Read docs/atlas.md in this folder and follow it."* The same instructions are served
    at `GET /api/atlas/instructions`, and every scheduled job points Atlas at them. In
@@ -47,6 +49,29 @@ one session you chose, which **Settings → Atlas** turns off. See [Safety model
 
 **Windows-only:** desktop notifications (elsewhere, nudges show only in the bell) and Atlas's
 **Check** buttons, which ask Atlas to run PowerShell. The rest is plain Node, but untested on macOS.
+
+### What the hub reads, keeps and sends
+
+| | What | Where it goes |
+| --- | --- | --- |
+| **Reads** | The Copilot app's local data, read-only: `~/.copilot/data.db` (sessions, Projects, automations) and each session's `events.jsonl` and `workspace.yaml`. Never account credentials. | Into `hub.db`, as far as the dashboard needs it |
+| **Keeps** | `~/.agent-hub/hub.db`: each session's state with short excerpts of its prompts and replies, your priorities, plans, diaries, reviews and nudges, Atlas's **Your day** block, your settings and your signed-in browsers (hashed). Also `hub.log`, which never holds the token, and the `token` and `signin.key` files. | Your machine only |
+| **Sends** | Messages to your sessions: the ones you send (Steer, Queue, New task, an answer, Ask Atlas, plan directions) and Atlas's scheduled jobs. Windows notifications. | Into the Copilot app, like a message you type |
+
+The hub itself sends nothing anywhere else. Each turn of a Copilot session goes to the model under
+your Copilot account, with what the session has read. For Atlas that's the hub's context (your
+sessions, what needs you, your priorities) and, with WorkIQ, your meetings, flagged email and Teams
+mentions.
+
+### What Atlas costs
+
+Atlas's turns count against your Copilot plan like any session's. With the defaults it gets a
+curation pass every 30 minutes from 8:00 to 18:00 (only when sessions changed), plus the plan,
+midday and diary jobs and Friday's review: about 15 to 20 turns a weekday, which came to about 100
+model calls on a measured day. Each call carries Atlas's whole conversation, which grows through
+the day. To spend less, raise **Curation pass every** in **Settings → Atlas** (up to 240 minutes),
+give Atlas's session a lighter model, or now and then pick a new session as Atlas. Clearing **Let
+the hub wake Atlas on this schedule** there stops the scheduled jobs altogether.
 
 ## Pages
 
@@ -133,7 +158,10 @@ one session you chose, which **Settings → Atlas** turns off. See [Safety model
   what slipped, what couldn't be done, the Backlog, where agent effort went, and next week's focus
   goals.
 - **Settings** sets Atlas (its session, name, schedule and roles), the curator, the planning times
-  and notifications, the cutoff and the theme, lists hidden and flagged items, and shows hub status.
+  and notifications, the meetings Atlas leaves out of your day, the cutoff and the theme, lists
+  hidden and flagged items, and shows hub status. **Access** lists your signed-in browsers and the
+  agent token's fingerprint, signs the other browsers out, and has **Rotate the agent token** (see
+  [Safety model](#safety-model)).
   The **Atlas** card shows each daily job over the last 5 workdays (done once its draft landed,
   else sent, missed, skipped or waiting, with the reason), today's curation passes, and how the
   last wake-up went. It warns when the curator is another session.
@@ -180,7 +208,9 @@ the curator's session).
   plan: a one-line summary, 3 to 5 priorities with a why and an owner (you, an agent, or a new
   agent), and items it suggests pushing to later. It can add a **Your day** block: today's
   meetings and the asks waiting on you (flagged email, Teams mentions), which it reads through
-  WorkIQ. The block stays in `hub.db` and is never logged. Each job ends with a three-line summary
+  WorkIQ. Meetings whose title contains anything in **Leave out meetings whose title contains**
+  (Settings, **Daily planning**; empty by default) stay out of the block, the plan and the diary.
+  The block stays in `hub.db` and is never logged. Each job ends with a three-line summary
   in Atlas's chat: what it did, what waits on you, what's next.
 - **Your changes:** the plan shows as **Proposed by Atlas**. Change, remove or add anything; your
   changes (wording, "mine", links, order, removals) stay when Atlas revises the plan.
@@ -249,8 +279,9 @@ the Backlog is cleared (marked with the week, never deleted; **Reopen** on the r
 - **Quiet:** no daily nudges on weekends, **Mute today**, and nothing between 9 PM and 7 AM. A
   nudge missed while the hub was down comes once when it's back, the same day.
 - **Signing in:** clicking a notification opens the dashboard in your default browser (Atlas's
-  notifications open Atlas in the Copilot app instead). It never carries the token, so that
-  browser may need a one-time sign-in (`npm run url`).
+  notifications open Atlas in the Copilot app instead). It never carries a credential, so that
+  browser may need a one-time sign-in (`npm run url`). Each new sign-in shows in the bell, and as
+  a notification when notifications are on.
 
 ## How it works
 
@@ -276,7 +307,9 @@ flowchart LR
 
   From 0.3.1, it also tells the hub which runtime process it belongs to, and exits within about
   10 seconds if that process is gone. From 0.4, it forwards each message's `source` and
-  `agentMode`, so the hub can tell your prompts from everything else.
+  `agentMode`, so the hub can tell your prompts from everything else. From 0.6, it claims its
+  messages with a `POST`, so no stray read can take one; the hub still accepts the `GET` of older
+  sidecars until they're gone.
 - **The hub** (`hub/server.mjs`) is a dependency-free Node server. It keeps state in SQLite
   (`node:sqlite`), builds the agent and task model (`hub/model.mjs`), streams it to the browser
   over Server-Sent Events, and serves the dashboard.
@@ -441,14 +474,18 @@ Requires Node 22.13 or later (built and tested on Node 26). From your clone:
 
 ```powershell
 npm run install-extension    # copies the sidecar to ~/.copilot/extensions/agent-hub and turns on auto-start
-npm start                    # or let a sidecar start it; in a terminal, prints a one-time login link
+npm start                    # or let a sidecar start it; in a terminal, prints a sign-in link
 ```
 
-1. Open the `http://127.0.0.1:7788/login?token=…` link once. It sets a cookie for this browser.
-   To print the link again, run `npm run url`.
+1. Open the sign-in link once: `npm run url` prints a new one whenever you need it. A link works
+   once, within 15 minutes (`npm run url -- --valid <minutes>` sets up to 1440), and sets a cookie
+   for that browser, which stays signed in until it has been away for 90 days. Each new sign-in
+   shows in the bell.
 2. New Copilot sessions load the sidecar automatically. Running sessions pick it up when they
    restart or reload extensions.
-3. Choose Atlas and the curator in **Settings**, or from the command line:
+3. Choose Atlas and the curator in **Settings**. From the command line, these print a link to
+   Settings with the session filled in, for you to check and **Save**; they change nothing
+   themselves:
    ```powershell
    npm run atlas -- <session-id>           # plans the day, answers Ask Atlas, takes "Let Atlas decide" tasks
    npm run curator -- <session-id>         # receives "Refresh" requests (Atlas, unless you split them)
@@ -488,8 +525,8 @@ The hub comes back by itself whenever any Copilot session with the sidecar is ru
   absolute path of `hub/server.mjs` and the port.
 - **Trigger:** when a sidecar can't reach the hub, it starts `node hub/server.mjs` as a hidden
   background process. Output goes to `~/.agent-hub/hub.log`, or `hub.autostart.log` if
-  `hub.log` is locked. The log never holds the token: the sign-in link only goes to a terminal, and
-  the log names the token by an 8-character fingerprint. At start the hub replaces any copy of the
+  `hub.log` is locked. The log never holds the token or a sign-in link: links only go to a
+  terminal, and the log names the token by an 8-character fingerprint. At start the hub replaces any copy of the
   token an older hub logged, and it keeps `hub.log` under 1 MB (the rest moves to `hub.log.1`).
 - **Who starts it:** only sidecars that have been running for at least 20 seconds start the hub,
   so short-lived helper sessions don't host it.
@@ -540,7 +577,14 @@ Every endpoint lives on the hub at `http://127.0.0.1:<port>`.
 
 - **Port:** the `port` field in `~/.agent-hub/hub.json` (default 7788).
 - **Authentication:** send `Authorization: Bearer <token>`, where the token is
-  `~/.agent-hub/token` with whitespace trimmed.
+  `~/.agent-hub/token` with whitespace trimmed. Read the file on each call: after a rotation the
+  previous token works for one more hour.
+- **What the token may do:** read anything, and write only what an agent writes: the sidecars'
+  reports and their messages (`/api/ingest`, `/api/outbox/…`), the curator and Atlas endpoints below
+  (`PUT /api/curator/…`, `PUT /api/plan/draft` and `/day`, `POST /api/atlas/check/…`), and new items
+  on your list (`POST /api/planner/priorities`). Every other write (answers, messages, tasks,
+  reviews, settings, opening a session, your plan's actions) needs your signed-in browser and gets
+  `403` with the token. The token never signs a browser in.
 - **Request format:** `PUT` and `POST` need `Content-Type: application/json`. The `Host` header
   must be `127.0.0.1:<port>` or `localhost:<port>`, which normal clients send. If you send an
   `Origin` header, it must be the hub's own origin. Scripts usually send none.
@@ -937,12 +981,25 @@ How the hub treats it:
   it sets `planner_session_id`; writing `null` forgets the separate orchestrator from before 0.9,
   which `legacy_orchestrator_session_id` shows until then.
 - **Cutoff range:** `item_cutoff_days` must be from 0.25 to 90.
-- **Command line:** `npm run atlas -- <id>` and `npm run curator -- <id>` do the same.
+- **Command line:** `npm run atlas -- <id>` and `npm run curator -- <id>` print
+  `http://127.0.0.1:<port>/#/settings?atlas=<id>` (or `?curator=<id>`): Settings opens with that
+  session filled in, and saves it when you press **Save**.
 - **Removed endpoint:** `PUT /api/items` (0.2) returns `410 Gone`.
 
 ## Dashboard API
 
-The browser uses these with its cookie. Scripts can use the bearer token instead.
+The browser uses these with its cookie. With the agent token, scripts can read them all but write
+only `POST /api/planner/priorities`; every other write here needs a signed-in browser (see
+[Curator API](#curator-api-for-the-always-on-agent)).
+
+**Signing in and access**
+
+| Endpoint | What it does |
+| --- | --- |
+| `GET /login?code=<code>` | Signs this browser in with a link from `npm run url`: each code works once, within its time (15 minutes unless `--valid` says otherwise). `401` for a used, expired or unknown code, and `403` for `?token=`: the agent token can't sign a browser in. |
+| `GET /api/access` | Your signed-in browsers (`id`, `name`, `current`, `createdAt`, `lastSeen`) and the agent token's `fingerprint` and `rotatedAt` |
+| `POST /api/access/sign-out-others` | Signs out every browser but this one |
+| `POST /api/access/rotate-token` | Writes a new agent token. Sidecars and Atlas read the file again, and the previous token works for one more hour. `npm run rotate-token` does the same. |
 
 **State and sessions**
 
@@ -1016,13 +1073,23 @@ The `response` shape depends on `kind`:
 | Kill switch for all sidecars | `npm run disable` creates `~/.agent-hub/disabled`. Within about 15s, sidecars stop reporting, delivering and auto-starting. `npm run enable` turns them back on. |
 | Turn off auto-start only | `npm run install-extension -- --no-autostart` |
 | Uninstall the sidecar | `npm run uninstall-extension` (also removes `launch.json`), or `Remove-Item -Recurse -Force "$HOME\.copilot\extensions\agent-hub"` |
-| Remove all hub data | Delete `~/.agent-hub`. This removes the token, `hub.db`, overrides, curator data and logs. |
+| Remove all hub data | Delete `~/.agent-hub`. This removes the token and sign-in key, `hub.db`, overrides, curator data and logs. |
 
 ## Safety model
 
-- **Local only:** the hub listens on `127.0.0.1`. Every API call needs the per-install secret in
-  `~/.agent-hub/token`. Sidecars and scripts send it as a bearer token. The browser holds it in a
-  `SameSite=Strict`, `HttpOnly` cookie.
+- **Local only:** the hub listens on `127.0.0.1`, and every API call needs one of two credentials.
+  - **Your browser:** a sign-in link from `npm run url` works once, within 15 minutes, and sets a
+    random `SameSite=Strict`, `HttpOnly` cookie for that browser (the hub keeps only its hash).
+    Each new sign-in shows in the bell. **Settings → Access** lists the browsers and signs out the
+    others.
+  - **The agent token** in `~/.agent-hub/token`, which the sidecars and Atlas send as a bearer
+    token. It reads, reports and writes what agents write: their messages, Atlas's drafts and
+    checks, and new items on your list. Answers, messages, tasks, reviews, settings, opening a
+    session and your plan's actions need your browser, so a session that reads the token still
+    can't act as you. Writes are logged with their caller (your browser or the agent token), except
+    the sidecars' routine reports.
+  - **Rotation:** **Settings → Access** or `npm run rotate-token` writes a new agent token; the
+    previous one works for another hour while sidecars and Atlas pick up the new one.
 - **Request checks:**
   - The `Host` header must be `127.0.0.1:<port>` or `localhost:<port>`, which blocks DNS rebinding.
   - Browser writes must carry a matching `Origin` and `Content-Type: application/json`.
@@ -1040,7 +1107,7 @@ The `response` shape depends on `kind`:
   as automation turns (`source: "automation-agent-hub"`) that carry no human authority, through
   0.5 sidecars only, one at a time, never with the kill switch on.
 - **Your day stays here:** priorities, diaries, reviews and nudges live in `hub.db`. Notifications
-  link to the dashboard without the token, or to Atlas's session in the Copilot app.
+  link to the dashboard without a credential, or to Atlas's session in the Copilot app.
 - **Read-only app data:** the hub opens the app's `data.db` and session logs read-only, and never
   reads account credentials. It reads app-wide automations' prompts only to spot the wake-up marker
   and the session id next to it; it doesn't keep them.
@@ -1055,21 +1122,45 @@ The `response` shape depends on `kind`:
 ## Develop
 
 ```powershell
-npm test        # reducer, model, prompts and scopes, Project cards, Needs you and To review (one count, read rules, answered live), auth/Origin/Host checks, outbox, liveness, flags, answers, review, the hub log, curator API, planner (the day's stages, the hub's fallback plan, the Backlog, D7, closing at night, schema backups), Atlas
+npm test        # reducer, model, prompts and scopes, Project cards, Needs you and To review (one count, read rules, answered live), auth (sign-in links, the agent token's scope, rotation, Origin/Host checks), outbox, liveness, flags, answers, review, the hub log, curator API, planner (the day's stages, the hub's fallback plan, the Backlog, D7, closing at night, meetings left out, schema backups), Atlas, the release gate and rewrite
 ```
 
 | Path | Purpose |
 | --- | --- |
 | `extension/extension.mjs` | The sidecar, a single self-contained file |
 | `hub/server.mjs` | HTTP API, SSE, session views, answers, the curator API, the planner API and Atlas's schedule |
+| `hub/auth.mjs` | Who may call what: route scopes, sign-in links and the agent token |
 | `hub/planner.mjs` | Priorities, leftovers and the Backlog, the day's stages, the hub's fallback plan, Atlas's plan revisions and directions, the diary, the weekly review, nudges and the schedule's timing |
 | `hub/notify.mjs` | Windows notifications through PowerShell |
 | `hub/model.mjs` | Pure agent, task, review, schedule and usage builder |
 | `hub/reducer.mjs` | Pure event-to-session-state reducer |
-| `hub/store.mjs` | SQLite state, activity, outbox, reviews, settings and overrides; the schema version and pre-update backups |
+| `hub/store.mjs` | SQLite state, activity, outbox, reviews, settings, overrides and signed-in browsers; the schema version and pre-update backups |
 | `hub/appdb.mjs` | Read-only enrichment from the app's `data.db` |
 | `hub/tail.mjs` | Incremental `events.jsonl` reader |
 | `hub/public/` | The dashboard: plain HTML, CSS and JavaScript, no build step |
+| `tools/release/` | The release tool and its public-copy gate |
+
+### Releasing
+
+```powershell
+npm run release -- 0.11.0 --dry-run     # every check, nothing committed or pushed
+npm run release -- 0.11.0               # tests, bumps, tags, pushes to your remotes, syncs the public copy
+```
+
+`npm run release` starts from a clean `main`. It stops when a remote's `main` has a commit this
+repo doesn't (the other repos are one-way copies of this one), when a commit since the last
+release isn't by one of your identities, when the tests fail, or when the public-copy gate finds
+anything: a token or key, an email address, a user-profile path, one of your real session ids,
+titles or names, or one of your own patterns. Then it bumps `package.json` and `hub/config.mjs`,
+commits `Release <version>` and adds a lightweight tag, and checks the copy again with that commit
+(if anything fails, it takes both back). Only then does it push both to each remote without forcing,
+and run `node tools/release/sync.mjs`. That rewrites the history for the public copy the same way
+every time (your public identity, your text replacements, and the paths you keep out), checks the
+result, gates it again and fast-forwards the copy on GitHub with the tag.
+
+Everything that names you, your hosts or your repos lives in `tools/release/private.json`, which
+git ignores; start from `tools/release/private.example.json`. The gate reads your Copilot app data
+and `hub.db` read-only, to know what not to publish.
 
 ## Known gaps
 
@@ -1111,8 +1202,8 @@ npm test        # reducer, model, prompts and scopes, Project cards, Needs you a
   registered the `ghapp` scheme. If the hub can't open it, the page falls back to following the
   link itself, which an app canvas blocks. Every open, and why one was refused or failed, goes to
   `~/.agent-hub/hub.log`.
-- **Single local user.** There's one shared token per install, and cookies on `127.0.0.1` are
-  shared across ports.
+- **Single local user.** There's one agent token per install, shared by every sidecar and Atlas,
+  and cookies on `127.0.0.1` are shared across ports.
 - **Atlas needs to be running.** The hub only wakes a planner session that's loaded in the Copilot
   app with a 0.5 sidecar; reload its extensions after upgrading. After the app restarts, open Atlas
   once (the missed-job notification does that in one click) or use a wake-up automation.

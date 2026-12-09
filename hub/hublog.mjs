@@ -13,13 +13,13 @@ export function tokenFingerprint(token) {
   return crypto.createHash("sha256").update(String(token)).digest("hex").slice(0, 8);
 }
 
-/** What the hub prints when it starts. The sign-in link holds the token, so it only goes to a terminal. */
-export function startupLines({ version, url, token, autostarted = false, toTerminal = false }) {
+/** What the hub prints when it starts. A terminal gets a single-use sign-in link; hub.log only the token's fingerprint. */
+export function startupLines({ version, url, token, signInUrl = null, autostarted = false, toTerminal = false }) {
   return [
     `Agent Hub ${version} listening on ${url}${autostarted ? " (started by a sidecar)" : ""}`,
-    toTerminal
-      ? `Open this link once to sign this browser in:\n  ${url}/login?token=${token}`
-      : `To sign a browser in, run \`npm run url\` in the agent-hub folder (token ${tokenFingerprint(token)}).`,
+    toTerminal && signInUrl
+      ? `Open this link to sign this browser in (it works once, for 15 minutes):\n  ${signInUrl}`
+      : `To sign a browser in, run \`npm run url\` in the agent-hub folder (agent token ${tokenFingerprint(token)}).`,
   ];
 }
 

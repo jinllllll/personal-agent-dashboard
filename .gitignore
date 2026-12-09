@@ -9,9 +9,13 @@ data/
 *.bak
 /hub.json
 /token
+/signin.key
 /launch.json
 /autostart.lock
 /disabled
+
+# The release tool's personal settings: names, hosts and repos (see tools/release/private.example.json).
+tools/release/private.json
 
 # Local tool caches
 .impeccable/

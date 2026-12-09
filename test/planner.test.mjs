@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { Store, SCHEMA_VERSION } from "../hub/store.mjs";
-import { Planner, pushTarget, cleanDayBlock, withoutOfficeHours, diaryMarkdown, indexModel } from "../hub/planner.mjs";
+import { Planner, pushTarget, cleanDayBlock, withoutLeftOut, diaryMarkdown, indexModel } from "../hub/planner.mjs";
 
 // November 2026: the 23rd is a Monday, the 27th a Friday, the 28th a Saturday.
 const at = (d, hh, mm = 0) => new Date(2026, 10, d, hh, mm).getTime();
@@ -433,17 +433,26 @@ test("an item Atlas suggests deferring stays on the list until the user moves it
     assert.deepEqual(planner.planView(day(24)).deferrals, [], "handled once it's moved");
   });
 });
-test("office hours never make the meeting list: any meeting with \"Office Hour\" in its title, in any case", () => {
-  const block = cleanDayBlock({ meetings: [
-    { start: "09:00", end: "09:30", title: "Team sync" },
-    { start: "10:00", title: "Platform Office Hours" },
-    { start: "11:00", title: "OFFICE HOUR: billing" },
-    { start: "12:00", title: "Lunch with the official hourly report" },
-  ] });
-  assert.deepEqual(block.meetings.map((m) => m.title), ["Team sync", "Lunch with the official hourly report"]);
-  assert.equal(cleanDayBlock({ meetings: [{ start: "10:00", title: "office hours" }] }), null, "nothing else in the block");
-  // A block stored before the rule is filtered when it's read.
-  assert.deepEqual(withoutOfficeHours({ meetings: [{ start: "10:00", title: "Office Hours" }], asks: [{ source: "email", from: "x", summary: "y" }] }).meetings, []);
+test("the meetings you leave out never make your day: any title containing one of your words, in any case; none by default", () => {
+  withPlanner(({ planner, set }) => {
+    set(24, 8, 0);
+    const meetings = [
+      { start: "09:00", end: "09:30", title: "Team sync" },
+      { start: "10:00", title: "Wombat Hours with platform" },
+      { start: "11:00", title: "WOMBAT HOUR: billing" },
+      { start: "12:00", title: "Quokka standup" },
+    ];
+    planner.setDayBlock(day(24), { meetings });
+    assert.equal(planner.dayInfo(day(24)).dayBlock.meetings.length, 4, "none by default");
+    assert.throws(() => planner.setSettings({ leave_out_meetings: "Wombat Hour" }), /list/);
+    assert.deepEqual(planner.setSettings({ leave_out_meetings: [" wombat  hour ", "Wombat Hour", "", "quokka"] }).leave_out_meetings, ["wombat hour", "quokka"]);
+    assert.deepEqual(planner.dayInfo(day(24)).dayBlock.meetings.map((m) => m.title), ["Team sync"]);
+    // The block is kept as Atlas sent it: other changes to the day don't drop the meetings for good.
+    planner.setMuted(day(24), true);
+    planner.setSettings({ leave_out_meetings: [] });
+    assert.equal(planner.dayInfo(day(24)).dayBlock.meetings.length, 4);
+    assert.equal(withoutLeftOut({ meetings: [{ start: "10:00", title: "Quokka" }] }, ["quokka"]), null, "nothing else in the block");
+  });
 });
 
 // ---------- the day runs itself (0.8) ----------
@@ -697,6 +706,30 @@ test("hub.db: an older database is backed up before its schema changes; a new or
     assert.equal(fresh.schema.backup, null, "a new database has nothing to back up");
     fresh.close();
     assert.equal(fs.readdirSync(path.join(dir, "backups")).length, 1);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a signed-in browser's visits are saved at most every 10 minutes, even in steady use, and one away too long is signed out", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-browsers-"));
+  try {
+    const file = path.join(dir, "hub.db");
+    const DAY = 24 * 3600_000;
+    const t0 = Date.parse("2026-11-24T09:00:00Z");
+    const [a, b] = ["a".repeat(64), "b".repeat(64)];
+    let store = new Store(file);
+    store.addBrowser(a, "wombat", t0);
+    store.addBrowser(b, "quokka", t0);
+    for (let t = t0; t <= t0 + DAY; t += 5 * 60_000) store.browser(a, 90 * DAY, t);
+    store.close();
+    store = new Store(file);
+    assert.ok(t0 + DAY - store.browsers.get(a).lastSeen <= 10 * 60_000, "kept while in use, not only after a gap");
+    assert.equal(store.pruneBrowsers(90 * DAY, t0 + 90.5 * DAY), 1);
+    store.close();
+    store = new Store(file);
+    assert.deepEqual([...store.browsers.keys()], [a], "the one away for 90 days is gone for good");
+    store.close();
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
