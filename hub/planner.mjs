@@ -339,6 +339,8 @@ function fromRow(r) {
     carry: r.carry ?? null,
     carriedFrom: r.carried_from ?? null,
     originId: r.origin_id ?? null,
+    // When its chain was first planned (a copy's original), if the query asked; otherwise createdAt stands in.
+    plannedAt: r.planned_at ?? null,
     slips: r.slips || 0,
     createdAt: r.created_at,
     updatedAt: r.updated_at,
@@ -582,6 +584,60 @@ function suggestionsFor(p, idx) {
   return hubSuggestions(p, idx).filter((s) => !skip.has(s.key));
 }
 
+/**
+ * D8: what a priority's linked sessions show since it was planned (a carried copy: since its chain was first
+ * planned, so what happened overnight counts). "Looks done": a PR they opened was merged, or a finished result the
+ * user opened (marked reviewed, opened from the hub, or replied to), confirmed with one tap. "Drop it?": every PR they
+ * opened since was closed unmerged. Only the priority's own links count, never a name match, and a read the hub
+ * inferred (answered live, a routine run, or cleared by its PR's merge or a newer run) isn't the user's. A chip the
+ * user waved off stays off.
+ */
+export function evidenceFor(p, idx) {
+  if (p.status !== "open" || !p.links?.length) return { looksDone: null, dropHint: null };
+  const created = (x) => (typeof x === "number" ? x : ms(x));
+  const since = Math.min(created(p.createdAt), p.plannedAt != null ? created(p.plannedAt) : Infinity);
+  const off = new Set(p.dismissed || []);
+  const sessions = [...idx.tasks.values()].filter((t) => t.kind === "session");
+  const linked = new Map();
+  for (const l of p.links) {
+    if (l.task_id) {
+      const t = idx.tasks.get(l.task_id);
+      // A Project's card stands for its sessions: the coordinator's and its sub-sessions'.
+      for (const x of t?.kind === "project" ? sessions.filter((s) => s.cardId === t.id) : t ? [t] : []) linked.set(x.id, x);
+    } else if (l.agent_key) {
+      const a = idx.agents.get(l.agent_key);
+      // "Other sessions" is a bucket, not one agent: nothing in it is about this priority.
+      if (a && a.kind !== "other") for (const x of sessions.filter((s) => s.agentKey === a.key)) linked.set(x.id, x);
+    }
+  }
+  let looksDone = null;
+  let dropHint = null;
+  const better = (cur, next) => (!cur || ms(next.at) > ms(cur.at) ? next : cur);
+  for (const t of linked.values()) {
+    const r = t.result;
+    if (!r) continue;
+    for (const pr of r.prs || []) {
+      const at = pr.mergedAt || r.at;
+      const key = `looks:pr:${pr.url}`;
+      if (pr.state === "merged" && ms(at) >= since && !off.has(key)) {
+        looksDone = better(looksDone, { kind: "pr", key, at, taskId: t.id, sessionId: t.sessionId || t.id, pr, text: "its PR was merged" });
+      }
+    }
+    const read = t.reviewed;
+    const key = `looks:result:${t.id}:${r.at}`;
+    // The user's own read has a time; the ones the hub inferred have none or say so.
+    if (t.column === "done" && !r.failed && ms(r.at) >= since && read?.at && !read.inferred && !read.unread && !off.has(key)) {
+      looksDone = better(looksDone, { kind: "result", key, at: read.at || r.at, taskId: t.id, sessionId: t.sessionId || t.id, text: "you opened its result" });
+    }
+    const prs = r.prs || [];
+    const dropKey = `drop:pr:${prs.map((x) => x.url).join(",")}`;
+    if (prs.length && prs.every((x) => x.state === "closed") && ms(r.at) >= since && !off.has(dropKey)) {
+      dropHint = better(dropHint, { key: dropKey, at: r.at, taskId: t.id, sessionId: t.sessionId || t.id, pr: prs[0], text: prs.length === 1 ? "its PR was closed without merging" : "its PRs were closed without merging" });
+    }
+  }
+  return { looksDone, dropHint: looksDone ? null : dropHint };
+}
+
 /** A priority as the Today page shows it: owner, live status from its links, and suggestions. */
 export function priorityView(p, idx) {
   const links = p.links.map((l) => linkView(l, p, idx));
@@ -612,6 +668,8 @@ export function priorityView(p, idx) {
     owner,
     live: top ? { status: top.status, progressPct: top.progressPct ?? null, line: top.line ?? null, needs: links.flatMap((l) => l.needs) } : null,
     suggestions: suggestionsFor(p, idx),
+    // D8: what its linked sessions show: it looks done (one tap confirms), or its PR was closed (drop it?).
+    ...evidenceFor(p, idx),
     // Nobody has moved it since it was planned: no edit, status change or link by you, and its links show no activity
     // since (an agent working on it, waiting on you, or with a result counts as moving).
     touched: p.updatedAt > p.createdAt || links.some((l) => l.activeAt > p.createdAt || ["working", "needs", "review", "done"].includes(l.status)),
@@ -715,27 +773,52 @@ function inputsFor(idx, today) {
   };
 }
 
-const tokens = (n) => (n >= 1e9 ? `${(n / 1e9).toFixed(1)}B` : n >= 1e6 ? `${Math.round(n / 1e6)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}K` : String(n));
-
 function effortFor(dates, idx) {
   const inWeek = (when) => !!when && dates.has(localDate(ms(when)));
   const usage = idx.model.usage || { days: [], agents: [] };
   const rows = [];
   for (const a of idx.agents.values()) {
     const tasks = [...idx.tasks.values()].filter((t) => t.agentKey === a.key && t.kind === "session" && inWeek(t.lastEventAt));
+    // REV-5: the PRs its sessions opened, not every PR link in their text.
     const prs = new Set(tasks.flatMap((t) => (t.result && inWeek(t.result.at) ? (t.result.prs || []).map((p) => p.url) : [])));
     const u = usage.agents?.find((x) => x.key === a.key);
     const used = u ? usage.days.reduce((n, d, i) => n + (dates.has(d) ? u.byDay[i] || 0 : 0), 0) : 0;
     if (tasks.length || prs.size || used) rows.push({ agentKey: a.key, name: a.name, icon: a.icon, color: a.color, tasks: tasks.length, prs: prs.size, tokens: used });
   }
-  return rows.sort((x, y) => y.tokens - x.tokens || y.tasks - x.tasks).slice(0, 10);
+  // By what shipped: PRs first, then tasks. Tokens measure context more than work, so they only break ties.
+  return rows.sort((x, y) => y.prs - x.prs || y.tasks - x.tasks || y.tokens - x.tokens).slice(0, 10);
 }
 
 /**
- * A week's numbers, what slipped and where agent effort went, plus a first draft of the review. Atlas's proposals
- * nobody took up don't count as planned. `closed(day)`, when given, says how each day ended (Planner#dayInfo).
+ * What shipped in a week (REV-5, PLAN-5): the PRs the agents' sessions opened that were merged in it, and those opened
+ * in it that are still open or in draft. A PR an agent only reviewed or mentioned isn't one of them.
  */
-export function weekSummary({ week, rows, idx, today, closed = null }) {
+export function shippedIn(dates, idx) {
+  const inWeek = (when) => !!when && dates.has(localDate(ms(when)));
+  const merged = new Map();
+  const opened = new Map();
+  for (const t of idx.tasks.values()) {
+    if (t.kind !== "session" || !t.result) continue;
+    const a = idx.agents.get(t.agentKey);
+    for (const pr of t.result.prs || []) {
+      const ref = { url: pr.url, repo: pr.repo ?? null, number: pr.number ?? null, state: pr.state ?? null, agentKey: t.agentKey, name: a?.name || "An agent", sessionId: t.sessionId };
+      const mergedAt = pr.mergedAt || t.result.at;
+      if (pr.state === "merged" && inWeek(mergedAt)) merged.set(pr.url, { ...ref, at: mergedAt });
+      else if (pr.state !== "closed" && pr.state !== "merged" && inWeek(pr.openedAt || t.result.at)) opened.set(pr.url, { ...ref, at: pr.openedAt || t.result.at });
+    }
+  }
+  const newest = (x, y) => ms(y.at) - ms(x.at);
+  return { merged: [...merged.values()].sort(newest), opened: [...opened.values()].sort(newest) };
+}
+const prText = (p) => (p.number && p.repo ? `${String(p.repo).split("/").pop()}#${p.number}` : prLabel(p.url));
+
+/**
+ * A week's numbers, what shipped, what waits on you, what slipped and where agent effort went, plus a first draft of
+ * the review (PLAN-5: it leads with what shipped). Atlas's proposals nobody took up don't count as planned. Done counts
+ * only what you confirmed; what looks done from its links (D8) is counted beside it. `closed(day)`, when given, says
+ * how each day ended (Planner#dayInfo).
+ */
+export function weekSummary({ week, rows, idx, today, closed = null, now = Date.now() }) {
   const dates = [...Array(7)].map((_, i) => addDays(week, i));
   rows = rows.filter((r) => !atlasProposal(r));
   const chains = new Map();
@@ -747,6 +830,7 @@ export function weekSummary({ week, rows, idx, today, closed = null }) {
   const lastOf = (c) => c.reduce((a, b) => (b.day > a.day || (b.day === a.day && b.createdAt > a.createdAt) ? b : a));
   const all = [...chains.values()].map((c) => ({ last: lastOf(c), slips: Math.max(...c.map((r) => r.slips)), done: c.some((r) => r.status === "done") }));
   const done = all.filter((c) => c.done);
+  const likely = all.filter((c) => !c.done && evidenceFor(c.last, idx).looksDone);
   const slipped = all.filter((c) => c.slips >= 2).sort((a, b) => b.slips - a.slips)
     .map((c) => ({ text: c.last.text, slips: c.slips, status: c.done ? "done" : c.last.status }));
   // One entry per item, however many days it couldn't be done; the latest reason wins.
@@ -768,18 +852,32 @@ export function weekSummary({ week, rows, idx, today, closed = null }) {
     })
     .filter((x) => !isWeekend(x.date) || x.planned || x.today);
   const effort = effortFor(new Set(dates), idx);
+  const shipped = shippedIn(new Set(dates), idx);
+  // What has waited on you for over 2 days (requests, and results that ask you something): this week's only, since an
+  // earlier week's list would be today's, not that week's.
+  const waiting = week === weekStart(today)
+    ? (idx.model.review?.items || [])
+      .filter((i) => (BLOCKING.has(i.type) || i.ask) && i.since && now - ms(i.since) > 2 * DAY_MS)
+      .map((i) => ({ text: cut(plain(i.ask?.text || i.text || ""), 140), name: idx.agents.get(i.agentKey)?.name || i.title || "An agent", agentKey: i.agentKey, sessionId: i.sessionId ?? null, since: i.since, ask: !!i.ask }))
+    : [];
   const goals = all
     .filter((c) => !c.done && c.last.status !== "dropped")
     .sort((a, b) => b.slips - a.slips || a.last.day.localeCompare(b.last.day))
     .slice(0, 3)
-    .map((c) => c.last.text);
+    .map((c) => cut(c.last.text, 160));
   const pct = all.length ? Math.round((done.length / all.length) * 100) : 0;
-  const parts = [all.length ? `${done.length} of ${all.length} priorities done this week (${pct}%).` : "No priorities were planned this week."];
+  const count = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+  const parts = [];
+  parts.push(shipped.merged.length || shipped.opened.length
+    ? `Shipped: ${shipped.merged.length ? `${count(shipped.merged.length, "PR")} merged (${shipped.merged.slice(0, 4).map(prText).join(", ")}${shipped.merged.length > 4 ? ", …" : ""})` : "no PR merged"}${shipped.opened.length ? `, and ${count(shipped.opened.length, "PR")} opened that ${shipped.opened.length === 1 ? "is" : "are"} still open` : ""}.`
+    : "No PRs were merged or opened this week.");
+  if (waiting.length) parts.push(`Waiting on you for over 2 days: ${waiting.slice(0, 3).map((w) => `${w.name} (“${cut(w.text, 60)}”)`).join(", ")}${waiting.length > 3 ? `, and ${waiting.length - 3} more` : ""}.`);
+  parts.push(all.length ? `${done.length} of ${all.length} priorities done (${pct}%)${likely.length ? `, and ${likely.length} more look done` : ""}.` : "No priorities were planned this week.");
   if (slipped.length) parts.push(`${slipped.length === 1 ? "One item" : `${slipped.length} items`} slipped twice or more: ${slipped.slice(0, 3).map((s) => `“${s.text}”`).join(", ")}.`);
   if (blocked.length) parts.push(`${blocked.length === 1 ? "One item" : `${blocked.length} items`} couldn't be done: ${blocked.slice(0, 3).map((b) => `“${b.text}” (${b.reason.toLowerCase()})`).join(", ")}.`);
   if (effort.length) {
-    const top = effort.slice(0, 3).map((e) => `${e.name} (${e.tasks} ${e.tasks === 1 ? "task" : "tasks"}${e.prs ? `, ${e.prs} PR${e.prs === 1 ? "" : "s"}` : ""}${e.tokens ? `, ${tokens(e.tokens)} tokens` : ""})`);
-    parts.push(`Most agent effort went to ${top.join(", ")}.`);
+    const top = effort.slice(0, 3).map((e) => `${e.name} (${e.prs ? `${count(e.prs, "PR")}, ` : ""}${count(e.tasks, "task")})`);
+    parts.push(`Most agent work: ${top.join(", ")}.`);
   }
   const selfClosed = days.filter((d) => d.closedBy === "night").length;
   if (selfClosed) parts.push(`${selfClosed === 1 ? "One day closed by itself" : `${selfClosed} days closed by themselves`} at night rather than with Finish day.`);
@@ -787,7 +885,14 @@ export function weekSummary({ week, rows, idx, today, closed = null }) {
     start: week,
     end: dates[6],
     days,
-    stats: { planned: all.length, done: done.length, pct, slipped: slipped.length, blocked: blocked.length },
+    stats: {
+      planned: all.length, done: done.length, pct, likely: likely.length,
+      shipped: shipped.merged.length + shipped.opened.length, merged: shipped.merged.length, opened: shipped.opened.length,
+      waiting: waiting.length, slipped: slipped.length, blocked: blocked.length,
+    },
+    shipped,
+    waiting,
+    likely: likely.map((c) => ({ id: c.last.id, text: c.last.text })),
     slipped,
     blocked,
     effort,
@@ -924,10 +1029,12 @@ export class Planner {
       } catch {}
     }
     store.finishMigration?.();
+    // A copy carries its chain's first planning time (planned_at; see evidenceFor).
+    const PLANNED = "(SELECT o.created_at FROM planner_priorities o WHERE o.id = p.origin_id) AS planned_at";
     this.q = {
-      byDay: db.prepare("SELECT * FROM planner_priorities WHERE day = ? ORDER BY pos, created_at"),
-      range: db.prepare("SELECT * FROM planner_priorities WHERE day >= ? AND day <= ? ORDER BY day, pos, created_at"),
-      get: db.prepare("SELECT * FROM planner_priorities WHERE id = ?"),
+      byDay: db.prepare(`SELECT p.*, ${PLANNED} FROM planner_priorities p WHERE p.day = ? ORDER BY p.pos, p.created_at`),
+      range: db.prepare(`SELECT p.*, ${PLANNED} FROM planner_priorities p WHERE p.day >= ? AND p.day <= ? ORDER BY p.day, p.pos, p.created_at`),
+      get: db.prepare(`SELECT p.*, ${PLANNED} FROM planner_priorities p WHERE p.id = ?`),
       // Everything earlier days left open or pushed (to this day or before) that nobody kept, dropped or cleared, less
       // Atlas's untouched proposals (see atlasProposal), which never carry over.
       carry: db.prepare(`SELECT * FROM planner_priorities WHERE day < ? AND carry IS NULL
@@ -1985,9 +2092,22 @@ export class Planner {
         return { title: "Afternoon check-in", body: `${idle.length === 1 ? "1 priority hasn't" : `${idle.length} priorities haven't`} moved yet: ${cut(idle.map((p) => p.text).join(", "), 150)}`, link: "#/" };
       });
       daily("wrapup", at("wrapup_at"), night, () => {
-        if (!rows.length || info.finishedAt) return null;
+        if (info.finishedAt) return null;
+        // PLAN-6: what the agents shipped today, what waits on you and what looks done, then the day itself. On a day
+        // with no list, it still comes when there's something to say.
+        const shipped = shippedIn(new Set([today]), idx);
+        const prs = shipped.merged.length + shipped.opened.length;
+        const waits = (model?.review?.items || []).filter((i) => BLOCKING.has(i.type)).length;
+        const looks = views.filter((p) => p.looksDone).length;
+        const facts = [
+          prs ? `Agents shipped ${prs} PR${prs === 1 ? "" : "s"}` : null,
+          waits ? `${waits} ${waits === 1 ? "waits" : "wait"} on you` : null,
+          looks ? `${looks} ${looks === 1 ? "looks" : "look"} done` : null,
+        ].filter(Boolean);
+        if (!rows.length && !facts.length) return null;
         const done = views.filter((p) => p.status === "done").length;
-        return { title: "Wrap up your day", body: `${done} of ${rows.length} done. Your diary draft is ready. Finish the day to move on what's left${open.length ? ` (${open.length} open)` : ""}, or it closes itself tonight.`, link: "#/" };
+        const day = rows.length ? `${done} of ${rows.length} done. Finish the day to move on what's left${open.length ? ` (${open.length} open)` : ""}, or it closes itself tonight.` : "";
+        return { title: "Wrap up your day", body: [facts.length ? `${facts.join(" · ")}.` : null, day || null].filter(Boolean).join(" "), link: "#/" };
       });
     }
 
@@ -1997,7 +2117,7 @@ export class Planner {
       const key = `weekly:${week}`;
       if (this.weekInfo(week).acceptedAt) add({ key, kind: "weekly", skip: true });
       else {
-        const sum = weekSummary({ week, rows: this.range(week, addDays(week, 6)), idx, today });
+        const sum = weekSummary({ week, rows: this.range(week, addDays(week, 6)), idx, today, now });
         add({ key, kind: "weekly", title: "Your weekly review is ready", body: `${sum.stats.done} of ${sum.stats.planned} priorities done this week. Review it and set next week's focus.`, link: "#/week" });
       }
     }
@@ -2075,7 +2195,7 @@ export class Planner {
     const now = this.now();
     const today = localDate(now);
     const s = this.settings();
-    const summary = weekSummary({ week, rows: this.range(week, addDays(week, 6)), idx, today, closed: (d) => this.dayInfo(d) });
+    const summary = weekSummary({ week, rows: this.range(week, addDays(week, 6)), idx, today, closed: (d) => this.dayInfo(d), now });
     const reviewDay = reviewDayOf(week, s.weekly_day);
     const reviewAt = timeOn(reviewDay, s.weekly_at);
     const current = week === weekStart(today);
@@ -2092,6 +2212,22 @@ export class Planner {
       backlog: current ? this.backlog(today).reverse().map((c) => this._leftoverView(c, today)) : [],
       cleared: this.clearedIn(week).map((c) => this._leftoverView(c, today)),
     };
+  }
+
+  /**
+   * P7: a week's review in three lines (what shipped, what got done, what slipped), with the goals it suggests: yours,
+   * Atlas's or the hub's. Keeping them is the user's tap (D9).
+   */
+  mondayNote(week, model, idx = indexModel(model)) {
+    const w = this.weekView(week, model, idx);
+    const s = w.stats;
+    const quote = (list) => `${list.slice(0, 2).map((x) => `“${cut(x.text, 48)}”`).join(", ")}${list.length > 2 ? `, and ${list.length - 2} more` : ""}`;
+    const lines = [
+      s.shipped ? `Shipped: ${s.merged ? `${s.merged} PR${s.merged === 1 ? "" : "s"} merged` : "no PR merged"}${s.opened ? `, ${s.opened} still open` : ""}.` : "No PRs were merged or opened.",
+      s.planned ? `${s.done} of ${s.planned} priorities done${s.likely ? `, and ${s.likely} more look done` : ""}.` : "Nothing was planned.",
+      w.slipped.length ? `Slipped twice or more: ${quote(w.slipped)}.` : w.blocked.length ? `Couldn't do: ${quote(w.blocked)}.` : "Nothing slipped twice.",
+    ];
+    return { week, lines, goals: w.review.goals || [], goalsSource: w.review.goalsSource, source: w.review.source };
   }
 
   /** A leftover as the pages show it: where it's from, why it's waiting, and how long nobody touched it. */
@@ -2177,8 +2313,9 @@ export class Planner {
       diary: this.diary(today, rows, idx),
       plan: this.planView(today, info, rows),
       week: this.weekView(week, model, idx),
-      // Last week's review, while it's still open: it sets this week's focus goals.
-      lastWeek: !lastWeek.acceptedAt && (lastPlanned || lastWeek.draftAt) ? { start: addDays(week, -7), drafted: !!lastWeek.draftAt, planned: lastPlanned } : null,
+      // P7: on Monday, while last week's review isn't kept, the morning note carries its three lines and the goals it
+      // suggests; one tap keeps them (D9: only the user's tap sets goals). It replaces the old "still open" notice.
+      monday: weekdayOf(today) === 1 && !lastWeek.acceptedAt && (lastPlanned || lastWeek.draftAt) ? this.mondayNote(addDays(week, -7), model, idx) : null,
       nudges: { recent, unread: recent.filter((n) => !n.read).length, next: this._nextNudge(now, today, s, rows, info), quiet: { from: QUIET_FROM, until: QUIET_UNTIL } },
       settings: s,
     };
@@ -2319,7 +2456,7 @@ export class Planner {
     if (due.weekly_review) {
       const week = due.weekly_review;
       const weekRows = this.range(week, addDays(week, 6));
-      const summary = weekSummary({ week, rows: weekRows, idx, today, closed: (d) => this.dayInfo(d) });
+      const summary = weekSummary({ week, rows: weekRows, idx, today, closed: (d) => this.dayInfo(d), now: this.now() });
       const review = this.review(week, summary);
       out.week = {
         start: week,

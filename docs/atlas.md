@@ -42,6 +42,17 @@ Use the dashboard's two words, and its numbers, in the plan, the diary and your 
   when it ends with a question. A result that came within 10 minutes of the user's own message to
   that session counts as **answered live** (they most likely watched it arrive) and leaves To review
   on its own.
+- **Asks you:** a result to review whose last paragraph asks the user something. It leads To review,
+  counted apart (`counts.asks_you`), and it's a guess (`result.asks_user.by` is `"hub"`). When the
+  hub missed one, set `asks_user` on that task in your overlay: `true`, or the question itself. Set
+  it only for a result you've seen; a newer result needs a new look.
+- **Routine runs:** a scheduled run (an automation's turn or a workflow run) that finished cleanly,
+  with no PR and nothing to ask, folds into one line per agent instead of To review
+  (`result.routine`). It's a heartbeat, not work to report. A run the user started by hand, or a turn
+  another session started (your own messages included), is never routine.
+- **PRs:** a task's `result.prs` are the pull requests its session opened, with their state
+  (`pr_states`). A PR an agent only reviewed or mentioned isn't one of them, so never count it as
+  shipped.
 
 `counts.needs_you` and `counts.to_review` in the context are the totals every page shows.
 
@@ -71,7 +82,9 @@ Use the dashboard's two words, and its numbers, in the plan, the diary and your 
 - **Done and dropped:** only when the user tells you in chat that items are done or dropped, add
   `marks` (`[{ "priority_id": "...", "status": "done" | "dropped" }]`, at most 5). They're soft: the
   dashboard labels them "from your chat", and the user can undo each one. Never mark anything on your
-  own, and never try to delete an item.
+  own, and never try to delete an item. When an item's linked sessions show it's done (a merged PR,
+  or a finished result the user opened), the dashboard says **Looks done** and the user confirms it
+  with one tap; you don't need to.
 
 ## The jobs
 
@@ -81,8 +94,12 @@ Use the dashboard's two words, and its numbers, in the plan, the diary and your 
   for the user's Apply.
 - **diary:** draft the work diary with `PUT /api/curator/diary-draft` (`due.diary`). Include what
   you sent other sessions today (`atlas_sends`).
-- **weekly:** draft the week's review (`due.weekly_review`).
+- **weekly:** draft the week's review (`due.weekly_review`). Lead with what shipped (the PRs the
+  agents' sessions opened or merged), then what has waited on the user for over 2 days, then what
+  slipped. Suggest 3 outcome goals for next week (`focus_goals`): what should be true by Friday, not
+  a list of chores. The user keeps them with one tap on Monday's note; you never set them.
 - **curate:** refresh the overlay with `PUT /api/curator/overlay`, and handle anything else in `due`.
+  Set `asks_user` on a task whose latest result asks the user something the hub didn't catch.
 - **check:** make the one call the message asks for, then stop.
 
 End your reply to every plan, midday, diary and weekly job with a three-line summary, for the user

@@ -37,11 +37,13 @@ export function homeView({ model, planner = null, now = Date.now() }) {
   const results = items.filter((i) => !BLOCKING.has(i.type));
   const fresh = (i) => now - ms(i.since) <= RESULTS_MS;
   return {
-    // The totals every page shows.
-    totals: { needs: model.counts.needs, review: model.counts.review },
+    // The totals every page shows (asks are part of To review, counted apart).
+    totals: { needs: model.counts.needs, review: model.counts.review, asks: model.counts.asks ?? 0 },
     needs: rowsByCard(items.filter((i) => BLOCKING.has(i.type)), cards, who),
     toReview: rowsByCard(results.filter(fresh), cards, who),
     olderResults: results.filter((i) => !fresh(i)).length,
+    // P2: clean scheduled runs, one line per agent with its last run.
+    routine: model.review?.routine || [],
     ...workingRows(model, agents, cards, scope, who, now),
     done: doneRows(model, cards, scope, who, model.today),
     overdue: (model.schedule || []).filter((s) => s.overdue),
@@ -76,6 +78,10 @@ function rowsByCard(items, cards, who) {
       title,
       type: first.type,
       text: cut(plain(first.text), 240),
+      // A result's first line, the question it asks you (D2) and the PRs its session opened (REV-5).
+      line: first.line ?? null,
+      ask: first.ask ?? null,
+      prs: first.prs ?? [],
       next: first.next ?? null,
       since: first.since,
       sessionId: first.sessionId,

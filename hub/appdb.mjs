@@ -248,8 +248,8 @@ export function readAppDb(dbPath, extraIds = [], recentMs = DEFAULT_RECENT_MS) {
         .filter((r) => r.createdAt && r.createdAt >= since);
     }
 
-    // Pull requests the app opened from a session's workspace.
-    const prCols = pick("workspaces", ["session_id", "created_pr_html_url", "created_pr_state", "created_pr_number", "created_pr_repo_full_name", "updated_at"]);
+    // Pull requests the app opened from a session's workspace, with their state as the app last saw it.
+    const prCols = pick("workspaces", ["session_id", "created_pr_html_url", "created_pr_state", "created_pr_number", "created_pr_repo_full_name", "created_pr_merged_at", "updated_at"]);
     if (prCols.includes("session_id") && prCols.includes("created_pr_html_url")) {
       for (const r of all(`SELECT ${prCols.join(", ")} FROM workspaces WHERE created_pr_html_url IS NOT NULL AND session_id IS NOT NULL`)) {
         out.prs.set(r.session_id, {
@@ -257,7 +257,17 @@ export function readAppDb(dbPath, extraIds = [], recentMs = DEFAULT_RECENT_MS) {
           state: r.created_pr_state ?? null,
           number: r.created_pr_number ?? null,
           repo: r.created_pr_repo_full_name ?? null,
+          mergedAt: iso(r.created_pr_merged_at),
+          mergeSeenAt: null,
         });
+      }
+      // The app's activity feed notes a merge before the workspace's PR state may show it: the latest per session.
+      const act = pick("activity_items", ["session_id", "activity_type", "created_at"]);
+      if (act.length === 3) {
+        for (const r of all("SELECT session_id, MAX(created_at) AS at FROM activity_items WHERE activity_type = 'pr_merged' AND session_id IS NOT NULL GROUP BY session_id")) {
+          const pr = out.prs.get(r.session_id);
+          if (pr) pr.mergeSeenAt = iso(r.at);
+        }
       }
     }
 

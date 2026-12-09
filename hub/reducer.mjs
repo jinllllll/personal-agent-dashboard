@@ -43,6 +43,9 @@ export function newSessionState(id) {
     prompts: newPromptRecord(),
     // Messages other sessions sent here, newest last: [{ from: sessionId, at, text }].
     fromAgents: [],
+    // The message that started the latest turn (not an autopilot continuation or the app's resume message):
+    // { at, source: the message's source or null, from: the sending session's id or null }.
+    turnFrom: null,
     // The last send_session_message this session made: { at, ok, result } (what the app said about it).
     lastSend: null,
     // The newest event applied (lastEventAt is the newest work): the log tail's watermark.
@@ -51,7 +54,7 @@ export function newSessionState(id) {
 }
 
 // A message another session sent through the app ("agent-<its session id>"), such as Atlas acting on the user's request.
-const FROM_SESSION = /^agent-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/;
+const FROM_SESSION = /^agent-(?:chat-)?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/;
 
 /** What a session knows about the user's own prompts (see isUserPrompt). */
 export function newPromptRecord() {
@@ -381,6 +384,10 @@ export function applyEvent(s, ev) {
         if (from) {
           (s.fromAgents ??= []).push({ from: from[1], at: ts, text: cut(oneLine(d.content), 200) });
           if (s.fromAgents.length > 20) s.fromAgents.splice(0, s.fromAgents.length - 20);
+        }
+        const text = typeof d.content === "string" ? d.content.trim() : "";
+        if (!d.isAutopilotContinuation && !RESUME_MESSAGE.test(text)) {
+          s.turnFrom = { at: ts, source: typeof d.source === "string" && d.source ? cut(d.source, 80) : null, from: from ? from[1] : null };
         }
       }
       if (!d.isAutopilotContinuation) bumpDay(s.runsByDay, dayKey(ts), "runs");

@@ -47,7 +47,7 @@ test("needs you and to review: one row per card, so a Project is one; requests f
   assert.equal(needs[2].text, "Rerun the nightly build?", "the app's references read as their labels");
   assert.deepEqual(toReview.map((r) => [r.id, r.type, r.sessionId]), [["fix", "result", "fix"]], "results are To review, never Needs you");
   assert.equal(olderResults, 1, "the 50-hour-old result is counted, and listed in the review queue");
-  assert.deepEqual(totals, { needs: 4, review: 2 }, "the totals every page shows: 4 requests, 2 results");
+  assert.deepEqual(totals, { needs: 4, review: 2, asks: 0 }, "the totals every page shows: 4 requests, 2 results");
 });
 
 test("working: the agents you prompted today, a Project as one row that opens its own conversation, quiet after 15 minutes", () => {
@@ -77,7 +77,7 @@ test("a card that waits on you is under Needs you, never also under Working", ()
 test("done today: what you prompted today and finished today, newest first, with the PRs a Project's sessions opened", () => {
   const { done, needs } = home([
     view("coord", { isCoordinator: true, title: "Release", lastEventAt: at(-12), ...prompted(-90) }),
-    view("api", { title: "Build the API", ...inProject("coord"), ...finished("Opened https://github.com/octo/app/pull/7", -15) }),
+    view("api", { title: "Build the API", ...inProject("coord"), ...finished("Opened https://github.com/octo/app/pull/7", -15), prs: [{ url: "https://github.com/octo/app/pull/7", at: at(-16) }] }),
     view("fix", { title: "Flaky test", lastUser: { text: "fix it", at: at(-60) }, ...finished("Fixed it", -30), ...prompted(-60) }),
     view("old", { title: "Old report", lastUser: { text: "write it", at: at(-DAY - 60) }, ...finished("Wrote it", -DAY), ...prompted(-DAY - 60) }),
   ], { app: projectApp("coord", "api"), overrides: { "task:fix": { reviewedAt: at(-5) }, "task:old": { reviewedAt: at(-DAY + 10) } } });
@@ -181,7 +181,7 @@ test("invariants: each request once, never Working and Needs you, the same total
   // The same totals everywhere: the model's counts, its lists and home's sections.
   assert.deepEqual([model.counts.needs, model.counts.review], [5, 2]);
   assert.deepEqual([requests.length, results.length], [model.counts.needs, model.counts.review]);
-  assert.deepEqual(h.totals, { needs: model.counts.needs, review: model.counts.review });
+  assert.deepEqual(h.totals, { needs: model.counts.needs, review: model.counts.review, asks: model.counts.asks });
   assert.equal(h.needs.reduce((n, r) => n + 1 + r.more, 0), model.counts.needs);
   assert.equal(h.toReview.length + h.olderResults, model.counts.review);
   assert.ok(!results.some((i) => ["res-hidden", "p2"].includes(i.taskId)), "a hidden result, and a working Project's note, aren't To review");

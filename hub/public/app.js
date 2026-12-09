@@ -222,11 +222,13 @@
     return m % 60 ? `${hrs} h ${m % 60} min` : `${hrs} h`;
   }
   function prName(url) {
-    const gh = /github\.com\/[^/]+\/([^/]+)\/pull\/(\d+)/.exec(url);
+    const gh = /^https?:\/\/[^/]+\/[^/]+\/([^/]+)\/pull\/(\d+)/i.exec(url);
     if (gh) return `${gh[1]}#${gh[2]}`;
     const ado = /_git\/([^/]+)\/pullrequest\/(\d+)/i.exec(url);
-    return ado ? `${ado[1]}!${ado[2]}` : cut(url.replace(/^https:\/\//, ""), 40);
+    return ado ? `${ado[1]}#${ado[2]}` : cut(url.replace(/^https:\/\//, ""), 40);
   }
+  // REV-5: a pull request a session opened reads "repo#N", on any host.
+  const prRefText = (p) => (p.number && p.repo ? `${String(p.repo).split("/").pop()}#${p.number}` : prName(p.url));
   const baseName = (p) => String(p).split(/[\\/]/).filter(Boolean).pop() || String(p);
 
   // ---------- atoms ----------
@@ -266,8 +268,15 @@
   function itemPill(i) {
     if (i.type === "error") return pill("red", "Failed");
     if (BLOCKING.has(i.type)) return pill("purple", TYPE_LABEL[i.type] || "Needs you");
+    // D2: a result that asks you something. Outlined, because it's a guess (or Atlas's flag), not a request.
+    if (i.ask) {
+      return h("span", { class: "pill t-orange pill-outline", title: i.ask.by === "atlas" ? `${atlasName()} says it asks you something` : "Its last paragraph seems to ask you something (the hub's guess)" },
+        h("i", { class: "pdot" }), "Asks you");
+    }
     return pill("orange", i.type === "pr" ? "PR to review" : "To review");
   }
+  // What a row says about an item: the question it asks you, else its first line.
+  const itemLine = (i) => (i.ask?.text ? `“${i.ask.text}”` : i.line || i.text || null);
 
   // 2. The row: avatar, name and pill, one line of text, a time on the right. The whole row opens the session in
   //    Copilot (Enter too); without a session it opens `fallback`, the hub's own page.
@@ -361,18 +370,45 @@
       },
     }, text || url);
   }
-  const prLink = (p) => h("a", { class: "pr-chip", href: p.url, target: "_blank", rel: "noopener noreferrer", onclick: (e) => e.stopPropagation() },
-    icon("pr"), prName(p.url), p.state ? h("span", { class: "muted" }, ` · ${String(p.state).toLowerCase()}`) : null);
-  const INLINE = /(`[^`\n]+`)|(\*\*[^*\n]+\*\*)|(\[[^\]\n]+\]\([^)\s]+\))|((?:https:\/\/|ghapp:\/\/)[^\s<>"'`)\]]+)/g;
+  const prLink = (p) => h("a", {
+    class: `pr-chip${p.state ? ` pr-${p.state}` : ""}`,
+    href: p.url,
+    target: "_blank",
+    rel: "noopener noreferrer",
+    title: `${p.repo || prName(p.url)}${p.number ? ` #${p.number}` : ""}${p.state ? `: ${p.state}` : ""}`,
+    onclick: (e) => e.stopPropagation(),
+  }, icon("pr"), prRefText(p), p.state ? h("span", { class: "pr-state" }, ` · ${p.state}`) : null);
+  // The app's references to sessions, PRs and other items, as chips: a session's opens it in Copilot.
+  const REF_TAG = /^<copilot-ref\b([^>]*?)\/?>(?:([^<]*)<\/copilot-ref>)?$/;
+  function refChip(tag) {
+    const m = REF_TAG.exec(tag);
+    const attr = (name) => (m ? new RegExp(`\\b${name}="([^"]*)"`).exec(m[1])?.[1] ?? null : null);
+    const kind = attr("kind");
+    const target = attr("target-id");
+    const label = attr("label") || m?.[2]?.trim() || target || kind || "reference";
+    if (kind === "session" && SESSION_UUID.test(target || "")) {
+      const url = `ghapp://sessions/${target}`;
+      return h("a", { class: "ref-chip", href: url, title: "Open in Copilot", onclick: (e) => {
+        e.stopPropagation();
+        openInApp(e, url);
+      } }, icon("external"), label);
+    }
+    if (target && SAFE_URL.test(target)) return h("a", { class: "ref-chip", href: target, target: "_blank", rel: "noopener noreferrer", onclick: (e) => e.stopPropagation() }, icon(kind === "pr" ? "pr" : "external"), label);
+    return h("span", { class: "ref-chip" }, label);
+  }
+  const INLINE = /(<copilot-ref\b[^>]*?\/>|<copilot-ref\b[^>]*>[^<]*<\/copilot-ref>|<\/?copilot-ref\b[^>]*>)|(`[^`\n]+`)|(\*\*[^*\n]+\*\*)|(\[[^\]\n]+\]\([^)\s]+\))|((?:https:\/\/|ghapp:\/\/)[^\s<>"'`)\]]+)/g;
   function inline(text) {
     const out = [];
     let last = 0;
     for (const m of text.matchAll(INLINE)) {
       if (m.index > last) out.push(text.slice(last, m.index));
       const tok = m[0];
-      if (m[1]) out.push(h("code", {}, tok.slice(1, -1)));
-      else if (m[2]) out.push(h("strong", {}, tok.slice(2, -2)));
-      else if (m[3]) {
+      if (m[1]) {
+        // A stray opening or closing tag says nothing on its own.
+        if (/\/>$/.test(tok) || (/<\/copilot-ref>$/.test(tok) && !tok.startsWith("</"))) out.push(refChip(tok));
+      } else if (m[2]) out.push(h("code", {}, tok.slice(1, -1)));
+      else if (m[3]) out.push(h("strong", {}, tok.slice(2, -2)));
+      else if (m[4]) {
         const parts = /^\[([^\]]+)\]\(([^)\s]+)\)$/.exec(tok);
         out.push(link(parts[2], parts[1]));
       } else {
@@ -944,28 +980,31 @@
     const c = S.model.counts;
     const P = S.planner;
     // The review queue's badge: purple when something needs you, else orange for results to review; its label has both.
-    const both = `${needsText(c.needs)} · ${c.review} to review`;
+    const both = `${needsText(c.needs)} · ${c.review} to review${c.asks ? ` (${c.asks} ${c.asks === 1 ? "asks" : "ask"} you)` : ""}`;
     const badge = c.needs ? h("span", { class: "badge t-purple", title: both }, c.needs)
       : c.review ? h("span", { class: "badge t-orange", title: both }, c.review) : null;
     // Today's dot: purple when a priority's agent needs you; ink when it's time to plan or wrap up, or a nudge is unread.
     const todayDot = P && (P.attention || P.nudges.unread || P.counts.needs)
       ? h("i", { class: `rail-dot ${P.counts.needs ? "t-purple" : "t-ink"}` }) : null;
-    const item = (id, ic, label, extra, href = `#/${id}`, on = page === id) => h("a", {
+    // UX-4: each item says what it is under its icon; Week, the weekly review, sits under Today.
+    const item = (id, ic, label, extra, href = `#/${id}`, on = page === id, title = label) => h("a", {
       class: `rail-item${on ? " on" : ""}`,
       href,
-      title: label,
-      "aria-label": label,
-    }, icon(ic), extra);
+      title,
+      "aria-label": title,
+      "aria-current": on ? "page" : null,
+    }, icon(ic), h("span", { class: "rail-label", "aria-hidden": "true" }, label), extra);
     return h("nav", { class: "rail" },
       h("a", { class: "logo", href: "#/", title: "Agent Hub" }, icon("logo")),
       h("div", { class: "rail-items" },
-        item("today", "sun", "Today", todayDot, "#/", page === "today" || page === "week"),
-        item("team", "grid", "Your AI team", null, "#/team", page === "overview" || page === "agent"),
-        item("review", "review", `Review queue: ${both}`, badge),
+        item("today", "sun", "Today", todayDot, "#/", page === "today"),
+        item("week", "target", "Week", null, "#/week", page === "week", "Weekly review"),
+        item("team", "grid", "Team", null, "#/team", page === "overview" || page === "agent", "Your AI team"),
+        item("review", "review", "Review", badge, "#/review", page === "review", `Review queue: ${both}`),
         item("schedule", "calendar", "Schedule"),
         item("usage", "usage", "Usage"),
         item("settings", "settings", "Settings"),
-        item("home", "inbox", "One-page home")),
+        item("home", "file", "Home", null, "#/home", page === "home", "One-page home")),
       h("div", { class: "me", title: S.hub.user?.name || S.hub.user?.login || "You" }, initials()));
   }
 
@@ -1155,7 +1194,9 @@
     // A result that aged out of To review unopened says so, instead of a check that looks handled.
     else if (t.reviewed?.unread) right = h("span", { class: "done-at unread", title: "It left To review after the cutoff without being opened" }, "Not opened");
     else right = h("span", { class: "done-at", title: t.reviewed?.resolution || null }, icon("check"), timeLabel(t.doneAt));
-    const line = project ? t.oneLiner : t.column === "needs" ? need?.text : t.column === "working" || t.column === "queued" ? t.oneLiner : null;
+    const ask = t.column === "review" ? t.result?.ask : null;
+    const line = project && t.column !== "review" ? t.oneLiner : t.column === "needs" ? need?.text : t.column === "working" || t.column === "queued" ? t.oneLiner
+      : t.column === "review" ? (ask ? `“${ask.text}”` : t.result?.line || t.oneLiner) : null;
     // A Project's card names the sub-session it's about, where other cards name their agent.
     const meta = project
       ? h("span", { class: "achip", title: t.focus?.title || a?.name }, avatar(a, "xs"),
@@ -1174,10 +1215,10 @@
     },
     // Queued runs and requests are replaced when they start, so only their agent can carry a flag.
     h("div", { class: "tc-head" }, h("div", { class: "tc-title" }, t.title), t.kind === "scheduled" || t.kind === "request" ? null : flagTask(t.id, t.flagged, t.title)),
-    line ? h("div", { class: "tc-line" }, line) : null,
+    line ? h("div", { class: `tc-line${ask ? " tc-ask" : ""}` }, ask ? [h("span", { class: "pill t-orange pill-outline tc-ask-pill" }, "Asks you"), " ", line] : line) : null,
     h("div", { class: "tc-meta" }, meta, h("span", { class: "tc-right" }, right, detailsLink(hubTaskHref(t)))),
     t.column === "working" && t.progressPct != null ? bar(t.progressPct, "blue") : null,
-    t.column === "review" && t.result?.prs?.length ? h("div", { class: "tc-prs" }, icon("pr"), plural(t.result.prs.length, "pull request")) : null,
+    (t.column === "review" || t.column === "done") && t.result?.prs?.length ? h("div", { class: "tc-prs" }, t.result.prs.slice(0, 3).map(prLink)) : null,
     t.column === "needs" && need ? needButtons(t, need) : null);
   }
 
@@ -1554,16 +1595,19 @@
   }
 
   function reviewList(r, items, tab, sel) {
-    const { needs, review } = S.model.counts;
-    const asks = items.filter(isBlocking);
-    const results = items.filter((i) => !isBlocking(i));
-    // The queue isn't scoped: its two groups are the totals every page shows.
+    const { needs, review, asks: askCount = 0 } = S.model.counts;
+    const blocking = items.filter(isBlocking);
+    const asked = items.filter((i) => !isBlocking(i) && i.ask);
+    const results = items.filter((i) => !isBlocking(i) && !i.ask);
+    // Keyboard and "Mark reviewed" follow this order to the next item.
+    ui.reviewOrder = [...blocking, ...asked, ...results].map((i) => i.id);
+    // The queue isn't scoped: its groups add up to the totals every page shows.
     const group = (title, list) => (list.length ? [h("div", { class: "label rq-group" }, `${title} · ${list.length}`), list.map((i) => reviewRow(i, sel))] : null);
     return h("section", { class: "card col rq" },
       h("div", { class: "rq-head" },
         h("div", {}, h("h2", { class: "col-title" }, "Waiting for you"),
-          h("div", { class: "sub" }, r.items.length ? `${needsText(needs)} · ${review} to review · oldest ${ago(r.oldestAt)}` : "All clear")),
-        h("button", { class: "round-btn", title: "Mark every result and PR reviewed", "aria-label": "Mark all reviewed", onclick: (e) => markAll(e.currentTarget) }, icon("checks"))),
+          h("div", { class: "sub" }, r.items.length ? `${needsText(needs)} · ${review} to review${askCount ? ` (${askCount} ${askCount === 1 ? "asks" : "ask"} you)` : ""} · oldest ${ago(r.oldestAt)}` : "All clear")),
+        h("button", { class: "round-btn", title: "Mark every result and PR reviewed (not the ones that ask you something)", "aria-label": "Mark all reviewed", onclick: (e) => markAll(e.currentTarget) }, icon("checks"))),
       h("div", { class: "tabs" }, REVIEW_TABS.map((x) => {
         const n = x.types ? r.items.filter((i) => x.types.includes(i.type)).length : r.items.length;
         return h("button", {
@@ -1576,10 +1620,33 @@
         }, x.label, h("span", { class: "tab-n" }, n));
       })),
       h("div", { class: "rq-items", "data-scroll": "rq-items" },
-        items.length ? [group("Needs you", asks), group("To review", results)]
-          : infoLine(tab.id === "all" ? "Nothing is waiting for you." : "Nothing here.", { cls: "rq-empty" })),
+        items.length ? [group("Needs you", blocking), group("Asks you", asked), group(asked.length ? "More to review" : "To review", results)]
+          : infoLine(tab.id === "all" ? "Nothing is waiting for you." : "Nothing here.", { cls: "rq-empty" }),
+        tab.id === "all" || tab.id === "results" ? routineFold(r.routine, "rq-routine") : null),
       r.reviewedToday.length || r.answeredLive?.length ? h("div", { class: "rq-done", "data-scroll": "rq-done" }, reviewedToday(r), answeredLive(r)) : null,
       r.paceClearAt ? h("div", { class: "pace" }, h("span", { class: "note-ic" }, icon("sparkle")), `At this pace the queue is clear by ${clockOnly(r.paceClearAt)}.`) : null);
+  }
+
+  // P2: scheduled runs that finished cleanly, one line per agent with its last run: proof the automations run, with
+  // nothing to review. A failure, a PR or a question never folds here.
+  function routineFold(list, cls) {
+    if (!list?.length) return null;
+    const runs = list.reduce((n, x) => n + x.runs, 0);
+    return homeFold(`routine-fold ${cls}`, `fold:${cls}`,
+      [icon("repeat"), h("span", { class: "grow" }, `Routine runs · ${plural(runs, "clean run")} from ${plural(list.length, "agent")}`)],
+      list.map((x) => {
+        const a = D.agents.get(x.agentKey);
+        return itemRow({
+          agent: a,
+          name: a?.name || x.last.title || "Automation",
+          text: x.last.line || "Finished",
+          meta: [h("span", { title: timeLabel(x.last.at) }, ago(x.last.at)), x.runs > 1 ? h("span", { class: "hrow-more", title: `${plural(x.runs, "clean run")} in the review window` }, `×${x.runs}`) : null],
+          sessionId: x.last.sessionId,
+          fallback: agentHref(x.agentKey, x.last.taskId),
+          key: `routine:${x.agentKey}`,
+          cls: "quiet",
+        });
+      }));
   }
 
   // Results that came back within 10 minutes of the user's own message to them: most likely read as they arrived, so
@@ -1603,12 +1670,16 @@
 
   function reviewRow(i, sel) {
     const a = D.agents.get(i.agentKey);
-    const type = TYPE_LABEL[i.type] || i.type;
-    return h("a", { class: `rq-item${sel?.id === i.id ? " on" : ""}${isBlocking(i) ? " blocking" : ""}`, href: reviewHref(i.id), "data-key": `rq:${i.id}`, "data-session": i.sessionId || null, title: "Open in Copilot", onclick: (e) => openSession(e, i.sessionId, reviewHref(i.id)) },
+    const type = i.ask ? "Asks you" : TYPE_LABEL[i.type] || i.type;
+    const line = isBlocking(i) ? null : itemLine(i);
+    return h("a", { class: `rq-item${sel?.id === i.id ? " on" : ""}${isBlocking(i) ? " blocking" : ""}${i.ask ? " asks" : ""}`, href: reviewHref(i.id), "data-key": `rq:${i.id}`, "data-session": i.sessionId || null, title: "Open in Copilot", onclick: (e) => openSession(e, i.sessionId, reviewHref(i.id)) },
       avatar(a, "sm"),
       h("div", { class: "rq-body" },
         h("div", { class: "rq-title" }, i.flagged ? icon("flag", "rq-flag") : null, i.title),
-        h("div", { class: "rq-sub" }, `${a?.name || "Agent"} · ${i.sub ? `Sub-session ${type.toLowerCase()}` : type}${i.stopped ? " · not running" : ""} · `, detailsLink(reviewHref(i.id)))),
+        line ? h("div", { class: `rq-line${i.ask ? " rq-ask" : ""}`, title: i.ask?.text || i.text || null }, line) : null,
+        h("div", { class: "rq-sub" }, `${a?.name || "Agent"} · ${i.sub ? `Sub-session ${type.toLowerCase()}` : type}${i.stopped ? " · not running" : ""} · `,
+          i.prs?.length ? [h("span", { class: "rq-prs" }, i.prs.slice(0, 2).map(prRefText).join(", ")), " · "] : null,
+          detailsLink(reviewHref(i.id)))),
       isSent(i.id) ? pill("blue", "Sent") : h("span", { class: "rq-age" }, ago(i.since)));
   }
 
@@ -1633,8 +1704,18 @@
   }
 
   function markAll(btn) {
-    if (!window.confirm("Mark every waiting result and pull request as reviewed? Questions and plans stay in the queue.")) return;
+    if (!window.confirm("Mark every waiting result and pull request as reviewed? Questions, plans and results that ask you something stay in the queue.")) return;
     act(btn, () => api("POST", "/api/review/mark-all", {}), (res) => `Marked ${plural(res.count || 0, "item")} reviewed`);
+  }
+  // REV-6: after "Mark reviewed", the next item in the queue opens, not the first.
+  function markReviewed(btn, i) {
+    const order = ui.reviewOrder || [];
+    const at = order.indexOf(i.id);
+    const next = at >= 0 ? order[at + 1] || order[at - 1] || null : null;
+    return act(btn, () => api("POST", `/api/tasks/${enc(i.taskId)}/review`, { action: "reviewed" }), "Marked reviewed").then((done) => {
+      if (done && next && ui.route.page === "review") replaceRoute(reviewHref(next));
+      if (done) rerender();
+    });
   }
 
   function reviewDetail(i) {
@@ -1910,7 +1991,7 @@
           h("a", { class: "btn soft", href: agentHref(i.agentKey, i.taskId) }, "Open task"),
           h("button", {
             class: "btn primary",
-            onclick: (e) => act(e.currentTarget, () => api("POST", `/api/tasks/${enc(i.taskId)}/review`, { action: "reviewed" }), "Marked reviewed"),
+            onclick: (e) => markReviewed(e.currentTarget, i),
           }, icon("check"), "Mark reviewed"))));
     return [body, foot];
   }
@@ -2656,6 +2737,7 @@
         p.mark ? markTag(p) : null),
       p.why && ui.editing !== p.id ? h("div", { class: "prio-why" }, p.why) : null,
       prioLine(p),
+      open ? evidenceChips(p) : null,
       open ? suggestionChips(p) : null,
       open && p.live?.status === "working" && partway(p.live.progressPct) ? h("div", { class: "prio-bar" }, bar(p.live.progressPct, "blue")) : null),
     h("div", { class: "prio-right" }, ownerChip(p), prioPill(p),
@@ -2668,6 +2750,35 @@
     return h("span", { class: "tag mark-tag", title: `${name} marked it ${p.mark.status}${p.mark.from === "chat" ? " after your message in its chat" : " in a change you applied"}` },
       `${p.mark.status === "done" ? "Done" : "Dropped"} ${p.mark.from === "chat" ? "from your chat" : `by ${name}`}`,
       h("button", { class: "link-btn", title: "Put it back as it was", onclick: (e) => prioPost(e.currentTarget, p.id, "unmark", {}, "Undone") }, icon("undo"), "Undo"));
+  }
+
+  // D8: what its linked sessions show. Outlined, because the hub infers it from its links; one tap confirms it, or
+  // waves it off for good.
+  function evidenceChips(p) {
+    const e = p.looksDone || p.dropHint;
+    if (!e) return null;
+    const done = !!p.looksDone;
+    return h("div", { class: "evidence" },
+      h("span", { class: `pill pill-outline ${done ? "t-green" : "t-grey"}`, title: "From its linked sessions" }, h("i", { class: "pdot" }), done ? "Looks done" : "Drop it?"),
+      h("a", {
+        class: "evidence-why",
+        href: "#",
+        "data-session": e.sessionId || null,
+        title: "Open that session in Copilot",
+        onclick: (ev) => openSession(ev, e.sessionId, null),
+      }, e.text),
+      e.pr ? prLink(e.pr) : null,
+      h("button", {
+        class: "btn sm soft",
+        onclick: (ev) => (done
+          ? act(ev.currentTarget, () => api("PATCH", prioUrl(p.id), { done: true }), "Marked done")
+          : prioPost(ev.currentTarget, p.id, "drop", {}, "Dropped")),
+      }, icon(done ? "check" : "close"), done ? "Mark done" : "Drop it"),
+      h("button", {
+        class: "btn sm ghost",
+        title: done ? "It isn't done: stop suggesting it" : "Keep it on the list",
+        onclick: (ev) => prioPost(ev.currentTarget, p.id, "suggestion", { key: e.key, accept: false }, "Kept open"),
+      }, done ? "Not yet" : "Keep it"));
   }
 
   function prioCheck(p) {
@@ -3019,15 +3130,33 @@
     const when = `${WEEKDAY_NAMES[dateOf(w.reviewDay).getDay()]} at ${hhmm(P.settings.weekly_at)}`;
     return h("section", { class: "card pad week-card" },
       h("div", { class: "panel-head" },
-        h("div", {}, h("h2", { class: "panel-title" }, "This week"), h("div", { class: "sub" }, w.stats.planned ? `${w.stats.done} of ${w.stats.planned} priorities done` : "Nothing planned yet")),
+        h("div", {}, h("h2", { class: "panel-title" }, "This week"), h("div", { class: "sub" }, w.stats.planned ? `${w.stats.done} of ${w.stats.planned} priorities done${w.stats.likely ? ` · ${w.stats.likely} more look done` : ""}${w.stats.shipped ? ` · ${w.stats.shipped} PR${w.stats.shipped === 1 ? "" : "s"} shipped` : ""}` : w.stats.shipped ? `${w.stats.shipped} PR${w.stats.shipped === 1 ? "" : "s"} shipped` : "Nothing planned yet")),
         h("a", { class: "btn sm soft", href: "#/week" }, w.ready && !r.acceptedAt ? "Review" : "Open")),
       weekStrip(w),
       r.acceptedAt ? h("div", { class: "callout t-green" }, icon("check"), h("div", { class: "grow" }, "Weekly review done. Next week's focus is set."))
         : w.ready ? h("a", { class: "callout t-green callout-link", href: "#/week" }, icon("calendar"),
           h("div", { class: "grow" }, h("b", {}, "Your weekly review is ready. "), "Look back, then set next week's focus."), icon("forward"))
         : h("div", { class: "muted small mt" }, `Weekly review: ${when}`),
-      P.lastWeek ? h("a", { class: "callout t-orange callout-link", href: `#/week/${P.lastWeek.start}` }, icon("clock"),
-        h("div", { class: "grow" }, "Last week's review is still open. Finish it to set this week's focus."), icon("forward")) : null);
+      mondayBlock(P.monday));
+  }
+
+  // P7: on Monday, last week's review in three lines and the goals it suggests. One tap keeps them (D9: goals are only
+  // ever set by your tap); "Change them first" opens the review.
+  function mondayBlock(m, cls = "") {
+    if (!m) return null;
+    const who = m.goalsSource === "you" ? "Your goals" : m.goalsSource === "curator" ? `${atlasName()}'s suggested goals` : "Suggested goals";
+    return h("div", { class: `monday${cls ? ` ${cls}` : ""}` },
+      h("div", { class: "monday-head" }, icon("calendar"), h("b", { class: "grow" }, "Last week"),
+        h("a", { class: "link-btn", href: `#/week/${m.week}` }, "Open the review", icon("forward"))),
+      h("ul", { class: "monday-lines" }, m.lines.map((l) => h("li", {}, l))),
+      m.goals.length ? [h("div", { class: "monday-label" }, `${who} for this week`), h("ol", { class: "monday-goals" }, m.goals.map((g) => h("li", {}, g)))] : null,
+      h("div", { class: "row gap" },
+        h("button", {
+          class: "btn primary sm",
+          onclick: (e) => act(e.currentTarget, () => api("POST", "/api/planner/review/accept", { week: m.week, focus_goals: m.goals }),
+            m.goals.length ? "Kept. This week's focus is set." : "Last week's review is done"),
+        }, icon("check"), m.goals.length ? "Keep these goals" : "Mark it reviewed"),
+        h("a", { class: "btn sm ghost", href: `#/week/${m.week}` }, "Change them first")));
   }
 
   function nudgeItem(n) {
@@ -3280,8 +3409,8 @@
           nextHref ? h("a", { class: "round-btn", href: nextHref, title: "Next week", "aria-label": "Next week" }, icon("forward"))
             : h("span", { class: "round-btn disabled", "aria-hidden": "true" }, icon("forward"))),
         h("div", { class: "rtiles mt" },
-          tile(w.stats.planned, "Planned", "slate"),
-          tile(w.stats.done, `Done · ${w.stats.pct}%`, "green"),
+          tile(w.stats.shipped ?? 0, w.stats.merged ? `PRs shipped · ${w.stats.merged} merged` : "PRs shipped", "blue"),
+          tile(`${w.stats.done}/${w.stats.planned}`, `Done · ${w.stats.pct}%${w.stats.likely ? ` · ${w.stats.likely} more look done` : ""}`, "green"),
           tile(w.stats.slipped, "Slipped twice or more", "orange"),
           tile(w.stats.blocked, "Couldn't do", "red")),
         h("div", { class: "wk-days" }, w.days.map((d) => h("div", {
@@ -3291,6 +3420,8 @@
           h("div", { class: "wk-day-l" }, d.label, d.closedBy === "night" ? h("span", { class: "wk-closed", "aria-label": "closed by itself at night" }, icon("moon")) : null),
           h("div", { class: "wk-day-n" }, d.planned ? `${d.done}/${d.planned}` : "–"),
           bar(d.planned ? (d.done / d.planned) * 100 : 0, "green"))))),
+      shippedCard(w),
+      waitingCard(w),
       h("section", { class: "card pad" },
         h("div", { class: "panel-head" },
           h("div", {}, h("h2", { class: "panel-title" }, "Looking back"), h("div", { class: "sub" }, src)),
@@ -3304,6 +3435,9 @@
           }, icon("edit"), "Edit")),
         r.curatorNewer && !editing ? h("div", { class: "callout t-blue" }, icon("sparkle"), h("div", { class: "grow" }, `${atlasName()} drafted a newer review after your edit.`)) : null,
         editing ? ta : md(r.markdown, "md diary-md"),
+        w.likely?.length ? h("div", { class: "list" }, h("div", { class: "label" }, `Look done, not confirmed · ${w.likely.length}`),
+          w.likely.map((x) => h("div", { class: "slip-row" }, icon("check"), h("span", { class: "grow" }, x.text),
+            h("button", { class: "btn sm soft", title: "Its linked sessions show it's done: confirm it", onclick: (e) => act(e.currentTarget, () => api("PATCH", prioUrl(x.id), { done: true }), "Marked done") }, "Mark done")))) : null,
         w.slipped.length ? h("div", { class: "list" }, h("div", { class: "label" }, "Slipped twice or more"),
           w.slipped.map((s) => h("div", { class: "slip-row" }, icon("repeat"), h("span", { class: "grow" }, s.text), h("span", { class: "tag" }, `${plural(s.slips, "slip")}`), s.status === "done" ? pill("green", "Done") : null))) : null,
         w.blocked.length ? h("div", { class: "list" }, h("div", { class: "label" }, "Couldn't do"),
@@ -3325,13 +3459,42 @@
               h("button", { class: "btn primary", onclick: (e) => accept(e.currentTarget) }, icon("check"), "Accept and set the focus")])),
       h("section", { class: "card pad" },
         h("h2", { class: "panel-title" }, "Where agent effort went"),
-        h("p", { class: "sub" }, "Tasks with activity this week, pull requests in their results, and tokens. The hub keeps about 7 days of this."),
+        h("p", { class: "sub" }, "By what shipped: the pull requests each agent's sessions opened, then tasks with activity this week. Tokens measure context more than work. The hub keeps about 7 days of this."),
         w.effort.length ? h("div", { class: "list" },
-          h("div", { class: "effort-row head" }, h("span", {}, "Agent"), h("span", {}, "Tasks"), h("span", {}, "PRs"), h("span", {}, "Tokens")),
+          h("div", { class: "effort-row head" }, h("span", {}, "Agent"), h("span", {}, "PRs"), h("span", {}, "Tasks"), h("span", {}, "Tokens")),
           w.effort.map((e) => h("a", { class: "effort-row", href: agentHref(e.agentKey) },
             h("span", { class: "achip" }, avatar(e, "xs"), h("span", { class: "achip-name" }, e.name)),
-            h("span", {}, e.tasks), h("span", {}, e.prs || "–"), h("span", {}, e.tokens ? fmtNum(e.tokens) : "–"))))
+            h("span", {}, e.prs || "–"), h("span", {}, e.tasks), h("span", {}, e.tokens ? fmtNum(e.tokens) : "–"))))
           : h("p", { class: "muted" }, "No agent activity recorded for this week.")));
+  }
+
+  // PLAN-5: the week leads with what shipped: the PRs the agents' sessions opened that were merged this week, and the
+  // ones opened this week that are still open. A PR an agent only reviewed isn't one of them (REV-5).
+  function shippedCard(w) {
+    const sh = w.shipped || { merged: [], opened: [] };
+    const row = (p) => h("div", { class: "ship-row" }, avatar(D.agents.get(p.agentKey), "xs"), h("span", { class: "grow ship-name" }, p.name), prLink(p),
+      h("span", { class: "muted small" }, timeLabel(p.at)));
+    return h("section", { class: "card pad" },
+      h("h2", { class: "panel-title" }, "What shipped"),
+      sh.merged.length || sh.opened.length
+        ? [sh.merged.length ? h("div", { class: "list" }, h("div", { class: "label" }, `Merged · ${sh.merged.length}`), sh.merged.map(row)) : null,
+          sh.opened.length ? h("div", { class: "list" }, h("div", { class: "label" }, `Opened, still open · ${sh.opened.length}`), sh.opened.map(row)) : null]
+        : h("p", { class: "muted" }, "No pull requests were merged or opened this week."));
+  }
+
+  // Then what has waited on you for over 2 days (this week only): requests, and results that ask you something.
+  function waitingCard(w) {
+    if (!w.waiting?.length) return null;
+    return h("section", { class: "card pad" },
+      h("h2", { class: "panel-title" }, `Waiting on you for over 2 days · ${w.waiting.length}`),
+      w.waiting.map((x) => itemRow({
+        agent: D.agents.get(x.agentKey),
+        name: x.name,
+        text: x.ask ? `“${x.text}”` : x.text,
+        meta: h("span", { title: timeLabel(x.since) }, ago(x.since)),
+        sessionId: x.sessionId,
+        key: `wait:${x.sessionId}:${x.since}`,
+      })));
   }
 
   // The Backlog (P1): leftovers nobody touched for 3 workdays. Accepting this week's review clears what's still in it;
@@ -3380,7 +3543,7 @@
       homeNote(H.note),
       H.overdue.length ? homeOverdue(H.overdue) : null,
       homeNeeds(H.needs, H.totals?.needs ?? 0),
-      homeToReview(H.toReview || [], H.totals?.review ?? 0, H.olderResults || 0),
+      homeToReview(H.toReview || [], H.totals?.review ?? 0, H.olderResults || 0, H.totals?.asks ?? 0, H.routine || []),
       homeWorking(H.working, H.workingEarlier),
       homeDone(H.done),
       homeDiary(H.note?.diary),
@@ -3431,7 +3594,8 @@
       n.top.length ? h("ol", { class: "note-top" }, n.top.map((p) => h("li", { title: p.why ? `${p.text}\n\nWhy: ${p.why}` : p.text },
         h("span", { class: "ntop-text" }, p.text), removeFromList(p)))) : h("p", { class: "muted small" }, "Your list is empty."),
       meetings,
-      asks);
+      asks,
+      mondayBlock(S.planner?.monday, "note-monday"));
     return note;
   }
 
@@ -3469,16 +3633,27 @@
       })));
   }
 
-  // To review: results and PRs from the last 48 hours, newest first. The older ones are counted and stay in the queue.
-  function homeToReview(rows, total, older) {
+  // To review: results and PRs from the last 48 hours, the ones that ask you something first, then newest first. The
+  // older ones are counted and stay in the queue; clean scheduled runs fold into one line per agent below.
+  function homeToReview(rows, total, older, asks = 0, routine = []) {
     const shown = ui.homeMore ? rows : rows.slice(0, RESULTS_SHOWN);
     const more = rows.length - shown.length;
     const toggle = (on) => () => {
       ui.homeMore = on;
       rerender();
     };
-    return homeSection("To review", total, total ? null : "Nothing to review.",
-      shown.map((r) => itemRow({ agent: r.agent, name: r.name, pill: itemPill(r), text: r.text, meta: h("span", { title: timeLabel(r.since) }, ago(r.since)), sessionId: r.sessionId, key: `review:${r.id}` })),
+    return homeSection(asks ? `To review · ${asks} ${asks === 1 ? "asks" : "ask"} you` : "To review", total, total ? null : "Nothing to review.",
+      shown.map((r) => itemRow({
+        agent: r.agent,
+        name: r.name,
+        pill: itemPill(r),
+        text: itemLine(r),
+        extra: r.prs?.length ? h("div", { class: "hrow-prs" }, r.prs.slice(0, 3).map(prLink)) : null,
+        meta: h("span", { title: timeLabel(r.since) }, ago(r.since)),
+        sessionId: r.sessionId,
+        key: `review:${r.id}`,
+        cls: r.ask ? "asks" : "",
+      })),
       more > 0 ? h("button", { class: "home-more", onclick: toggle(true) }, `Show ${plural(more, "more result")}`)
         : ui.homeMore && rows.length > RESULTS_SHOWN ? h("button", { class: "home-more", onclick: toggle(false) }, "Show fewer") : null,
       older ? infoLine(`${plural(older, "result")} older than 48 hours ${older === 1 ? "is" : "are"} in the Review queue`, {
@@ -3486,7 +3661,8 @@
         tone: "grey",
         cls: "home-older",
         action: h("a", { class: "link-btn", href: "#/review" }, "Open", icon("forward")),
-      }) : null);
+      }) : null,
+      routineFold(routine, "home-routine"));
   }
 
   function homeWorking(rows, earlier = []) {
@@ -3873,7 +4049,7 @@
       name: i.title,
       pill: itemPill(i),
       via: i.sub ? "in a sub-session" : null,
-      text: `${i.stopped ? "Not running · " : ""}${cut(i.text, 140)}`,
+      text: `${i.stopped ? "Not running · " : ""}${cut(isBlocking(i) ? i.text : itemLine(i) || "", 140)}`,
       meta: ago(i.since),
       sessionId: i.sessionId,
       fallback: reviewHref(i.id),
@@ -3881,13 +4057,14 @@
       before: closeBell,
     });
     const more = (n, what) => (n > 0 ? h("a", { class: "pop-more", href: "#/review", onclick: () => closeBell() }, `${n} more ${what} in the review queue`) : null);
+    const askCount = S.model.counts.asks || 0;
     bell.pop.replaceChildren(
-      // Only Needs you lights the bell. Results to review and nudges follow, quietly.
+      // Only Needs you lights the bell. Results to review (those that ask you something first) and nudges follow, quietly.
       h("div", { class: "pop-head" }, h("b", {}, "Needs you"), h("span", { class: "muted small" }, needs ? needsText(needs) : "")),
       asks.length ? h("div", { class: "pop-list" }, asks.slice(0, 8).map(row), more(asks.length - 8, "requests"))
         : infoLine("Nothing needs you right now.", { cls: "pop-empty" }),
       results.length ? h("div", { class: "pop-sec" },
-        h("div", { class: "pop-head" }, h("b", {}, "To review"), h("span", { class: "muted small" }, `${review} in all`)),
+        h("div", { class: "pop-head" }, h("b", {}, "To review"), h("span", { class: "muted small" }, `${review} in all${askCount ? ` · ${askCount} ${askCount === 1 ? "asks" : "ask"} you` : ""}`)),
         h("div", { class: "pop-list" }, results.map(row), more(review - results.length, "results"))) : null,
       nudges.length ? h("div", { class: "pop-sec" },
         h("div", { class: "pop-head" }, h("b", {}, "Nudges today"), S.planner.muted ? h("span", { class: "muted small" }, "muted") : null),

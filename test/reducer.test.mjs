@@ -136,11 +136,28 @@ test("create_session and create_pull_request results are remembered for handoffs
 test("a message another session sent is recorded with the sender's id; other sources and plain prompts aren't", () => {
   const s = newSessionState("s1");
   const atlas = "5b2e8f0a-7c4d-4e1b-9f3a-2d6c8e0b1a47";
+  const member = "7d9f1b3c-5e7a-4c9e-8b1d-3f5a7c9e1b3d";
   applyEvent(s, ev("user.message", { content: "Please rename this session to Quokka report", source: `agent-${atlas}` }));
   applyEvent(s, ev("user.message", { content: "Child results", source: "agent-coordinator-results" }));
   applyEvent(s, ev("user.message", { content: "typed by the user" }));
   applyEvent(s, ev("user.message", { content: "a sub-agent's prompt", source: `agent-${atlas}` }, { agentId: "sub-1" }));
-  assert.deepEqual(s.fromAgents.map((f) => [f.from, f.text]), [[atlas, "Please rename this session to Quokka report"]]);
+  // A Project's member writing to its coordinator.
+  applyEvent(s, ev("user.message", { content: "Triage done", source: `agent-chat-${member}` }));
+  assert.deepEqual(s.fromAgents.map((f) => [f.from, f.text]), [[atlas, "Please rename this session to Quokka report"], [member, "Triage done"]]);
   for (let i = 0; i < 25; i++) applyEvent(s, ev("user.message", { content: `note ${i}`, source: `agent-${atlas}` }));
   assert.deepEqual([s.fromAgents.length, s.fromAgents.at(-1).text], [20, "note 24"], "the last 20");
+});
+
+test("the turn's starter is the last message that isn't an autopilot continuation or the app's resume message", () => {
+  const s = newSessionState("s1");
+  const member = "7d9f1b3c-5e7a-4c9e-8b1d-3f5a7c9e1b3d";
+  const at = (m) => new Date(Date.UTC(2026, 5, 10, 15, m)).toISOString();
+  applyEvent(s, ev("user.message", { content: "Run the digest", source: "system" }, { timestamp: at(0) }));
+  applyEvent(s, ev("user.message", { content: "keep going", isAutopilotContinuation: true }, { timestamp: at(5) }));
+  applyEvent(s, ev("user.message", { content: "Continue from where you left off." }, { timestamp: at(6) }));
+  assert.deepEqual(s.turnFrom, { at: at(0), source: "system", from: null });
+  applyEvent(s, ev("user.message", { content: "Triage done", source: `agent-chat-${member}` }, { timestamp: at(9) }));
+  assert.deepEqual(s.turnFrom, { at: at(9), source: `agent-chat-${member}`, from: member });
+  applyEvent(s, ev("user.message", { content: "typed" }, { timestamp: at(12) }));
+  assert.deepEqual(s.turnFrom, { at: at(12), source: null, from: null });
 });

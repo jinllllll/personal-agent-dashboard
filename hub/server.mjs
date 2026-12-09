@@ -80,8 +80,8 @@ export function triggerText(t, port) {
     case "plan": return `${tag} Draft today's plan: read GET /api/curator/context, then write PUT /api/plan/draft (see due.plan). If the hub's fallback plan is there and untouched, your first draft replaces it. Give every item an owner, pick at most 5 items the day doesn't have yet, and leave out the meetings the user leaves out (today.leave_out_meetings). ${SUMMARY} ${STANDING}`;
     case "midday": return `${tag} Midday re-plan: if the afternoon needs changes, write a midday revision with PUT /api/plan/draft (see due.midday); it waits for the user's Apply. ${SUMMARY} ${STANDING}`;
     case "diary": return `${tag} Draft today's work diary with PUT /api/curator/diary-draft (see due.diary). List what you sent other sessions (atlas_sends), and leave out the meetings the user leaves out (today.leave_out_meetings). ${SUMMARY} ${STANDING}`;
-    case "weekly": return `${tag} Draft this week's review with PUT /api/curator/weekly-review-draft (see due.weekly_review). ${SUMMARY} ${STANDING}`;
-    case "curate": return `${tag} Curation pass: sessions changed since your last overlay. Refresh it with PUT /api/curator/overlay and handle anything else in due. ${STANDING}`;
+    case "weekly": return `${tag} Draft this week's review with PUT /api/curator/weekly-review-draft (see due.weekly_review). Lead with what shipped (the PRs your agents' sessions opened or merged), then what has waited on the user for over 2 days, then what slipped, and suggest 3 outcome goals for next week (focus_goals); the user keeps them with a tap. ${SUMMARY} ${STANDING}`;
+    case "curate": return `${tag} Curation pass: sessions changed since your last overlay. Refresh it with PUT /api/curator/overlay (set asks_user on a task whose latest result asks the user something the hub missed) and handle anything else in due. ${STANDING}`;
     case "check":
     case "check_workiq": {
       const id = t.key.slice("check:".length);
@@ -282,11 +282,14 @@ export function validateOverlay(body) {
     if (ids.has(raw.id)) fail(`${at}.id "${raw.id}" is used twice`);
     ids.add(raw.id);
     if (raw.hidden != null && typeof raw.hidden !== "boolean") fail(`${at}.hidden must be a boolean`);
+    if (raw.asks_user != null && typeof raw.asks_user !== "boolean" && typeof raw.asks_user !== "string") fail(`${at}.asks_user must be true, false or the question`);
     return {
       id: raw.id,
       title: optString(raw.title, 120, `${at}.title`),
       one_liner: optString(raw.one_liner, 300, `${at}.one_liner`),
       hidden: raw.hidden === true,
+      // D2: its latest result asks the user something (true, or the question itself): it leads To review as "Asks you".
+      asks_user: raw.asks_user === true ? true : typeof raw.asks_user === "string" ? optString(raw.asks_user, 300, `${at}.asks_user`) || null : null,
     };
   });
   return { generated_at: generatedAt ?? new Date().toISOString(), agents, tasks };
@@ -667,6 +670,7 @@ export async function startHub(options = {}) {
       lastAssistant: s.lastAssistant,
       lastUser: s.lastUser,
       fromAgents: s.fromAgents || [],
+      turnFrom: s.turnFrom ?? null,
       todos: s.todos,
       todoTimes: s.todoTimes || {},
       subagents: Object.values(s.subagents || {}),
@@ -908,8 +912,9 @@ export async function startHub(options = {}) {
         .filter((x) => new Date(ms(x.at)).toDateString() === new Date(clock()).toDateString())
         .map((x) => ({ session_id: x.sessionId, title: x.title, at: x.at, text: x.text })),
       allowed: { icons: AGENT_ICONS, colors: AGENT_COLORS, note_action_types: NOTE_ACTIONS, suggestion_types: SUGGESTION_TYPES, cant_reasons: Object.keys(CANT_REASONS) },
-      // The two totals every page shows: requests waiting on the user, and results they haven't read.
-      counts: { needs_you: model.counts.needs, to_review: model.counts.review },
+      // The two totals every page shows: requests waiting on the user, and results they haven't read (of which
+      // asks_you ask them something).
+      counts: { needs_you: model.counts.needs, to_review: model.counts.review, asks_you: model.counts.asks },
       // The user's day: today's priorities, what's due from the curator now, and the week while its review is due.
       ...planner.context(model, { promptAt: atlasPromptAt() }),
       agents: model.agents.map((a) => ({
@@ -950,7 +955,16 @@ export async function startHub(options = {}) {
           column: t.column,
           state: t.state,
           needs: t.needs.map((n) => ({ kind: n.kind, text: cut(n.text, 400) })),
-          result: t.result ? { kind: t.result.kind, preview: t.result.preview, prs: t.result.prs.map((p) => p.url) } : null,
+          result: t.result ? {
+            kind: t.result.kind,
+            preview: t.result.preview,
+            // The PRs its session opened (a link it only mentions isn't one), with their state.
+            prs: t.result.prs.map((p) => p.url),
+            pr_states: t.result.prs.map((p) => ({ url: p.url, state: p.state })),
+            // Whether it asks the user something, and who says so: "hub" (a guess) or "atlas" (your asks_user flag).
+            asks_user: t.result.ask ? { question: t.result.ask.text, by: t.result.ask.by } : null,
+            routine: t.reviewed?.routine ? true : undefined,
+          } : null,
           last_event_at: t.lastEventAt,
           prompted_at: t.promptedAt,
           hidden: t.hidden,
@@ -2294,6 +2308,8 @@ export async function startHub(options = {}) {
       let count = 0;
       for (const item of model.review.items) {
         if (!types.includes(item.type) || item.requestId || !item.taskId) continue;
+        // A result that asks you something waits for your answer, not a mark (REV-6).
+        if (item.ask && body.include_asks !== true) continue;
         store.setOverride(`task:${item.taskId}`, { reviewedAt: new Date().toISOString(), resolution: "Marked reviewed" });
         store.logReview({ taskId: item.taskId, agentKey: item.agentKey, title: item.title, kind: item.type, resolution: "Marked reviewed" });
         count += 1;

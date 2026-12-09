@@ -7,7 +7,7 @@
 //   other                           every other session, unless the curator assigns it
 //   <custom key>                    a curated agent from the curator overlay
 // Precedence for names, icons and notes: user overrides > curator overlay > baseline.
-import { cut, dayKey, findPrLinks } from "./reducer.mjs";
+import { cut, dayKey } from "./reducer.mjs";
 
 export const COLUMNS = ["queued", "working", "review", "needs", "done"];
 export const AGENT_ICONS = [
@@ -26,6 +26,8 @@ const QUEUE_AHEAD_MS = 24 * 3600_000;
 export const OVERDUE_MS = 5 * 60_000;
 // A result this soon after the user's own message to its session counts as answered live (P3).
 export const LIVE_ANSWER_MS = 10 * 60_000;
+// A session's message this close to its schedule's run is the run's own prompt (P2).
+const SCHEDULE_SLACK_MS = 5 * 60_000;
 const NO_HANDOFF = /^The session finished without sending a handoff/i;
 const REQUEST_WRAPPER = /^(New task from the Agent Hub dashboard|Changes requested from review on the Agent Hub dashboard|Repository:)/i;
 const DAY_NAMES = ["Sundays", "Mondays", "Tuesdays", "Wednesdays", "Thursdays", "Fridays", "Saturdays"];
@@ -69,11 +71,118 @@ export function plain(text) {
     .replace(/<copilot-ref\b[^>]*?\blabel="([^"]*)"[^>]*?\/>/g, "$1")
     .replace(/<copilot-ref\b[^>]*>([\s\S]*?)<\/copilot-ref>/g, "$1")
     .replace(/<copilot-ref\b[^>]*\/?>/g, "")
+    // Code fences, table rules and the markers that start quotes and list items say nothing in a one-line preview.
+    .replace(/^[ \t]*(?:```|~~~).*$/gm, "")
+    .replace(/^[ \t]*\|?[ \t]*:?-{2,}:?[ \t]*(?:\|[ \t]*:?-{2,}:?[ \t]*)*\|?[ \t]*$/gm, "")
+    .replace(/^[ \t]*\|(.*)\|[ \t]*$/gm, (_, cells) => cells.split("|").map((c) => c.trim()).filter(Boolean).join(" · "))
+    .replace(/^[ \t]*>[ \t]?/gm, "")
+    .replace(/^[ \t]*(?:[-*+]|\d+[.)])[ \t]+(?:\[[ xX]\][ \t]+)?/gm, "")
+    .replace(/<\/?(?:br|p|div|span|details|summary|b|i|em|strong|sub|sup)\b[^>]*>/gi, " ")
     .replace(/\[([^\]]+)\]\((?:[^)]+)\)/g, "$1")
-    .replace(/\*\*|__|`/g, "")
+    .replace(/\*\*|__|`|~~/g, "")
     .replace(/^#+\s*/gm, "")
     .replace(/\s+/g, " ")
     .trim();
+}
+
+/** A result's first line worth reading, markup stripped: not a heading, rule, table or code fence when there's prose. */
+export function firstLine(text, max = 160) {
+  const lines = String(text ?? "").replace(/\r\n?/g, "\n").split("\n");
+  let heading = null;
+  let fenced = false;
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (/^(?:```|~~~)/.test(line)) {
+      fenced = !fenced;
+      continue;
+    }
+    if (fenced || !line || /^(?:-{3,}|\*{3,}|_{3,})$/.test(line) || /^\|/.test(line)) continue;
+    if (/^#{1,6}\s/.test(line)) {
+      heading ??= plain(line);
+      continue;
+    }
+    const text = plain(line);
+    if (text) return cut(text, max);
+  }
+  return heading ? cut(heading, max) : null;
+}
+
+/** A pull request's repo and number from its link, on any GitHub host or Azure DevOps. */
+export function prRef(url) {
+  const gh = /^https?:\/\/[^/]+\/([^/]+\/[^/]+)\/pull\/(\d+)/i.exec(url || "");
+  if (gh) return { repo: gh[1], number: Number(gh[2]) };
+  const ado = /\/_git\/([^/]+)\/pullrequest\/(\d+)/i.exec(url || "");
+  return ado ? { repo: ado[1], number: Number(ado[2]) } : { repo: null, number: null };
+}
+
+/**
+ * The pull requests a session opened (REV-5): the PR the app recorded for its workspace, and its own
+ * create_pull_request calls. A link that only appears in its text (a PR it reviewed, say) isn't one of them. Each
+ * comes with its repo, number and state (open, draft, merged or closed; null when unknown). The app's activity feed
+ * notes a merge before the workspace's PR state may show it.
+ */
+export function sessionPrs(v, app) {
+  const out = [];
+  const entry = (url) => {
+    let pr = out.find((p) => p.url === url);
+    if (!pr) {
+      pr = { url, ...prRef(url), state: null, openedAt: null, mergedAt: null };
+      out.push(pr);
+    }
+    return pr;
+  };
+  for (const p of v?.prs || []) if (p?.url) entry(p.url).openedAt ??= p.at ?? null;
+  const own = app?.prs?.get?.(v?.id);
+  if (own?.url) {
+    const pr = entry(own.url);
+    pr.state = own.state ? String(own.state).toLowerCase() : null;
+    if (own.repo) pr.repo = own.repo;
+    if (Number.isInteger(own.number)) pr.number = own.number;
+    pr.mergedAt = own.mergedAt ?? null;
+    // A merge the feed noted after this PR was opened. The feed doesn't say which PR merged, so without the PR's
+    // opening (a PR the hub didn't see opened) an older PR of the same workspace could be the one: then only the
+    // workspace's own state counts.
+    if (pr.state !== "merged" && own.mergeSeenAt && pr.openedAt && ms(own.mergeSeenAt) >= ms(pr.openedAt)) {
+      pr.state = "merged";
+      pr.mergedAt = own.mergeSeenAt;
+    }
+  }
+  return out.slice(0, 8);
+}
+
+// D2: a result that asks the user something directly leads To review as "Asks you". It's a guess, so it's
+// conservative: only the last paragraph counts, it has to ask the user (a question to "you", or "should I…", "want
+// me to…", "say/confirm/choose…"), and the boilerplate that closes many replies ("let me know if…") doesn't count.
+const ASK_BOILERPLATE = /\b(?:let me know if|let me know when|if you (?:want|need|have|'d like|would like)(?! it\b| me to\b| this\b| that\b)|any (?:other |more |further )?questions|anything else|hope (?:this|that) helps|feel free|happy to help|does (?:that|this) help)\b/i;
+const ASK_TO_YOU = /\b(?:you|your|shall i|should i|do i|can i|may i|want me|would you|could you|which (?:one|option|of)|ok to|okay to|go ahead|proceed|sound(?:s)? good|look(?:s)? good|is (?:that|this) (?:ok|okay|fine|right))\b/i;
+const ASK_VERB = /^(?:please\s+)?(?:say|tell me|confirm|choose|pick|decide|approve|reply with|let me know (?:which|whether))\b/i;
+
+/** The question a result's last paragraph asks the user, or null (see D2 above). */
+export function askOf(text) {
+  const lines = String(text ?? "").replace(/\r\n?/g, "\n").split("\n");
+  // Code blocks, quotes and tables can't ask anything.
+  const prose = [];
+  let fenced = false;
+  for (const line of lines) {
+    if (/^\s*(?:```|~~~)/.test(line)) {
+      fenced = !fenced;
+      prose.push("");
+      continue;
+    }
+    prose.push(fenced || /^\s*(?:>|\|)/.test(line) ? "" : line);
+  }
+  const paras = prose.join("\n").split(/\n\s*\n/).map((p) => p.trim()).filter(Boolean);
+  const last = paras.at(-1);
+  if (!last) return null;
+  const sentences = plain(last).match(/[^.!?]+(?:[.!?]+|$)/g) || [];
+  for (const raw of sentences.reverse()) {
+    const s = raw.trim();
+    if (s.length < 6 || ASK_BOILERPLATE.test(s)) continue;
+    // "Next: please confirm…": a short label before the ask doesn't change it.
+    const core = s.replace(/^[A-Za-z][\w ]{0,24}:\s+/, "");
+    if ((s.endsWith("?") && ASK_TO_YOU.test(s)) || ASK_VERB.test(core)) return cut(s, 200);
+  }
+  return null;
 }
 
 function hash(s) {
@@ -258,15 +367,7 @@ export function resultOf(v, app, run = null) {
   if (run?.status === "failed") found.push({ kind: "error", text: run.error || "The workflow run failed.", at: run.completedAt || run.startedAt, failed: true });
   if (!found.length) return null;
   const best = found.reduce((a, b) => (ms(b.at) > ms(a.at) ? b : a));
-  const prs = [];
-  const add = (url, state = null) => {
-    if (url && !prs.some((p) => p.url === url)) prs.push({ url, state });
-  };
-  const appPr = app?.prs?.get?.(v.id);
-  if (appPr) add(appPr.url, appPr.state);
-  for (const p of v.prs || []) add(p.url, p.state ?? null);
-  for (const r of found) for (const url of findPrLinks(r.text)) add(url);
-  return { ...best, failed: !!best.failed, prs: prs.slice(0, 8) };
+  return { ...best, failed: !!best.failed, prs: sessionPrs(v, app) };
 }
 
 function taskStart(v) {
@@ -329,6 +430,13 @@ export function buildModel({ views: allViews, app, overlay = null, overrides = {
   const sessionTitle = (id) => byId.get(id)?.title || app.sessions?.get?.(id)?.title || null;
   const curatedAgents = new Map((overlay?.agents || []).map((a) => [a.key, a]));
   const curatedTasks = new Map((overlay?.tasks || []).map((t) => [t.id, t]));
+  // Sessions whose turns a session automation starts, and when it last started one (the app's last_run_at): their
+  // clean runs are routine (P2), like workflow runs'.
+  const automationSessions = new Set((app.automations || []).map((a) => a.sessionId).filter(Boolean));
+  const automationRunAt = new Map();
+  for (const a of app.automations || []) {
+    if (a.sessionId && a.lastRunAt) automationRunAt.set(a.sessionId, latestIso(automationRunAt.get(a.sessionId), a.lastRunAt));
+  }
 
   // ---------- agents ----------
   const agents = new Map();
@@ -497,8 +605,38 @@ export function buildModel({ views: allViews, app, overlay = null, overrides = {
     const reviewedAt = tov.reviewedAt && result && ms(tov.reviewedAt) >= ms(result.at) ? tov.reviewedAt : null;
     const typedAt = prompted.get(v.id) ?? null;
     const replied = !!result && ms(typedAt) > Math.max(ms(result.at), ms(reopenedAt));
-    const ownPr = result && !reopenedAt ? app.prs?.get?.(v.id) : null;
-    const prEnded = ownPr && /^(merged|closed)$/i.test(ownPr.state || "") ? String(ownPr.state).toLowerCase() : null;
+    // REV-5: once every PR the session opened is merged or closed, its result has nothing left to review.
+    const prs = result?.prs || [];
+    const prEnded = !reopenedAt && prs.length && prs.every((p) => p.state === "merged" || p.state === "closed")
+      ? (prs.some((p) => p.state === "merged") ? "merged" : "closed") : null;
+    // D2: a result that asks the user something: Atlas's asks_user flag on a result it has seen (a flag older than the
+    // result is about an earlier one), else the hub's guess from its last paragraph. Never a failure.
+    const flaggedAsk = curated?.asks_user && result && ms(overlay?.generated_at) >= ms(result.at) ? curated.asks_user : null;
+    const guessed = result && !result.failed ? askOf(result.text) : null;
+    const ask = !result || result.failed ? null
+      : flaggedAsk ? { text: typeof flaggedAsk === "string" ? flaggedAsk : guessed || firstLine(result.text) || "", by: "atlas" }
+      : guessed ? { text: guessed, by: "hub" }
+      : null;
+    // P2: a turn a schedule started that finished cleanly is routine: it folds into one line per agent, its last run
+    // showing, instead of waiting in To review. A schedule starts a turn with a workflow run (not one you started by
+    // hand), a session automation's prompt (or its run, when the app sends no message the hub sees), or a report from
+    // one of those, such as a Project's member automation reporting to its coordinator. A turn the user or any other
+    // agent started never is, and neither is a failure, a run that opened a PR, or one that asks or waits on the user.
+    // A state saved before 0.11 has no turnFrom: its last message stands in, its sender found among fromAgents.
+    const turn = v.turnFrom || (v.lastUser && !v.lastUser.autopilot ? { at: v.lastUser.at, source: undefined, from: undefined } : null);
+    const turnSender = !turn ? null
+      : turn.from !== undefined ? turn.from
+      : v.fromAgents?.length && v.fromAgents.at(-1).at === turn.at ? v.fromAgents.at(-1).from : null;
+    const scheduledRun = (r) => !!r && r.trigger !== "manual";
+    const scheduleAt = latestIso(scheduledRun(run) ? run.startedAt : null, automationRunAt.get(v.id));
+    const scheduledAt = turnSender && (automationSessions.has(turnSender) || scheduledRun(runOfSession.get(turnSender))) ? turn.at
+      : turn?.source === "system" && automationSessions.has(v.id) ? turn.at
+      : !scheduleAt ? null
+      : !turn || ms(scheduleAt) - ms(turn.at) > SCHEDULE_SLACK_MS ? scheduleAt
+      : !turnSender && turn.source == null && Math.abs(ms(turn.at) - ms(scheduleAt)) <= SCHEDULE_SLACK_MS ? scheduleAt
+      : null;
+    const routine = !!scheduledAt && !!result && !reopenedAt && !result.failed && !prs.length && !ask && !needs.length
+      && ms(result.at) >= ms(scheduledAt) && !(typedAt && ms(typedAt) >= ms(scheduledAt));
     // A result within 10 minutes of the user's own message to the session was answered live: they most likely watched
     // it come in. That's inferred, so it says so, stays out of the handled counts, and Reopen undoes it.
     const live = !!result && !reopenedAt && !!typedAt && ms(result.at) >= ms(typedAt) && ms(result.at) - ms(typedAt) <= LIVE_ANSWER_MS;
@@ -507,6 +645,7 @@ export function buildModel({ views: allViews, app, overlay = null, overrides = {
       : prEnded ? { at: null, resolution: prEnded === "merged" ? "PR merged" : "PR closed" }
       : superseded ? { at: null, resolution: "Superseded by a newer run" }
       : live ? { at: result.at, resolution: "Answered live", inferred: true }
+      : routine ? { at: result.at, resolution: "Routine run", inferred: true, routine: true }
       : null;
 
     let column;
@@ -541,7 +680,16 @@ export function buildModel({ views: allViews, app, overlay = null, overrides = {
       readyAt: column === "review" ? result.at : null,
       doneAt: column === "done" ? read?.at || result?.at || v.lastEventAt : null,
       needs,
-      result: result ? { kind: result.kind, preview: cut(plain(result.text), 280), at: result.at, prs: result.prs, failed: result.failed } : null,
+      result: result ? {
+        kind: result.kind,
+        preview: cut(plain(result.text), 280),
+        // REV-6: the line a row shows, markup stripped.
+        line: firstLine(result.text),
+        at: result.at,
+        prs: result.prs,
+        failed: result.failed,
+        ask,
+      } : null,
       // How its result left To review. One that aged out unread says so instead of looking handled.
       reviewed: read ?? (result && column === "done" ? { at: null, resolution: "Not opened", unread: true } : null),
       // The pipeline card that shows this task: itself, or its Project's card (set below).
@@ -828,7 +976,11 @@ export function buildModel({ views: allViews, app, overlay = null, overrides = {
       }
     } else if (t.column === "review" && t.result && !sub && !t.interim && !t.hidden && visibleAgents.has(t.agentKey)) {
       const type = t.result.failed ? "error" : t.result.prs.length ? "pr" : "result";
-      toReview.push({ id: `${t.id}#result`, ...base, type, requestId: null, text: t.result.preview, since: t.readyAt, answerable: false });
+      toReview.push({
+        id: `${t.id}#result`, ...base, type, requestId: null, text: t.result.preview, line: t.result.line, prs: t.result.prs,
+        // D2: it asks you something (a guess, or Atlas's flag): it leads To review, quoting the question.
+        ask: t.result.ask, since: t.readyAt, answerable: false,
+      });
     }
   }
   // Automations blocked on the user, one item each. They have no card: Team counts them as "more need you".
@@ -855,8 +1007,20 @@ export function buildModel({ views: allViews, app, overlay = null, overrides = {
     });
   }
   needsYou.sort((a, b) => ms(a.since) - ms(b.since));
-  toReview.sort((a, b) => ms(b.since) - ms(a.since));
+  // Asks first, then the rest; each newest first.
+  toReview.sort((a, b) => !!b.ask - !!a.ask || ms(b.since) - ms(a.since));
   const items = [...needsYou, ...toReview];
+  // P2: routine runs, one line per agent with its last run (and how many in the To review window): a heartbeat that
+  // shows the automation runs, without asking for a review.
+  const routineByAgent = new Map();
+  for (const t of tasks) {
+    if (t.kind !== "session" || !t.reviewed?.routine || t.hidden || !visibleAgents.has(t.agentKey) || !recent(t.result?.at)) continue;
+    const r = routineByAgent.get(t.agentKey) || { agentKey: t.agentKey, runs: 0, last: null };
+    r.runs += 1;
+    if (!r.last || ms(t.result.at) > ms(r.last.at)) r.last = { taskId: t.id, sessionId: t.sessionId, title: t.title, at: t.result.at, line: t.result.line };
+    routineByAgent.set(t.agentKey, r);
+  }
+  const routine = [...routineByAgent.values()].sort((a, b) => ms(b.last.at) - ms(a.last.at));
   const reviewedToday = reviews
     .filter((r) => dayKey(r.ts) === today)
     .sort((a, b) => ms(b.ts) - ms(a.ts))
@@ -937,6 +1101,8 @@ export function buildModel({ views: allViews, app, overlay = null, overrides = {
     // The two totals every page shows: Needs you (requests, each once) and To review (results).
     needs: needsYou.length,
     review: toReview.length,
+    // Of To review, the results that ask you something (D2): counted apart, never an alert.
+    asks: toReview.filter((i) => i.ask).length,
     working: cards.filter((t) => t.column === "working").length,
     queued: cards.filter((t) => t.column === "queued").length,
     tasksToday: agentList.filter((a) => a.visible).reduce((n, a) => n + a.tasksToday, 0),
@@ -952,7 +1118,7 @@ export function buildModel({ views: allViews, app, overlay = null, overrides = {
     today,
     agents: agentList,
     tasks: tasks.sort((a, b) => ms(b.lastEventAt || b.startsAt || b.createdAt) - ms(a.lastEventAt || a.startsAt || a.createdAt)),
-    review: { items, oldestAt: oldest, reviewedToday, answeredLive, paceClearAt },
+    review: { items, oldestAt: oldest, reviewedToday, answeredLive, paceClearAt, routine },
     scopes,
     schedule,
     usage,

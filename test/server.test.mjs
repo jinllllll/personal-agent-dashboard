@@ -632,7 +632,12 @@ test("dashboard answers: validated against the request, delivered once, never fo
 
 test("review actions: mark reviewed, reopen, and send back with feedback", async () => {
   await withHub(async ({ port, bearer, browser, state }) => {
-    await ingest(port, bearer, "s3", [earlier(20, e("user.message", { content: "build it" })), e("session.task_complete", { summary: "Built it: https://github.com/o/r/pull/7", success: true })]);
+    await ingest(port, bearer, "s3", [
+      earlier(20, e("user.message", { content: "build it" })),
+      e("tool.execution_start", { toolName: "create_pull_request", toolCallId: "pr7", arguments: { title: "Build it" } }),
+      e("tool.execution_complete", { toolCallId: "pr7", success: true, result: { content: "Opened https://github.com/o/r/pull/7" } }),
+      e("session.task_complete", { summary: "Built it: https://github.com/o/r/pull/7", success: true }),
+    ]);
     const column = async () => (await state()).model.tasks.find((t) => t.id === "s3").column;
     let model = (await state()).model;
     assert.deepEqual(model.review.items.map((i) => [i.type, i.taskId]), [["pr", "s3"]]);
@@ -645,7 +650,7 @@ test("review actions: mark reviewed, reopen, and send back with feedback", async
     assert.equal(await column(), "review");
     // The home page lists it under To review, not Needs you, and a page that opens it some other way can say so.
     const home = (await state()).home;
-    assert.deepEqual([home.needs.length, home.toReview.map((r) => [r.type, r.sessionId]), home.totals], [0, [["pr", "s3"]], { needs: 0, review: 1 }]);
+    assert.deepEqual([home.needs.length, home.toReview.map((r) => [r.type, r.sessionId]), home.totals], [0, [["pr", "s3"]], { needs: 0, review: 1, asks: 0 }]);
     assert.equal((await review("opened")).status, 200);
     const opened = (await state()).model.tasks.find((t) => t.id === "s3");
     assert.deepEqual([opened.column, opened.reviewed.resolution], ["done", "Opened in Copilot"]);
@@ -710,7 +715,7 @@ test("curator overlay v3: validated, groups sessions, renames tasks, and never b
     const c = ctx.agents.find((a) => a.key === "backend");
     assert.deepEqual([c.name, c.auto_name, c.flagged, c.user_overrides.name], ["My backend", "Backend", true, "My backend"]);
     assert.equal(ctx.sessions.find((s) => s.id === "s2").question, "Which DB?");
-    assert.deepEqual(ctx.counts, { needs_you: 1, to_review: 0 }, "the totals every page shows");
+    assert.deepEqual(ctx.counts, { needs_you: 1, to_review: 0, asks_you: 0 }, "the totals every page shows");
     assert.ok(ctx.allowed.icons.includes("code"));
   });
 });
@@ -1559,4 +1564,55 @@ test("a result within 10 minutes of your own message is answered live: it leaves
     await ingest(port, bearer, "s8", [earlier(11, e("user.message", { content: "write it up" })), e("session.task_complete", { summary: "Wrote it", success: true })]);
     assert.equal((await state()).model.tasks.find((x) => x.id === "s8").column, "review");
   });
+});
+
+// ---------- B5: asks, and PR state from data.db ----------
+
+test("asks you: the curator can flag a result the hub missed (validated), and Mark all leaves the results that ask you alone", async () => {
+  await withHub(async ({ port, bearer, browser, state }) => {
+    await ingest(port, bearer, "s1", [earlier(30, e("user.message", { content: "tidy it" })), e("session.task_complete", { summary: "Tidied the wombat folder.", success: true })]);
+    await ingest(port, bearer, "s2", [earlier(30, e("user.message", { content: "check it" })), e("session.task_complete", { summary: "Checked the quokka index.\n\nShould I rebuild it tonight?", success: true })]);
+    const put = (body) => request(port, { method: "PUT", path: "/api/curator/overlay", headers: bearer, body });
+    assert.equal((await put({ tasks: [{ id: "s1", asks_user: 5 }] })).status, 400);
+    assert.equal((await put({ tasks: [{ id: "s1", asks_user: "Keep the old names too?" }] })).status, 200);
+    const { model } = await state();
+    assert.deepEqual(model.review.items.map((i) => [i.taskId, i.ask?.text, i.ask?.by]), [
+      ["s2", "Should I rebuild it tonight?", "hub"], ["s1", "Keep the old names too?", "atlas"],
+    ]);
+    assert.deepEqual([model.counts.review, model.counts.asks, model.counts.needs], [2, 2, 0]);
+    const ctx = (await request(port, { path: "/api/curator/context", headers: bearer })).json;
+    assert.deepEqual([ctx.counts.asks_you, ctx.tasks.find((t) => t.id === "s2").result.asks_user], [2, { question: "Should I rebuild it tonight?", by: "hub" }]);
+    const markAll = (body) => request(port, { method: "POST", path: "/api/review/mark-all", headers: browser, body });
+    assert.equal((await markAll({})).json.count, 0, "they wait for an answer, not a mark");
+    assert.equal((await markAll({ include_asks: true })).json.count, 2);
+  });
+});
+
+test("PR state comes from data.db, read-only: the workspace's PR, and a merge the activity feed noted before the workspace shows it", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-prs-"));
+  try {
+    const file = path.join(dir, "data.db");
+    const db = new DatabaseSync(file);
+    db.exec(`
+      CREATE TABLE workspaces (id TEXT PRIMARY KEY, session_id TEXT, created_pr_html_url TEXT, created_pr_state TEXT, created_pr_number INTEGER,
+        created_pr_repo_full_name TEXT, created_pr_merged_at TEXT, updated_at TEXT);
+      CREATE TABLE activity_items (id TEXT PRIMARY KEY, workspace_id TEXT, session_id TEXT, activity_type TEXT, preview TEXT, is_read INTEGER, created_at TEXT, updated_at TEXT, metadata_json TEXT);
+    `);
+    const ws = db.prepare("INSERT INTO workspaces (id, session_id, created_pr_html_url, created_pr_state, created_pr_number, created_pr_repo_full_name, created_pr_merged_at) VALUES (?, ?, ?, ?, ?, ?, ?)");
+    ws.run("w1", "s-open", "https://git.example.com/team/hub/pull/2", "open", 2, "team/hub", null);
+    ws.run("w2", "s-fed", "https://git.example.com/team/hub/pull/3", "open", 3, "team/hub", null);
+    ws.run("w3", "s-merged", "https://git.example.com/team/hub/pull/4", "merged", 4, "team/hub", "2026-06-10T12:00:00Z");
+    db.prepare("INSERT INTO activity_items (id, workspace_id, session_id, activity_type, created_at) VALUES (?, ?, ?, ?, ?)").run("a1", "w2", "s-fed", "pr_merged", "2026-06-10T13:00:00Z");
+    db.close();
+    const before = sha256(file);
+    const app = readAppDb(file);
+    assert.deepEqual([...app.prs].map(([id, p]) => [id, p.number, p.state, p.mergedAt, p.mergeSeenAt]), [
+      ["s-open", 2, "open", null, null],
+      ["s-fed", 3, "open", null, "2026-06-10T13:00:00Z"],
+      ["s-merged", 4, "merged", "2026-06-10T12:00:00Z", null],
+    ]);
+    assert.equal(sha256(file), before, "read-only");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

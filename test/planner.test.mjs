@@ -226,7 +226,7 @@ test("the week counts each item once across carry-overs: what slipped twice, how
     const wed = planner.keep(tue.id, day(25));
     planner.update(wed.id, { done: true });
     const w = planner.weekView("2026-11-23", EMPTY);
-    assert.deepEqual(w.stats, { planned: 2, done: 2, pct: 100, slipped: 1, blocked: 1 });
+    assert.deepEqual(w.stats, { planned: 2, done: 2, pct: 100, likely: 0, shipped: 0, merged: 0, opened: 0, waiting: 0, slipped: 1, blocked: 1 });
     assert.deepEqual(w.slipped, [{ text: "Q1 doc", slips: 2, status: "done" }]);
     assert.deepEqual([w.blocked[0].days, w.blocked[0].note], [2, "meetings"]);
     assert.deepEqual(w.days.map((d) => `${d.label} ${d.done}/${d.planned}`), ["Mon 1/2", "Tue 0/1", "Wed 1/1", "Thu 0/0", "Fri 0/0"]);
@@ -806,5 +806,166 @@ test("history: a job is done once its draft lands, else it says why; items writt
     assert.equal(h[day(26)].jobs.plan, null, "no job, no draft: nothing to show");
     assert.deepEqual([h[day(27)].jobs.weekly.done, h[day(26)].jobs.weekly], [true, null], "the weekly review only on its day");
     assert.deepEqual(planner.curation(day(27)), { today: 2, lastAt: iso(27, 12) });
+  });
+});
+
+// ---------- B5: done from evidence, and a retro that helps ----------
+
+const isoAt = (d, hh, mm = 0) => new Date(at(d, hh, mm)).toISOString();
+const pr = (n, state, extra = {}) => ({ url: `https://git.example.com/team/hub/pull/${n}`, repo: "team/hub", number: n, state, mergedAt: null, openedAt: null, ...extra });
+
+test("looks done (D8): a linked session's merged PR, or a finished result you opened, after it was planned; a closed PR asks to drop it; never a name match", () => {
+  withPlanner(({ planner, set }) => {
+    set(24, 9, 0);
+    const merged = planner.add(day(24), "Ship the wombat export");
+    const opened = planner.add(day(24), "Write the quokka notes");
+    const closed = planner.add(day(24), "Try the numbat cache");
+    const named = planner.add(day(24), "Bilby dashboard");
+    const early = planner.add(day(24), "Tidy the old report");
+    const guessed = planner.add(day(24), "Answer the review");
+    planner.link(merged.id, { task_id: "s-merge" });
+    planner.link(opened.id, { task_id: "s-read" });
+    planner.link(closed.id, { task_id: "s-closed" });
+    planner.link(early.id, { task_id: "s-early" });
+    planner.link(guessed.id, { task_id: "s-live" });
+    const m = model({
+      agents: [agent("a", "Builder"), agent("b", "Bilby dashboard")],
+      tasks: [
+        card("s-merge", "a", "Export", { column: "review", result: { kind: "task_complete", at: isoAt(24, 10), prs: [pr(7, "merged", { mergedAt: isoAt(24, 11) })] } }),
+        card("s-read", "a", "Notes", { result: { kind: "task_complete", at: isoAt(24, 10), prs: [] }, reviewed: { at: isoAt(24, 10, 30), resolution: "Opened in Copilot" } }),
+        card("s-closed", "a", "Cache", { result: { kind: "task_complete", at: isoAt(24, 10), prs: [pr(9, "closed")] }, reviewed: { at: null, resolution: "PR closed" } }),
+        card("s-early", "a", "Report", { result: { kind: "task_complete", at: isoAt(24, 8), prs: [] }, reviewed: { at: isoAt(24, 8, 30), resolution: "Reviewed" } }),
+        card("s-live", "a", "Review", { result: { kind: "message", at: isoAt(24, 10), prs: [] }, reviewed: { at: isoAt(24, 10), resolution: "Answered live", inferred: true } }),
+        // Named like the item, unlinked, with a merged PR: not evidence for it.
+        card("s-bilby", "b", "Bilby dashboard", { result: { kind: "task_complete", at: isoAt(24, 10), prs: [pr(11, "merged", { mergedAt: isoAt(24, 10) })] } }),
+      ],
+    });
+    set(24, 12, 0);
+    const by = (p) => planner.view(m).priorities.find((x) => x.id === p.id);
+    assert.deepEqual([by(merged).looksDone?.kind, by(merged).looksDone?.pr?.number], ["pr", 7]);
+    assert.deepEqual([by(opened).looksDone?.kind, by(opened).looksDone?.sessionId], ["result", "s-read"]);
+    assert.deepEqual([by(closed).looksDone, by(closed).dropHint?.pr?.number], [null, 9], "closed without merging: drop it?");
+    assert.deepEqual([by(named).looksDone, by(named).dropHint], [null, null], "no link, no evidence");
+    assert.equal(by(early).looksDone, null, "a result from before it was planned isn't evidence");
+    assert.equal(by(guessed).looksDone, null, "an inferred read isn't yours");
+    // Waved off, it stays off; confirmed, it's done like any other.
+    planner.dismiss(opened.id, by(opened).looksDone.key);
+    assert.equal(by(opened).looksDone, null);
+    planner.update(merged.id, { done: true });
+    assert.deepEqual([by(merged).status, by(merged).looksDone], ["done", null]);
+  });
+});
+
+test("looks done (D8): a read the hub inferred from the PR's merge isn't yours, and a carried copy counts from when it was first planned", () => {
+  withPlanner(({ planner, set }) => {
+    set(24, 9, 0);
+    const ticket = planner.add(day(24), "Close the wombat ticket");
+    const exportItem = planner.add(day(24), "Ship the quokka export");
+    planner.link(ticket.id, { task_id: "s-gone" });
+    planner.link(exportItem.id, { task_id: "s-night" });
+    const m = model({
+      agents: [agent("a", "Builder")],
+      tasks: [
+        card("s-gone", "a", "Ticket", { result: { kind: "task_complete", at: isoAt(24, 10), prs: [pr(12, "merged", { mergedAt: isoAt(24, 11) })] }, reviewed: { at: null, resolution: "PR merged" } }),
+        card("s-night", "a", "Export", { result: { kind: "task_complete", at: isoAt(24, 18), prs: [pr(13, "merged", { mergedAt: isoAt(24, 19) })] }, reviewed: { at: null, resolution: "PR merged" } }),
+      ],
+    });
+    set(24, 12, 0);
+    const looks = (id) => planner.view(m).priorities.find((x) => x.id === id)?.looksDone;
+    assert.equal(looks(ticket.id)?.kind, "pr");
+    planner.dismiss(ticket.id, looks(ticket.id).key);
+    assert.equal(looks(ticket.id), null, "Not yet sticks: the hub's own read isn't you opening it");
+    // The PR merged overnight, after the item was planned; the next morning the hub carries it in.
+    set(25, 8, 0);
+    const copy = planner.keep(exportItem.id, day(25), { origin: "hub" });
+    assert.deepEqual([looks(copy.id)?.kind, looks(copy.id)?.pr?.number], ["pr", 13]);
+    assert.equal(planner.weekView(day(23), m).stats.likely, 1);
+  });
+});
+
+test("Monday's suggested goals fit a goal's length, so keeping them is still one tap", () => {
+  withPlanner(({ planner, set }) => {
+    set(24, 9, 0);
+    planner.add(day(24), `Write the quokka notes ${"with every detail ".repeat(9)}`.trim());
+    set(30, 8, 0);
+    const goals = planner.view(EMPTY).monday.goals;
+    assert.ok(goals[0].length <= 160 && goals[0].startsWith("Write the quokka notes"), goals[0]);
+    planner.acceptReview(day(23), { goals });
+    assert.deepEqual(planner.view(EMPTY).focusGoals, goals);
+  });
+});
+
+test("the week (PLAN-5) leads with what shipped: PRs the sessions opened, merged or still open; then waits over 2 days; done with 'look done' beside; effort by PRs", () => {
+  withPlanner(({ planner, set }) => {
+    set(23, 9, 0);
+    planner.link(planner.add(day(23), "Ship the wombat export").id, { task_id: "s1" });
+    planner.update(planner.add(day(23), "Quick win").id, { done: true });
+    set(25, 10, 0);
+    const m = model({
+      agents: [agent("a", "Builder"), agent("b", "Reviewer")],
+      tasks: [
+        card("s1", "a", "Export", { lastEventAt: isoAt(24, 12), result: { kind: "task_complete", at: isoAt(24, 10), prs: [pr(7, "merged", { mergedAt: isoAt(24, 12) })] } }),
+        card("s2", "a", "Docs", { column: "review", lastEventAt: isoAt(25, 9), result: { kind: "task_complete", at: isoAt(25, 9), prs: [pr(8, "open", { openedAt: isoAt(25, 9) })] } }),
+        // It reviewed a PR: none of its own.
+        card("s3", "b", "Review", { lastEventAt: isoAt(25, 9), result: { kind: "message", at: isoAt(25, 9), prs: [] } }),
+      ],
+      items: [{ id: "s3#q", type: "question", agentKey: "b", sessionId: "s3", text: "Which branch?", since: isoAt(22, 9) }],
+    });
+    const w = planner.weekView(day(23), m);
+    assert.deepEqual([w.shipped.merged.map((p) => p.number), w.shipped.opened.map((p) => p.number)], [[7], [8]]);
+    assert.deepEqual([w.stats.done, w.stats.planned, w.stats.likely, w.stats.shipped], [1, 2, 1, 2], "done counts only what you confirmed");
+    assert.deepEqual(w.waiting.map((x) => [x.name, x.text]), [["Reviewer", "Which branch?"]]);
+    assert.ok(w.markdown.startsWith("Shipped: 1 PR merged (hub#7), and 1 PR opened that is still open. Waiting on you for over 2 days: Reviewer (“Which branch?”). 1 of 2 priorities done (50%), and 1 more look done."), w.markdown);
+    assert.deepEqual(w.effort.map((e) => [e.name, e.prs, e.tasks]), [["Builder", 2, 2], ["Reviewer", 0, 1]], "by PRs");
+    assert.deepEqual(planner.weekView(addDaysKey(day(23), -7), m).waiting, [], "an earlier week's list would be today's");
+  });
+});
+const addDaysKey = (key, n) => {
+  const d = new Date(`${key}T12:00:00`);
+  d.setDate(d.getDate() + n);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+};
+
+test("Monday's note (P7): last week's three lines and its goals until you keep them; keeping is the one tap that sets the week's focus (D9)", () => {
+  withPlanner(({ planner, set }) => {
+    set(24, 9, 0);
+    planner.update(planner.add(day(24), "Ship the wombat export").id, { done: true });
+    planner.add(day(24), "Write the quokka notes");
+    set(30, 8, 0);
+    let v = planner.view(EMPTY);
+    assert.equal(v.monday.week, day(23));
+    assert.deepEqual(v.monday.lines, ["No PRs were merged or opened.", "1 of 2 priorities done.", "Nothing slipped twice."]);
+    assert.deepEqual([v.monday.goals, v.monday.goalsSource], [["Write the quokka notes"], "hub"]);
+    assert.deepEqual(v.focusGoals, [], "nothing is set until you keep it");
+    set(31, 8, 0);
+    assert.equal(planner.view(EMPTY).monday, null, "Monday only: no notice the rest of the week");
+    set(30, 9, 0);
+    planner.acceptReview(day(23), { goals: v.monday.goals });
+    v = planner.view(EMPTY);
+    assert.deepEqual([v.monday, v.focusGoals], [null, ["Write the quokka notes"]]);
+  });
+});
+
+test("the wrap-up (PLAN-6) says what the agents shipped, what waits on you and what looks done, even on a day without a list", () => {
+  withPlanner(({ planner, set }) => {
+    const m = model({
+      agents: [agent("a", "Builder")],
+      tasks: [card("s1", "a", "Export", { column: "review", result: { kind: "task_complete", at: isoAt(24, 15), prs: [pr(7, "open", { openedAt: isoAt(24, 15) })] } })],
+      items: [{ id: "s2#q", type: "question", agentKey: "a", sessionId: "s2", text: "Which branch?", since: isoAt(24, 16) }],
+    });
+    set(24, 17, 35);
+    assert.equal(planner.dueNudges(m).find((x) => x.kind === "wrapup")?.body, "Agents shipped 1 PR · 1 waits on you.");
+    set(25, 9, 0);
+    const p = planner.add(day(25), "Ship the wombat export");
+    planner.link(p.id, { task_id: "s3" });
+    const later = model({
+      agents: [agent("a", "Builder")],
+      tasks: [card("s3", "a", "Export", { result: { kind: "task_complete", at: isoAt(25, 10), prs: [pr(8, "merged", { mergedAt: isoAt(25, 11) })] } })],
+    });
+    set(25, 17, 35);
+    assert.equal(planner.dueNudges(later).find((x) => x.kind === "wrapup")?.body,
+      "Agents shipped 1 PR · 1 looks done. 0 of 1 done. Finish the day to move on what's left (1 open), or it closes itself tonight.");
+    set(26, 17, 35);
+    assert.ok(!planner.dueNudges(EMPTY).some((x) => x.kind === "wrapup" && !x.skip), "nothing to say and no list: no nudge");
   });
 });

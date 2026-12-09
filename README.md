@@ -81,14 +81,18 @@ the hub wake Atlas on this schedule** there stops the scheduled jobs altogether.
   agent's own session. **Details** on a card or row opens its page in the hub instead. Opening a
   session from any page reads its result: it leaves **To review**, and **Undo** in the notice puts
   it back (see [Needs you and To review](#needs-you-and-to-review)).
-- **The one-page home** (`#/home`, the inbox icon in the rail) is an extra page that puts the day on
+- **The one-page home** (`#/home`, **Home** in the rail) is an extra page that puts the day on
   one page, next to the full dashboard:
   - Atlas's morning note: your top 3, your meetings, and the email and Teams asks for you, one line
-    each with its link.
+    each with its link. On Monday it also carries last week's review in three lines (what shipped,
+    what got done, what slipped) and the goals it suggests: **Keep these goals** sets this week's
+    focus with one tap, or **Change them first** opens the review.
   - A line for overdue automations, which expands to the list.
   - **Needs you:** questions, plans, forms and permissions from any day, one row per card.
-  - **To review:** results and PRs from the last 48 hours. A line counts the older ones, which stay
-    in the Review queue. Both headings show the totals every page shows.
+  - **To review:** results and PRs from the last 48 hours, the ones that ask you something first
+    (**Asks you**, quoting the question), then each result's first line and the PRs its session
+    opened. A line counts the older ones, which stay in the Review queue, and **Routine runs** folds
+    clean scheduled runs into one line per agent. Both headings show the totals every page shows.
   - **Working:** one line per agent you prompted today, marked quiet after 15 minutes without
     activity. Agents still on an earlier prompt are behind a line of their own. A card that waits
     on you is under Needs you, never also here.
@@ -128,15 +132,20 @@ the hub wake Atlas on this schedule** there stops the scheduled jobs altogether.
   - **Activity:** a live feed. **Highlights** hides routine tool calls, and **All** shows them.
     "Running now" and "last active" count only work (prompts, turns, tools, requests), not the app
     resuming or renaming a session.
-- **Review queue** lists everything waiting for you in two groups: **Needs you** (oldest first)
-  and **To review** (newest first). It isn't scoped. You can filter it to Questions, Plans, Results
-  or PRs. Under **Reviewed today**, a result you read can go back with **Reopen**. **Answered live**
+- **Review queue** lists everything waiting for you: **Needs you** (oldest first), then **Asks you**
+  (results whose last paragraph asks you something, quoting the question), then the rest of To
+  review (newest first). Each row shows the result's first line, with markup stripped, and the PRs
+  its session opened. It isn't scoped. You can filter it to Questions, Plans, Results or PRs.
+  **Routine runs** at the bottom folds clean scheduled runs into one line per agent with its last run.
+  Under **Reviewed today**, a result you read can go back with **Reopen**. **Answered live**
   lists today's results that came back within 10 minutes of your own message (a guess: you most
-  likely read them as they arrived), each with **Reopen**. The detail pane depends on the item type:
+  likely read them as they arrived), each with **Reopen**. **Mark all** leaves alone the results that
+  ask you something. The detail pane depends on the item type:
   - **Questions:** pick a choice or type an answer.
   - **Plans:** read the plan, then approve it with one of its actions or send it back with feedback.
-  - **Results and PRs:** read the rendered result, then **Mark reviewed**, or **Send back** with
-    feedback.
+  - **Results and PRs:** read the rendered result (the app's references to sessions show as chips
+    that open them in Copilot), then **Mark reviewed**, which moves on to the next item, or **Send
+    back** with feedback. A PR shows as `repo#N · state` (open, draft, merged or closed), on any host.
   - **Permission requests:** shown with **Open in Copilot** only.
   - **Blocked automations:** an automation the Copilot app won't run until you trust its repository
     or allow a permission. It counts in **Needs you** like a question, with the error and the next
@@ -154,9 +163,12 @@ the hub wake Atlas on this schedule** there stops the scheduled jobs altogether.
   - Then the runs due in the next 24 hours, later runs, and manual, paused or archived ones. Atlas's
     wake-up says whether its last run woke Atlas.
 - **Usage** shows tokens per agent per day for the last 7 days.
-- **Weekly review** (`#/week`, or `#/week/<monday>` for an earlier week): planned versus done,
-  what slipped, what couldn't be done, the Backlog, where agent effort went, and next week's focus
-  goals.
+- **Weekly review** (`#/week`, or `#/week/<monday>` for an earlier week; **Week** in the rail) leads
+  with **What shipped**: the PRs your agents' sessions opened that were merged this week, and the
+  ones opened this week that are still open. Then what has waited on you for over 2 days, done
+  against planned (with how many more **look done**, from their links, to confirm), what slipped,
+  what couldn't be done, the Backlog, next week's focus goals, and where agent effort went, by PRs.
+  Goals are only ever set by you: **Accept** here, or **Keep these goals** on Monday's note.
 - **Settings** sets Atlas (its session, name, schedule and roles), the curator, the planning times
   and notifications, the meetings Atlas leaves out of your day, the cutoff and the theme, lists
   hidden and flagged items, and shows hub status. **Access** lists your signed-in browsers and the
@@ -178,6 +190,8 @@ the hub wake Atlas on this schedule** there stops the scheduled jobs altogether.
   is. A red **Hub offline** banner appears if the hub stops.
 - **Keyboard:** live updates keep your place. A page that didn't change isn't redrawn, and when it
   is, focus returns to the same row, card or button.
+- **The rail** names each page under its icon: Today, Week, Team, Review, Schedule, Usage, Settings
+  and Home. On a window under about 760 pixels tall it tightens, so it all fits.
 
 ## Today: priorities, Atlas, nudges, diary
 
@@ -239,6 +253,11 @@ doc to tomorrow".
 **Through the day.** Each priority shows:
 - an owner chip: **You**, the agent, or **Assign**;
 - live status from its linked agents or cards, such as working, needs you or has a result;
+- **Looks done** (outlined green) when its linked sessions show it: a PR they opened was merged, or
+  you opened a finished result of theirs, after you planned it (a carried item counts from the day
+  you first planned it). **Mark done** confirms it with one tap, and **Not yet** waves it off.
+  **Drop it?** (outlined grey) when every PR they opened since was closed without merging. Only the
+  item's own links count, never a name that matches;
 - suggestion chips from the hub, the curator or Atlas, which you accept or dismiss.
 
 Its **⋯** menu links an agent or task, gives it to an agent (New task, prefilled, which links
@@ -259,21 +278,26 @@ then by Atlas. From half an hour before wrap-up it shows on the page even on a d
 Edit it inline; your text wins.
 
 **Friday.** At 4:00 PM (configurable) the **weekly review** is ready. It shows:
-- planned versus done;
-- items that slipped twice or more;
-- what couldn't be done;
+- what shipped: the PRs your agents' sessions opened that were merged this week, and the ones
+  opened this week that are still open;
+- what has waited on you for over 2 days;
+- planned versus done, with how many more look done (confirm each with **Mark done**);
+- items that slipped twice or more, and what couldn't be done;
 - the Backlog, with **Bring back** and **Drop** for each item;
-- tasks, PRs and tokens per agent;
-- a draft by the hub or Atlas.
+- PRs, tasks and tokens per agent, sorted by PRs;
+- a draft by the hub or Atlas, which leads with what shipped and suggests 3 goals.
 
 Edit it and **Accept**: its 3 focus goals show on each morning's plan next week, and what's still in
 the Backlog is cleared (marked with the week, never deleted; **Reopen** on the review puts it back).
+Goals are only ever set by your tap. If you haven't accepted it by Monday, Monday's note on Today
+and the home page carries last week in three lines with its goals: **Keep these goals** is that tap.
 
 **Nudges** come as Windows notifications (through PowerShell, no extra install) and in the bell.
 - **Times:** **Your top 3** at 9:00, with what their agents are doing (or **Plan your day** when
-  nothing's planned), a 2:00 PM check-in on priorities nobody has touched, a 5:30 PM wrap-up, the
-  weekly review, and once per request when a linked agent needs you. Also once per job when Atlas
-  misses one because it isn't running.
+  nothing's planned), a 2:00 PM check-in on priorities nobody has touched, a 5:30 PM wrap-up that
+  says what the agents shipped today, what waits on you and what looks done (it comes on a day
+  without a list too, when there's something to say), the weekly review, and once per request when
+  a linked agent needs you. Also once per job when Atlas misses one because it isn't running.
   - **Bell only:** when the number of overdue automations changes (see **Schedule** under
     [Pages](#pages)).
 - **Quiet:** no daily nudges on weekends, **Mute today**, and nothing between 9 PM and 7 AM. A
@@ -367,6 +391,18 @@ the tab title, Today, Your AI team, the review queue and the one-page home.
 - **Needs you:** every question, plan, form and permission a session waits on you for, each once,
   from any session, hidden or not, whatever the scope. Only these light the bell and the tab title.
 - **To review:** the results of the cards in view. A Project's result is its coordinator's.
+  - **Asks you:** a result whose last paragraph asks you directly ("Should I merge it?", "Say if you
+    want…"; a closing "let me know if…" doesn't count) leads To review, counted apart ("9 to review
+    (2 ask you)"). It's a guess, so its pill is outlined. Atlas can flag one the hub missed.
+  - **Routine runs:** a scheduled run (a session automation's turn or a workflow run) that finished
+    cleanly, with no PR, nothing to ask and no turn you started, isn't a result to review: it folds
+    into one line per agent with its last run, so you still see that the automation runs. A failure,
+    a PR, a question, a run you started by hand, or a turn another agent started (Atlas passing on
+    your request, say) never folds.
+  - **PRs:** a result is a PR only when its session opened it: the PR the Copilot app recorded for
+    its workspace, or its own `create_pull_request` call. A PR it only reviewed or linked doesn't
+    count. Their state comes from the app's data and its activity feed, which notes merges (for a
+    PR the hub saw opened; the feed doesn't say which PR merged).
 
 A result leaves To review when you **read** it:
 
@@ -375,7 +411,7 @@ A result leaves To review when you **read** it:
 - you type to that session after it (your own words: an agent's, a run's or the app's messages
   don't count);
 - you **Mark reviewed** it or **Send back** feedback; or
-- the session's own pull request merges or closes.
+- every pull request its session opened is merged or closed.
 
 A result that came within 10 minutes of your own message to its session leaves To review on its own,
 as **Answered live**: you most likely watched it arrive. That's a guess, so the Review queue lists
@@ -621,7 +657,7 @@ Returns a compact snapshot for an LLM. Fields are snake_case, and timestamps are
     "suggestion_types": ["agent", "task", "start_agent", "only_you"],
     "cant_reasons": ["blocked", "someone_else", "no_time"]
   },
-  "counts": { "needs_you": 2, "to_review": 9 },   // the totals every page shows (0.7)
+  "counts": { "needs_you": 2, "to_review": 9, "asks_you": 2 },   // the totals every page shows (0.7); asks_you is part of to_review (0.11)
   "today": { … },                           // the user's day (0.5): see "Atlas and the day" below
   "due": { … },                             // what to write now
   "week": { … },                            // only while a weekly review is due
@@ -649,7 +685,13 @@ Returns a compact snapshot for an LLM. Fields are snake_case, and timestamps are
     "column": "needs" | "working" | "review" | "done",
     "state": "working" | "needs_input" | "idle" | "done" | "error" | "offline",
     "needs": [{ "kind": "question" | "plan" | "elicitation" | "permission", "text": "…" }],
-    "result": { "kind": "handoff" | "task_complete" | "message" | "error", "preview": "…", "prs": ["https://…"] } | null,
+    "result": {
+      "kind": "handoff" | "task_complete" | "message" | "error", "preview": "…",
+      "prs": ["https://…"],                   // the PRs its session opened (0.11: never one it only mentions)
+      "pr_states": [{ "url": "https://…", "state": "open" | "draft" | "merged" | "closed" | null }],
+      "asks_user": { "question": "…", "by": "hub" | "atlas" } | null,   // it leads To review as Asks you
+      "routine": true                       // present when a clean scheduled run folded into Routine runs
+    } | null,
     "last_event_at": "…", "prompted_at": "…" | null, "hidden": false, "flagged": false
   }],
   "sessions": [{                              // newest first, at most 150
@@ -696,7 +738,8 @@ The body limit is 1 MB.
     "id": "<session id>",                   // required; task ids are session ids (see context.tasks[].id)
     "title": "Error-code PR (A1+A4)",       // optional, ≤ 120 chars
     "one_liner": "Stacked on the A3 PR; retarget to master after A3 merges",   // optional, ≤ 300 chars
-    "hidden": false                         // optional
+    "hidden": false,                        // optional
+    "asks_user": true                       // optional: its latest result asks the user something (true, or the question, ≤ 300 chars)
   }]
 }
 ```
@@ -723,6 +766,10 @@ until those ids appear.
   (see `user_overrides`).
 - **Live state:** live state always wins. A curated `hidden` can't hide an agent that needs the
   user.
+- **Asks you:** `asks_user` puts a task's latest result under **Asks you** at the top of To review,
+  quoting the question you give (or the hub's guess at it). It applies to a result older than the
+  overlay's `generated_at`, so a newer result needs a new look. It never makes anything Needs you,
+  and `false` changes nothing: the hub's own guess stands.
 
 ### `POST /api/curator/refresh`
 
@@ -1005,7 +1052,7 @@ only `POST /api/planner/priorities`; every other write here needs a signed-in br
 
 | Endpoint | What it does |
 | --- | --- |
-| `GET /api/state`, `GET /api/stream` (SSE `state` and `tick` events) | The whole page model: `{ hub, settings, orchestrator, curator, model: { agents, tasks, review, scopes, schedule, usage, counts, reconcile }, planner, home, atlas }`. `counts.needs` and `counts.review` are the Needs you and To review totals every page shows; `review.items` lists them, requests first (type `automation` is a blocked automation, with `next`). `scopes.today`, `week`, `flagged` and `all` each list `agents` (keys), `tasks` (card ids), their share of the totals (`needs`, `review`) and the requests they leave out (`moreNeeds`). `reconcile` counts the sessions waiting on you and any not shown (`notShown`, always 0). `schedule` entries carry their `latestRun`, whether they're `failing` or `blocked` (`trust` or `permission`), and the `next` step. `planner` is the Today page (priorities, Atlas's plan, carry-overs, diary, week, nudges, settings); `home` is the one-page home (`totals`, `needs`, `toReview`, `olderResults`, `working`, `workingEarlier`, `done`, `overdue`, `note` with its `top`, `meetings` and `asks`, and `list`; hub/home.mjs); `atlas` is Atlas's session, whether it runs and can take the schedule, its recent jobs, its `jobs` over the last 5 workdays, today's `curation` and its wake-ups (`wake`: each run `woke`, `pending` or `missed`, with the reason). The stream sends `state` on every change and a `tick` every 15 seconds: `{ now, computedAt, appDb: { ok, at, error, triedAt }, liveSidecars }`. |
+| `GET /api/state`, `GET /api/stream` (SSE `state` and `tick` events) | The whole page model: `{ hub, settings, orchestrator, curator, model: { agents, tasks, review, scopes, schedule, usage, counts, reconcile }, planner, home, atlas }`. `counts.needs` and `counts.review` are the Needs you and To review totals every page shows, and `counts.asks` how many of To review ask you something; `review.items` lists them, requests first, then the results that ask you (`ask: { text, by }`), each result with its `line` and the `prs` its session opened (`{ url, repo, number, state }`); type `automation` is a blocked automation, with `next`. `review.routine` folds clean scheduled runs: one entry per agent with its `runs` and `last` run. `scopes.today`, `week`, `flagged` and `all` each list `agents` (keys), `tasks` (card ids), their share of the totals (`needs`, `review`) and the requests they leave out (`moreNeeds`). `reconcile` counts the sessions waiting on you and any not shown (`notShown`, always 0). `schedule` entries carry their `latestRun`, whether they're `failing` or `blocked` (`trust` or `permission`), and the `next` step. `planner` is the Today page (priorities, each with `looksDone` or `dropHint` when its links show it, Atlas's plan, carry-overs, diary, week, `monday` on a Monday while last week's review isn't kept, nudges, settings); `home` is the one-page home (`totals`, `needs`, `toReview`, `olderResults`, `working`, `workingEarlier`, `done`, `overdue`, `note` with its `top`, `meetings` and `asks`, and `list`; hub/home.mjs); `atlas` is Atlas's session, whether it runs and can take the schedule, its recent jobs, its `jobs` over the last 5 workdays, today's `curation` and its wake-ups (`wake`: each run `woke`, `pending` or `missed`, with the reason). The stream sends `state` on every change and a `tick` every 15 seconds: `{ now, computedAt, appDb: { ok, at, error, triedAt }, liveSidecars }`. |
 | `GET /api/sessions` | Every session in view, newest activity first: `{ sessions: [{ id, title, state, live, lastEventAt, run }], liveSidecars }`. `run` marks workflow runs and wake-ups, which Settings' pickers leave out. |
 | `POST /api/sessions/{id}/messages` `{ text, mode: "immediate" \| "enqueue" }` | **Steer now** or **Queue** |
 | `POST /api/sessions/{id}/abort` | **Stop** the current turn (live sessions only) |
@@ -1029,7 +1076,7 @@ only `POST /api/planner/priorities`; every other write here needs a signed-in br
 | `POST /api/tasks/{id}/review` `{ action: "reviewed" \| "opened" \| "reopen" \| "hide" \| "unhide" \| "rename", title? }` | Review actions. `opened`: a page opened the result in Copilot some other way. `reopen` puts a result back in To review, past a later prompt or the PR's end, until a newer result. A Project card's id stands for its coordinator's task. |
 | `POST /api/tasks/{id}/flag` `{ flagged }` | Flag or unflag a pipeline card (a Project's card is `project:<coordinator id>`) |
 | `POST /api/tasks/{id}/send-back` `{ feedback }` | Queues "Changes requested…" with your feedback, and marks the task reviewed |
-| `POST /api/review/mark-all` `{ types? }` | Marks results and PRs reviewed (never questions or plans) |
+| `POST /api/review/mark-all` `{ types?, include_asks? }` | Marks results and PRs reviewed (never questions or plans, and not the results that ask you something unless `include_asks` is `true`) |
 
 **Answers and Ask Atlas**
 
@@ -1054,7 +1101,7 @@ The `response` shape depends on `kind`:
 | `GET /api/planner/history?days=10` | The last workdays (1 to 30): when each had a plan and from whom, Atlas's daily jobs with their reasons, the wrap-up nudge, and how the day ended. `npm run stats` reads it |
 | `POST /api/planner/priorities` `{ text, date?, mine?, agent_key? \| task_id? }` | Adds a priority: yours from the dashboard, one of your agents' with the token. Neither counts against the plan's picks |
 | `PATCH /api/planner/priorities/{id}` `{ text?, mine?, done? }`, `DELETE …/{id}` | Edits (your override) or deletes it |
-| `POST /api/planner/priorities/{id}/{action}` | `link` and `unlink` `{ agent_key \| task_id }`, `suggestion` `{ key, accept }`, `push` `{ to: tomorrow \| next_week \| <date> }`, `cant` `{ reason, note?, then: flag \| tomorrow \| next_week }`, `drop`, `reopen`, `unmark` (undoes Atlas's done or dropped mark), `keep` (a leftover, also from the Backlog or a review that cleared it: **Keep selected**, **Bring back**) and `discard` |
+| `POST /api/planner/priorities/{id}/{action}` | `link` and `unlink` `{ agent_key \| task_id }`, `suggestion` `{ key, accept }` (with `accept: false` it also waves off a **Looks done** or **Drop it?** chip, by its `looksDone.key` or `dropHint.key`), `push` `{ to: tomorrow \| next_week \| <date> }`, `cant` `{ reason, note?, then: flag \| tomorrow \| next_week }`, `drop`, `reopen`, `unmark` (undoes Atlas's done or dropped mark), `keep` (a leftover, also from the Backlog or a review that cleared it: **Keep selected**, **Bring back**) and `discard` |
 | `POST /api/planner/reorder` `{ ids }`, `POST /api/planner/start`, `POST /api/planner/mute` `{ muted }` | Order, **Keep this plan**, **Mute today** |
 | `PUT /api/planner/diary` `{ markdown \| null }`, `POST /api/planner/finish` `{ decisions: [{ id, to }] }`, `POST /api/planner/reopen-day` | The diary, **Finish day**, **Reopen** (a reopened day doesn't close itself again) |
 | `PUT /api/planner/review` `{ week?, markdown?, focus_goals? }`, `POST /api/planner/review/accept`, `…/review/reopen` | The weekly review. Accepting clears the Backlog; reopening puts it back |
@@ -1122,7 +1169,7 @@ The `response` shape depends on `kind`:
 ## Develop
 
 ```powershell
-npm test        # reducer, model, prompts and scopes, Project cards, Needs you and To review (one count, read rules, answered live), auth (sign-in links, the agent token's scope, rotation, Origin/Host checks), outbox, liveness, flags, answers, review, the hub log, curator API, planner (the day's stages, the hub's fallback plan, the Backlog, D7, closing at night, meetings left out, schema backups), Atlas, the release gate and rewrite
+npm test        # reducer, model, prompts and scopes, Project cards, Needs you and To review (one count, read rules, answered live), auth (sign-in links, the agent token's scope, rotation, Origin/Host checks), outbox, liveness, flags, answers, review, the hub log, curator API, planner (the day's stages, the hub's fallback plan, the Backlog, D7, closing at night, meetings left out, schema backups, Looks done, the week's shipped PRs, Monday's note, the wrap-up), Atlas, asks and routine runs, PR state, the release gate and rewrite
 ```
 
 | Path | Purpose |
@@ -1202,6 +1249,10 @@ and `hub.db` read-only, to know what not to publish.
   registered the `ghapp` scheme. If the hub can't open it, the page falls back to following the
   link itself, which an app canvas blocks. Every open, and why one was refused or failed, goes to
   `~/.agent-hub/hub.log`.
+- **"Asks you" is a guess.** It reads the last paragraph of a result, so it misses questions asked
+  earlier on, and now and then flags one that isn't for you; its pill is outlined to say so. Atlas
+  can flag one it missed. **PR state** is what the Copilot app last saw: a PR merged on GitHub shows
+  as merged once the app notices.
 - **Single local user.** There's one agent token per install, shared by every sidecar and Atlas,
   and cookies on `127.0.0.1` are shared across ports.
 - **Atlas needs to be running.** The hub only wakes a planner session that's loaded in the Copilot

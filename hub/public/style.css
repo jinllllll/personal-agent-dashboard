@@ -1009,3 +1009,56 @@ details.home-sec[open] > summary { margin-bottom: 6px; }
   .prio-right { grid-column: 3; }
   .finish-row { flex-wrap: wrap; }
 }
+
+/* ---------- B5: the labelled rail, asks, PRs, routine runs and references ---------- */
+/* UX-4: a word under each icon; below about 760 px of height the gap and the items shrink, so all of it fits 720. */
+.rail-item { width: 64px; height: 52px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; text-decoration: none; }
+.rail-item > .ic { width: 20px; height: 20px; }
+.rail-label { font-size: 11px; font-weight: 500; line-height: 1; letter-spacing: 0.01em; }
+.rail-items { gap: 4px; }
+.rail-item .badge { right: 10px; }
+.rail-item .rail-dot { top: 7px; right: 16px; }
+@media (max-height: 760px) {
+  .rail { padding-top: 14px; padding-bottom: 12px; }
+  .rail-items { margin-top: 12px; gap: 2px; }
+  .rail-item { height: 46px; gap: 3px; }
+  .rail-item > .ic { width: 18px; height: 18px; }
+  .rail-label { font-size: 10.5px; }
+}
+/* D2: a result that asks you something: the To review tone, outlined, because it's a guess. */
+.pill.pill-outline { background: transparent; box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tc) 75%, transparent); }
+.rq-line { margin-top: 1px; font-size: 12px; color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rq-line.rq-ask, .tc-line.tc-ask { color: var(--orange-text); }
+.rq-prs { color: var(--text-2); font-weight: 600; }
+.tc-ask-pill { padding: 0 6px; font-size: 10px; vertical-align: 1px; }
+/* REV-5: a PR chip reads "repo#N · state"; a closed one is grey. */
+.pr-chip .pr-state { font-weight: 500; opacity: 0.85; }
+.pr-chip.pr-closed { background: var(--card-2); color: var(--muted); }
+.tc-prs { flex-wrap: wrap; gap: 4px; }
+.tc-prs .pr-chip { padding: 2px 8px; font-size: 11px; }
+/* UX-7: the app's references as chips; a session's opens it in Copilot. */
+.ref-chip {
+  display: inline-flex; align-items: center; gap: 4px; padding: 0 8px; border-radius: 999px; border: 1px solid var(--line);
+  background: var(--card-2); color: var(--text); font-size: 12px; font-weight: 600; line-height: 1.7; text-decoration: none; vertical-align: 1px;
+}
+a.ref-chip:hover { border-color: var(--muted); }
+.ref-chip .ic { width: 12px; height: 12px; }
+/* P2: clean scheduled runs, one line per agent. */
+.routine-fold { margin-top: 10px; border-top: 1px solid var(--line); padding-top: 4px; }
+.routine-fold > summary { display: flex; align-items: center; gap: 8px; padding: 6px 0; cursor: pointer; list-style: none; font-size: 12.5px; color: var(--muted); }
+.routine-fold > summary::-webkit-details-marker { display: none; }
+.routine-fold > summary > .ic:first-child { width: 14px; height: 14px; }
+.routine-fold .hrow { padding-top: 8px; padding-bottom: 8px; }
+/* D8: what a priority's links show: "Looks done" (outlined green) or "Drop it?" (outlined grey), one tap away. */
+.evidence { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 6px; font-size: 12px; }
+.evidence-why { color: var(--text-2); text-decoration: none; }
+.evidence-why:hover { text-decoration: underline; }
+/* PLAN-5: what shipped this week. */
+.ship-row { display: flex; align-items: center; gap: 10px; padding: 6px 0; border-top: 1px solid var(--line); font-size: 13px; }
+.ship-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* P7: last week, on Monday's morning note. */
+.monday { margin-top: 12px; padding: 12px 14px; border-radius: var(--r-md); background: var(--card-2); border: 1px solid var(--line); display: flex; flex-direction: column; gap: 8px; }
+.monday-head { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+.monday-head > .ic { width: 15px; height: 15px; color: var(--muted); }
+.monday-lines, .monday-goals { margin: 0; padding-left: 18px; font-size: 13px; color: var(--text-2); display: flex; flex-direction: column; gap: 2px; }
+.monday-label { font-size: 11px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }

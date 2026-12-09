@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { buildModel, answerable, answerBlock, promptedAt, cronText, scheduleText, lastDays } from "../hub/model.mjs";
+import { buildModel, answerable, answerBlock, promptedAt, cronText, scheduleText, lastDays, askOf, prRef, firstLine, plain } from "../hub/model.mjs";
 import { isUserPrompt, notePrompt, newPromptRecord } from "../hub/reducer.mjs";
 import { emptyAppInfo, wakeTargets } from "../hub/appdb.mjs";
 import { diaryMarkdown, weekSummary, indexModel, weekStart } from "../hub/planner.mjs";
@@ -225,7 +225,7 @@ test("Atlas's sends to other sessions are found by its agent-<id> source, and th
   assert.ok(!md.includes("An older send") && !md.includes("kickoff"), "today's sends from Atlas only");
 });
 
-test("workflow runs are tasks of the workflow; a newer run supersedes an older run's result", () => {
+test("workflow runs are tasks of the workflow; a newer run supersedes an older run's result, and a clean one folds as routine (P2)", () => {
   const app = emptyAppInfo();
   app.workflows.push({ id: "wf", name: "Daily digest", enabled: true, interval: "daily", hour: 8, minute: 0, nextRunAt: at(600), lastRunAt: at(-60) });
   app.workflowRuns.push(
@@ -234,10 +234,24 @@ test("workflow runs are tasks of the workflow; a newer run supersedes an older r
   );
   const m = buildModel({ views: [view("run1", done("Digest 1", -1490)), view("run2", done("Digest 2", -50))], app, now: NOW });
   assert.equal(task(m, "run2").agentKey, "workflow:wf");
-  assert.equal(task(m, "run2").column, "review");
+  assert.deepEqual([task(m, "run2").column, task(m, "run2").reviewed.resolution], ["done", "Routine run"], "a clean run needs no review");
   assert.equal(task(m, "run1").column, "done");
   assert.equal(task(m, "run1").reviewed.resolution, "Superseded by a newer run");
-  assert.deepEqual(m.review.items.map((i) => i.taskId), ["run2"]);
+  assert.deepEqual(m.review.items, []);
+  assert.deepEqual(m.review.routine.map((r) => [r.agentKey, r.runs, r.last.taskId, r.last.line]), [["workflow:wf", 1, "run2", "Digest 2"]], "one line for the workflow, with its last run");
+
+  // A failed run is never routine: it waits in To review, and still supersedes the older one.
+  const failed = buildModel({ views: [view("run1", done("Digest 1", -1490)), view("run2", { task: { summary: "Couldn't reach the server", success: false, at: at(-50) }, lastEventAt: at(-50) })], app, now: NOW });
+  assert.deepEqual([task(failed, "run2").column, failed.review.items.map((i) => [i.taskId, i.type]), failed.review.routine], ["review", [["run2", "error"]], []]);
+
+  // The run's own first prompt, moments after it started, is the schedule's; a run you started by hand is yours to read.
+  const own = buildModel({ views: [view("run2", { ...done("Digest 2", -50), turnFrom: { at: at(-59), source: null, from: null } })], app, now: NOW });
+  assert.equal(task(own, "run2").reviewed?.resolution, "Routine run");
+  const byHand = emptyAppInfo();
+  byHand.workflows.push(app.workflows[0]);
+  byHand.workflowRuns.push({ ...app.workflowRuns[0], trigger: "manual" });
+  const manual = buildModel({ views: [view("run2", { ...done("Digest 2", -50), turnFrom: { at: at(-59), source: null, from: null } })], app: byHand, now: NOW });
+  assert.deepEqual([task(manual, "run2").column, manual.review.routine], ["review", []]);
 });
 
 test("columns: needs beats everything; a result is read once reviewed, or once the user types to it afterwards", () => {
@@ -392,4 +406,150 @@ test("only questions, plans and plain forms are answerable from the dashboard, a
   assert.equal(answerable({ kind: "elicitation", requestId: "e", mode: "url", schema: {} }, live), false);
   assert.equal(answerable({ kind: "elicitation", requestId: "e", mode: "form", source: "some-mcp", schema: {} }, live), false);
   assert.equal(answerable({ kind: "elicitation", requestId: "e", mode: "form", source: null, schema: { properties: {} } }, live), true);
+});
+
+// ---------- B5: asks, PRs and routine runs ----------
+
+test("the ask detector (D2): the last paragraph has to ask you directly; boilerplate, instructions, rhetorical questions, quotes and code don't", () => {
+  const asks = [
+    ["Parser done.\n\nShould I go ahead with steps 1 to 3 now?", "Should I go ahead with steps 1 to 3 now?"],
+    ["Opened the change.\n\nSay if you want it merged before the release.", "Say if you want it merged before the release."],
+    ["Two options remain.\n\nWhich one do you prefer: the wombat cache or the quokka index?", "Which one do you prefer: the wombat cache or the quokka index?"],
+    ["Want me to open the pull request?", "Want me to open the pull request?"],
+    ["I can rename it as well. Is that OK?", "Is that OK?"],
+    ["Draft is ready.\n\n**Next:** please confirm the cut-over date.", "Next: please confirm the cut-over date."],
+    ["Notes:\n- the export is fixed\n- the cache is warm\n\nDo you want the numbat report too?", "Do you want the numbat report too?"],
+  ];
+  for (const [text, question] of asks) assert.equal(askOf(text), question, text);
+  const not = [
+    "All tests pass.\n\nLet me know if you have any questions.",
+    "Fixed the flaky test.\n\nLet me know if you want me to add more coverage.",
+    "If you'd like, I can also add a changelog entry.",
+    "Run `npm test` to check it.",
+    "Why did it fail? The token had expired, so I refreshed it and reran the job.",
+    "Should I keep the old endpoint?\n\nI kept it, and wrote down why in the notes.",
+    "Anything else?",
+    "Done.\n\n> Should I deploy it?",
+    "Done.\n\n```\nconst ok = ready ? 1 : 2; // should I?\n```",
+    "",
+  ];
+  for (const text of not) assert.equal(askOf(text), null, text);
+});
+
+test("previews strip markup: tables, list markers, quotes, fences and the app's references; a row's first line skips headings and rules", () => {
+  assert.equal(plain("| Area | State |\n|---|---|\n| Export | done |"), "Area · State Export · done");
+  assert.equal(plain("> quoted\n- one\n2. two\n```js\ncode\n```"), "quoted one two code");
+  assert.equal(plain('See <copilot-ref kind="session" target-id="x" label="the wombat run" /> for details.'), "See the wombat run for details.");
+  assert.equal(firstLine("## Summary\n\n---\n| a | b |\nThe export is **fixed**.\nMore."), "The export is fixed.");
+  assert.equal(firstLine("## Only a heading"), "Only a heading");
+});
+
+test("PRs (REV-5): only the ones a session opened, as repo#N with their state; a merge the app's feed noted counts; once each is merged or closed the result leaves To review", () => {
+  assert.deepEqual(prRef("https://git.example.com/team/hub/pull/7"), { repo: "team/hub", number: 7 }, "any GitHub host");
+  assert.deepEqual(prRef("https://dev.example.com/org/proj/_git/hub/pullrequest/12"), { repo: "hub", number: 12 });
+  const app = emptyAppInfo();
+  const url = (n) => `https://git.example.com/team/hub/pull/${n}`;
+  app.prs.set("opened", { url: url(2), state: "open", repo: "team/hub", number: 2, mergedAt: null, mergeSeenAt: null });
+  app.prs.set("fed", { url: url(3), state: "open", repo: "team/hub", number: 3, mergedAt: null, mergeSeenAt: at(-10) });
+  app.prs.set("closed", { url: url(4), state: "closed", repo: "team/hub", number: 4, mergedAt: null, mergeSeenAt: null });
+  const m = buildModel({
+    views: [
+      // It reviewed someone's PR: the link is only in its text.
+      view("reviewer", done(`Reviewed ${url(1)}: two comments.`, -30)),
+      view("opened", { ...done(`Opened ${url(2)}`, -30), prs: [{ url: url(2), at: at(-31) }] }),
+      view("fed", { ...done(`Opened ${url(3)}`, -60), prs: [{ url: url(3), at: at(-61) }] }),
+      view("closed", done("Opened it", -40)),
+    ],
+    app,
+    now: NOW,
+  });
+  assert.deepEqual(m.review.items.map((i) => [i.taskId, i.type]), [["reviewer", "result"], ["opened", "pr"]], "a PR an agent only reviewed isn't one of its own");
+  assert.deepEqual(task(m, "reviewer").result.prs, []);
+  assert.deepEqual(task(m, "opened").result.prs.map((p) => [p.repo, p.number, p.state]), [["team/hub", 2, "open"]]);
+  assert.deepEqual([task(m, "fed").column, task(m, "fed").reviewed.resolution, task(m, "fed").result.prs[0].state], ["done", "PR merged", "merged"]);
+  assert.deepEqual([task(m, "closed").column, task(m, "closed").reviewed.resolution], ["done", "PR closed"]);
+
+  // The feed doesn't say which PR merged: for a PR the hub didn't see opened, an earlier PR of the same workspace may
+  // be the one, so only the workspace's own state counts.
+  app.prs.set("next", { url: url(8), state: "open", repo: "team/hub", number: 8, mergedAt: null, mergeSeenAt: at(-600) });
+  const next = buildModel({ views: [view("next", done("Opened the follow-up", -30))], app, now: NOW });
+  assert.deepEqual([task(next, "next").column, task(next, "next").result.prs[0].state], ["review", "open"]);
+});
+
+test("asks you (D2): they lead To review, counted apart; Atlas's flag promotes a result it has seen, never a newer one; a failure never asks", () => {
+  const views = [
+    view("plain", done("Shipped the wombat export.", -10)),
+    view("asker", done("Two caches are warm.\n\nShould I turn the old one off?", -30)),
+    view("later", done("Renamed the quokka files.", -20)),
+    view("broken", { task: { summary: "Couldn't reach the server. Should I retry?", success: false, at: at(-15) }, lastEventAt: at(-15) }),
+  ];
+  const m = buildModel({ views, app: emptyAppInfo(), now: NOW });
+  assert.deepEqual(m.review.items.map((i) => [i.taskId, i.ask?.text ?? null]), [
+    ["asker", "Should I turn the old one off?"], ["plain", null], ["broken", null], ["later", null],
+  ]);
+  assert.deepEqual([m.counts.review, m.counts.asks, m.counts.needs], [4, 1, 0], "asks are To review, never Needs you");
+  const flag = (generatedAt) => buildModel({ views, app: emptyAppInfo(), now: NOW, overlay: { generated_at: generatedAt, agents: [], tasks: [{ id: "later", asks_user: "Keep the old names too?" }] } });
+  assert.deepEqual(flag(at(-5)).review.items.find((i) => i.taskId === "later").ask, { text: "Keep the old names too?", by: "atlas" });
+  assert.equal(flag(at(-25)).review.items.find((i) => i.taskId === "later").ask, null, "flagged before that result came: it was about an earlier one");
+});
+
+test("routine runs (P2): a session automation's clean turn folds into one line per agent; a turn you started, a PR or a question never does", () => {
+  const appWith = (lastRunAt) => {
+    const app = emptyAppInfo();
+    app.automations.push({ id: "auto", sessionId: "digest", name: "Wombat digest", interval: "daily", hour: 8, minute: 0, nextRunAt: at(600), lastRunAt, paused: false });
+    return app;
+  };
+  const app = appWith(at(-40));
+  const run = (extra) => view("digest", { title: "Wombat digest", lastUser: { text: "Run the digest", at: at(-40) }, ...done("No change since yesterday.", -30), ...extra });
+  let m = buildModel({ views: [run({})], app, now: NOW });
+  assert.deepEqual([task(m, "digest").column, task(m, "digest").reviewed.resolution, m.review.items.length], ["done", "Routine run", 0]);
+  assert.deepEqual(m.review.routine.map((r) => [r.agentKey, r.runs, r.last.line]), [["automation:auto", 1, "No change since yesterday."]]);
+  // The app may start the run without a message the hub sees: its last_run_at says when.
+  m = buildModel({ views: [run({ lastUser: null })], app, now: NOW });
+  assert.equal(task(m, "digest").reviewed.resolution, "Routine run");
+
+  // You asked it something after its last run (long enough before its answer not to count as answered live).
+  m = buildModel({ views: [run({ lastUser: { text: "Why so quiet?", at: at(-45) }, prompts: { first: null, firstAutopilot: false, last: at(-45), scanned: true } })], app: appWith(at(-60)), now: NOW });
+  assert.deepEqual([task(m, "digest").column, m.review.routine.length], ["review", 0]);
+  // A run that opened a PR, or asks something, waits in To review.
+  m = buildModel({ views: [run({ prs: [{ url: "https://git.example.com/team/hub/pull/5", at: at(-31) }] })], app, now: NOW });
+  assert.equal(task(m, "digest").column, "review");
+  m = buildModel({ views: [run({ ...done("Two items changed.\n\nShould I file them?", -30) })], app, now: NOW });
+  assert.deepEqual([task(m, "digest").column, m.counts.asks], ["review", 1]);
+
+  // The automation's own prompt starts the turn, however long it then runs on autopilot.
+  m = buildModel({ views: [run({ turnFrom: { at: at(-40), source: "system", from: null }, lastUser: { text: "keep going", at: at(-32), autopilot: true } })], app: appWith(at(-41)), now: NOW });
+  assert.equal(task(m, "digest").reviewed?.resolution, "Routine run");
+  // A turn another agent started after the run isn't the schedule's: Atlas passing on your request, or the results of
+  // a Project's members, hours after the automation last ran.
+  const atlas = "5b2e8f0a-7c4d-4e1b-9f3a-2d6c8e0b1a47";
+  for (const turnFrom of [{ at: at(-20), source: `agent-${atlas}`, from: atlas }, { at: at(-20), source: "agent-coordinator-results", from: null }]) {
+    m = buildModel({ views: [run({ turnFrom, lastUser: { text: "Summarize the outage", at: at(-20) }, ...done("The outage came from the cache.", -10) })], app: appWith(at(-480)), now: NOW });
+    assert.deepEqual([task(m, "digest").column, m.review.routine.length], ["review", 0], turnFrom.source);
+  }
+});
+
+test("routine runs (P2): a Project coordinator relaying its member automation's clean run folds too; a message from any other agent doesn't", () => {
+  const app = emptyAppInfo();
+  app.coordinators.add("coord");
+  app.coordinatorOf.set("member", "coord");
+  app.automations.push({ id: "watch", sessionId: "member", name: "Numbat watch", interval: "daily", hour: 9, minute: 0, nextRunAt: at(600), lastRunAt: at(-50), paused: false });
+  const coord = (from) => view("coord", {
+    isCoordinator: true, title: "Numbat incidents", lastUser: { text: "Triage done: nothing new.", at: at(-40) }, fromAgents: [{ from, at: at(-40), text: "Triage done: nothing new." }],
+    ...done("No change since this morning's update.", -35),
+  });
+  const member = view("member", { group: { id: "coord", kind: "project" }, lastUser: { text: "Triage", at: at(-50) }, ...done("Triage done: nothing new.", -45) });
+  let m = buildModel({ views: [coord("member"), member], app, now: NOW });
+  assert.deepEqual([task(m, "coord").reviewed?.resolution, m.review.items.length], ["Routine run", 0]);
+  m = buildModel({ views: [coord("someone-else"), member], app, now: NOW });
+  assert.deepEqual(m.review.items.map((i) => i.taskId), ["coord"], "another agent's report is a result to review");
+  // A workflow run reporting in folds too, unless you started that run by hand.
+  for (const [trigger, folds] of [["schedule", true], ["manual", false]]) {
+    const runs = emptyAppInfo();
+    runs.coordinators.add("coord");
+    runs.workflows.push({ id: "wf", name: "Numbat sweep", enabled: true, interval: "daily", hour: 8, minute: 0, nextRunAt: at(600), lastRunAt: at(-50) });
+    runs.workflowRuns.push({ id: "r1", workflowId: "wf", sessionId: "sweep", status: "completed", trigger, startedAt: at(-50) });
+    m = buildModel({ views: [coord("sweep"), view("sweep", { lastUser: { text: "Sweep", at: at(-50) }, ...done("Swept: nothing new.", -45) })], app: runs, now: NOW });
+    assert.equal(task(m, "coord").reviewed?.resolution === "Routine run", folds, trigger);
+  }
 });
