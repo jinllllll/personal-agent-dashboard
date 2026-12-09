@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 
-export const VERSION = "0.10.0";
+export const VERSION = "0.11.0";
 export const DEFAULT_PORT = 7788;
 
 export function hubHome() {
