@@ -10,8 +10,12 @@ import { Store, LIVE_MS } from "./store.mjs";
 import { emptyAppInfo, readAppDb, groupFor } from "./appdb.mjs";
 import { Tailer, scanPrompts } from "./tail.mjs";
 import { STATE_PRIORITY, cut } from "./reducer.mjs";
-import { buildModel, taskDetail, answerBlock, promptedAt, atlasWakeUps, wakeOutcomes, BLOCKING, OVERDUE_MS, AGENT_ICONS, AGENT_COLORS, plain, ms } from "./model.mjs";
-import { Planner, PlannerError, CANT_REASONS, MAX_PLAN_ITEMS, MAX_PICKS, MAX_MARKS, cleanDayBlock, isDate, weekStart, clockOf, inQuietHours } from "./planner.mjs";
+import { buildModel, taskDetail, answerBlock, promptedAt, atlasWakeUps, wakeOutcomes, BLOCKING, OVERDUE_MS, AGENT_ICONS, AGENT_COLORS, plain, ms, firstLine } from "./model.mjs";
+import { Planner, PlannerError, CANT_REASONS, MAX_PLAN_ITEMS, MAX_PICKS, MAX_MARKS, cleanDayBlock, isDate, weekStart, clockOf, inQuietHours, localDate } from "./planner.mjs";
+import {
+  ALWAYS_ON_EMOJI, QUIET_CHOICES, MESSAGE_MAX, BUBBLE_MAX, MAX_ALWAYS_ON, MAX_WAKES_PER_DAY, STOP_GRACE_MS, RETRY_MS,
+  isAlwaysOnEmoji, emojiName, pickEmoji, inWatchHours, agentState, wakeBlock, defaultWakeMessage, wakeOutcome, bubbleFor, bubbleDue,
+} from "./alwayson.mjs";
 import { homeView } from "./home.mjs";
 import { rotateLog, startupLines, tidyLogs } from "./hublog.mjs";
 import { windowsToast } from "./notify.mjs";
@@ -81,7 +85,20 @@ export function triggerText(t, port) {
     case "midday": return `${tag} Midday re-plan: if the afternoon needs changes, write a midday revision with PUT /api/plan/draft (see due.midday); it waits for the user's Apply. ${SUMMARY} ${STANDING}`;
     case "diary": return `${tag} Draft today's work diary with PUT /api/curator/diary-draft (see due.diary). List what you sent other sessions (atlas_sends), and leave out the meetings the user leaves out (today.leave_out_meetings). ${SUMMARY} ${STANDING}`;
     case "weekly": return `${tag} Draft this week's review with PUT /api/curator/weekly-review-draft (see due.weekly_review). Lead with what shipped (the PRs your agents' sessions opened or merged), then what has waited on the user for over 2 days, then what slipped, and suggest 3 outcome goals for next week (focus_goals); the user keeps them with a tap. ${SUMMARY} ${STANDING}`;
-    case "curate": return `${tag} Curation pass: sessions changed since your last overlay. Refresh it with PUT /api/curator/overlay (set asks_user on a task whose latest result asks the user something the hub missed) and handle anything else in due. ${STANDING}`;
+    case "curate": return `${tag} Curation pass: sessions changed since your last overlay. Refresh it with PUT /api/curator/overlay (set asks_user on a task whose latest result asks the user something the hub missed), write a new bubble for each always-on agent whose bubble_due is true (always_on) with PUT /api/curator/bubbles, and handle anything else in due. ${STANDING}`;
+    case "wake": {
+      // The wake itself (which agent, its session and the message) stays in the hub: Atlas reads it with the token, so
+      // nothing from a session or the user goes into this text, and a wake the hub didn't create can't be read.
+      const id = t.key.slice("wake:".length);
+      const call = (extra) => `$t = Get-Content (Join-Path $env:USERPROFILE '.agent-hub\\token'); Invoke-RestMethod ${extra}-Uri 'http://127.0.0.1:${port}/api/always-on/wakes/${id}' `
+        + `-Headers @{ Authorization = "Bearer $t" }`;
+      return `${tag} Always-on wake. One of the user's always-on agents has stopped. The user marked it always-on in their signed-in browser: `
+        + `that is their standing request that you wake it when it stops. Read the wake with this PowerShell command: ${call("")} | ConvertTo-Json `
+        + `If its "send" is true, send its "message", as it is, to its "session_id" with send_session_message: queued, never an interrupt. If "send" is false, send nothing. `
+        + `Then report what you did with: ${call("-Method Post ")} -ContentType 'application/json' -Body '{"sent": true}' `
+        + `(when you didn't send it, use the body {"sent": false, "reason": "<why>"} instead). `
+        + `Reply with one line: which agent you woke and what you sent, or why you didn't. ${STANDING}`;
+    }
     case "check":
     case "check_workiq": {
       const id = t.key.slice("check:".length);
@@ -564,6 +581,311 @@ export async function startHub(options = {}) {
     return { last: list[0] ?? null, recent: list, missed: list.filter((x) => x.outcome === "missed").length };
   }
 
+  // ---------- always-on agents (0.13) ----------
+  // The user marks an agent always-on in their signed-in browser (an override with its emoji, an optional wake message
+  // and an optional quiet rule). It's pinned at the top of Team, Today and the home page, its session stays in view,
+  // and when it stops in working hours the hub asks Atlas to wake it: a fixed job whose wake Atlas reads from the hub,
+  // sends with send_session_message (queued) and reports back. Every wake ends in the bell, quietly: woke, or didn't.
+
+  /** The marks, oldest first: { key, at, emoji, message, quietMinutes, sessionId, name }. */
+  function alwaysOnMarks() {
+    const out = [];
+    for (const [k, o] of Object.entries(store.overrides)) {
+      if (k.startsWith("agent:") && o?.alwaysOn && typeof o.alwaysOn === "object") out.push({ key: k.slice("agent:".length), ...o.alwaysOn });
+    }
+    return out.sort((a, b) => ms(a.at) - ms(b.at));
+  }
+  /** Every wake of the last week, newest first. */
+  const wakeList = () => {
+    const list = store.getSetting("always_on_wakes");
+    return Array.isArray(list) ? list.filter((w) => w && typeof w.id === "string" && Number.isFinite(w.createdAt)) : [];
+  };
+  function saveWakes(list) {
+    const cutoff = clock() - 7 * DAY_MS;
+    store.setSetting("always_on_wakes", list.filter((w) => !w.outcome || w.createdAt >= cutoff).slice(0, 60));
+    touchModel();
+  }
+  // When each always-on agent was first seen stopped. Kept in memory: after a restart the hub looks for 5 minutes again.
+  const stoppedSince = new Map();
+  /**
+   * The session an always-on agent is watched and woken in: the one saved with the mark, which only your browser's
+   * save sets. The curator's overlay (the agent token) can't redirect a wake. Opening it may fall back to its target.
+   */
+  const aoSession = (m) => m.sessionId || null;
+  const aoOpenSession = (m, agent) => m.sessionId || agent?.targetSessionId || null;
+
+  function aoState(m, agent, now = clock()) {
+    if (killSwitchOn()) return { state: "unknown", wakeable: false, why: "The kill switch is on, so the hub can't tell whether it runs." };
+    // Something of it waits on you (a Project member's question, a blocked automation): that's Needs you, not a stop.
+    if (agent?.status === "needs") return { state: "needs", wakeable: false, why: "It waits on you." };
+    const sessionId = aoSession(m);
+    return agentState({
+      sessionId,
+      view: sessionId ? viewCache.get(sessionId)?.view ?? null : null,
+      appSession: sessionId ? app.sessions.get(sessionId) ?? null : null,
+      known: !!sessionId && (store.sessions.has(sessionId) || app.sessions.has(sessionId)),
+      quietMinutes: m.quietMinutes ?? null,
+      now,
+    });
+  }
+
+  /** The bell entry for a settled wake: Atlas woke it, it came back by itself, or it didn't wake (and what's next). */
+  function announceWake(w, list) {
+    const name = w.name || "An always-on agent";
+    const atlas = orchestratorName();
+    const day = localDate(w.createdAt);
+    const tries = list.filter((x) => x.key === w.key && localDate(x.createdAt) === day && x.outcome !== "cancelled").length;
+    const missed = w.outcome === "missed";
+    planner.recordNudge({
+      key: `always-on:${w.id}`,
+      kind: missed ? "always-on-missed" : "always-on",
+      day: planner.today(),
+      title: missed ? `${name} didn't wake` : w.how === "itself" ? `${name} is running again` : `${atlas} woke ${name}`,
+      body: missed
+        ? `${w.missReason}. ${tries >= MAX_WAKES_PER_DAY ? `That was try ${tries} of ${MAX_WAKES_PER_DAY} today, so open it in Copilot.` : `${atlas} tries again in 30 minutes if it's still stopped (try ${tries} of ${MAX_WAKES_PER_DAY} today).`}`
+        : w.how === "itself" ? `It had stopped (${w.reason}) and came back before ${atlas} woke it.`
+        : `It had stopped (${w.reason}). ${atlas} sent it the wake message${w.reportedAt ? ` at ${clockOf(w.reportedAt)}` : ""}.`,
+      link: "#/team",
+    }, true);
+    log(`[agent-hub] always-on ${w.key}: wake ${w.id.slice(0, 8)} ${w.outcome}${w.how ? ` (${w.how})` : ""}`);
+  }
+
+  /** Settles the wakes under way: woke, or didn't (with why). Returns the ones it settled. */
+  function settleWakes(now) {
+    const list = wakeList();
+    const settled = [];
+    let changed = false;
+    for (const w of list) {
+      if (w.outcome) continue;
+      const job = w.messageId ? store.getMessage(w.messageId) : null;
+      if (job?.status === "delivered" && !w.deliveredAt) {
+        w.deliveredAt = now;
+        changed = true;
+      }
+      const rec = w.sessionId ? store.sessions.get(w.sessionId) : null;
+      const r = wakeOutcome(w, {
+        live: !!w.sessionId && sessionLive(w.sessionId),
+        lastEventAt: rec?.state?.lastEventAt ?? null,
+        received: rec?.state?.fromAgents || [],
+        job,
+        now,
+        atlas: orchestratorName(),
+      });
+      if (!r) continue;
+      Object.assign(w, { outcome: r.outcome, how: r.how ?? null, missReason: r.reason ?? null, outcomeAt: now });
+      settled.push(w);
+    }
+    if (settled.length || changed) saveWakes(list);
+    for (const w of settled) announceWake(w, list);
+    return settled.map((w) => ({ id: w.id, key: w.key, outcome: w.outcome, how: w.how, reason: w.missReason }));
+  }
+
+  /** Puts the wake in the hub, then sends Atlas the job that points at it. */
+  function sendWake({ m, agent, st }, now) {
+    const id = crypto.randomUUID();
+    const wake = {
+      id,
+      key: m.key,
+      // The name and session saved with your mark, and a message that's yours or the hub's fixed text: nothing an
+      // agent wrote (the overlay's names, targets and descriptions) goes to Atlas as part of your request.
+      name: m.name || m.key,
+      sessionId: aoSession(m),
+      rule: st.rule,
+      reason: st.reason,
+      message: m.message || defaultWakeMessage({ description: agent?.overrides?.description ?? null, reason: st.reason }),
+      createdAt: now,
+      atlasId: plannerSessionId(),
+      messageId: null,
+      deliveredAt: null,
+      reportedAt: null,
+      sent: null,
+      report: null,
+      outcome: null,
+      how: null,
+      missReason: null,
+      outcomeAt: null,
+    };
+    // Saved before the job goes out, so Atlas can read it as soon as it has the job.
+    saveWakes([wake, ...wakeList()]);
+    const r = sendTrigger({ key: `wake:${id}`, kind: "wake", day: planner.today() });
+    const list = wakeList();
+    const saved = list.find((w) => w.id === id);
+    if (r.status === "sent") saved.messageId = r.messageId;
+    else Object.assign(saved, { outcome: "missed", missReason: `${orchestratorName()} couldn't take the job: ${r.reason}`, outcomeAt: now });
+    saveWakes(list);
+    if (saved.outcome) announceWake(saved, list);
+    return { id, key: m.key, status: r.status, messageId: r.messageId ?? null };
+  }
+
+  /** A wake that's still under way stops when the user takes the agent off always-on: nothing more is sent or shown. */
+  function cancelWakes(key) {
+    const list = wakeList();
+    const open = list.filter((w) => w.key === key && !w.outcome);
+    if (!open.length) return;
+    for (const w of open) Object.assign(w, { outcome: "cancelled", outcomeAt: clock() });
+    saveWakes(list);
+  }
+
+  /**
+   * Keeps the always-on agents running: settles the wakes under way, notes which agents stopped and since when, and
+   * when one has been stopped for 5 minutes in working hours, asks Atlas to wake it. At most one new wake per tick, and
+   * only once Atlas is free (it takes one job at a time). Returns what it did.
+   */
+  function tickAlwaysOn() {
+    if (closed) return null;
+    const now = clock();
+    const settled = settleWakes(now);
+    const marks = alwaysOnMarks();
+    if (!marks.length) {
+      stoppedSince.clear();
+      return { settled, sent: null };
+    }
+    const { model } = current();
+    const rows = marks.map((m) => {
+      const agent = model.agents.find((a) => a.key === m.key) || null;
+      return { m, agent, st: aoState(m, agent, now) };
+    });
+    for (const { m, st } of rows) {
+      if (st.state !== "stopped") stoppedSince.delete(m.key);
+      else if (!stoppedSince.has(m.key)) stoppedSince.set(m.key, now);
+    }
+    const marked = new Set(marks.map((m) => m.key));
+    for (const k of [...stoppedSince.keys()]) if (!marked.has(k)) stoppedSince.delete(k);
+    // What the strip says next ("wakes it at 9:05", "waiting for Atlas") moves with the clock.
+    touchModel();
+    const watching = inWatchHours(now, planner.settings());
+    const wakes = wakeList();
+    const due = rows.find(({ m, st }) => st.wakeable
+      && !wakeBlock({ stoppedSince: stoppedSince.get(m.key), wakes: wakes.filter((w) => w.key === m.key && w.outcome !== "cancelled"), now, watching }));
+    if (!due) return { settled, sent: null };
+    // Wakes are Atlas's scheduled jobs too: with the schedule off (Settings → Atlas), none goes out.
+    if (!planner.settings().atlas_triggers) return { settled, sent: null, waiting: "the hub's schedule for Atlas is off" };
+    const block = atlasBlock();
+    if (block) return { settled, sent: null, waiting: block.reason };
+    const id = plannerSessionId();
+    if (id && atlasOnLastJob(id)) return { settled, sent: null, waiting: `${orchestratorName()} is on another job` };
+    return { settled, sent: sendWake(due, now) };
+  }
+
+  /**
+   * What's next for a stopped always-on agent: "waking" (a wake under way), "soon" (Atlas wakes it at `at`), "due" (on
+   * the next tick), "retry" (the next try at `at`), "later" (in working hours), "stuck" (three tries today), or
+   * "waiting" for Atlas, with why. The dashboard puts it in words.
+   */
+  function aoNext(m, st, mine, now, watching) {
+    if (st.state !== "stopped") return null;
+    if (mine[0] && !mine[0].outcome) return { state: "waking" };
+    // Wakes are Atlas's scheduled jobs: with the schedule off, nothing will wake it, whatever the time.
+    if (!planner.settings().atlas_triggers) return { state: "off" };
+    const since = stoppedSince.get(m.key);
+    const block = wakeBlock({ stoppedSince: since, wakes: mine, now, watching });
+    const iso = (t) => new Date(t).toISOString();
+    if (block === "outside working hours") return { state: "later" };
+    if (block === "it's running" || block === "stopped for less than 5 minutes") return { state: "soon", at: iso((since ?? now) + STOP_GRACE_MS) };
+    if (block === "it was woken less than 30 minutes ago") return { state: "retry", at: iso(mine[0].createdAt + RETRY_MS) };
+    if (block) return { state: "stuck", tries: MAX_WAKES_PER_DAY };
+    const atlasBlocked = atlasBlock();
+    return atlasBlocked ? { state: "waiting", reason: atlasBlocked.reason } : { state: "due" };
+  }
+
+  /** An always-on agent's latest line today, for its bubble until Atlas writes one: a result, else what it set out to do. */
+  function latestLine(agent, now) {
+    const today = localDate(now);
+    let best = null;
+    for (const id of agent?.sessionIds || []) {
+      const v = viewCache.get(id)?.view;
+      if (!v) continue;
+      const lines = [
+        v.task?.summary ? { text: v.task.summary, at: v.task.at } : null,
+        v.lastAssistant?.text ? { text: v.lastAssistant.text, at: v.lastAssistant.at } : null,
+        v.intent ? { text: v.intent, at: v.intentAt } : null,
+      ];
+      for (const l of lines) if (l?.at && localDate(ms(l.at)) === today && (!best || ms(l.at) > ms(best.at))) best = l;
+    }
+    return best ? { text: firstLine(best.text, BUBBLE_MAX), at: best.at } : null;
+  }
+
+  /** The always-on agents as the dashboard shows them, in the order they were marked. */
+  function alwaysOnView(model) {
+    const s = planner.settings();
+    const now = clock();
+    const watching = inWatchHours(now, s);
+    const view = { palette: ALWAYS_ON_EMOJI, quietChoices: QUIET_CHOICES, watch: { from: s.work_from, until: s.work_until, now: watching, on: !!s.atlas_triggers }, agents: [] };
+    const marks = alwaysOnMarks();
+    if (!marks.length) return view;
+    const bubbles = store.getSetting("always_on_bubbles") || {};
+    const wakes = wakeList();
+    view.agents = marks.map((m) => {
+      const agent = model.agents.find((a) => a.key === m.key) || null;
+      const st = aoState(m, agent, now);
+      const mine = wakes.filter((w) => w.key === m.key && w.outcome !== "cancelled");
+      const last = mine[0] || null;
+      const since = stoppedSince.get(m.key);
+      return {
+        key: m.key,
+        name: agent?.name || m.name || m.key,
+        found: !!agent,
+        kind: agent?.kind ?? null,
+        emoji: m.emoji,
+        emojiName: emojiName(m.emoji),
+        markedAt: m.at,
+        message: m.message ?? null,
+        defaultMessage: defaultWakeMessage({ description: agent?.overrides?.description ?? null, reason: "it wasn't open in the Copilot app" }),
+        quietMinutes: m.quietMinutes ?? null,
+        sessionId: aoOpenSession(m, agent),
+        state: st.state,
+        rule: st.rule ?? null,
+        why: st.why ?? null,
+        reason: st.reason ?? null,
+        stoppedSince: st.state === "stopped" && since ? new Date(since).toISOString() : null,
+        lastActivityAt: agent?.lastEventAt ?? null,
+        bubble: bubbleFor({ bubble: bubbles[m.key], agent, latest: latestLine(agent, now), now }),
+        wake: last ? {
+          id: last.id,
+          at: new Date(last.createdAt).toISOString(),
+          outcome: last.outcome,
+          how: last.how,
+          reason: last.missReason,
+          sentAt: last.reportedAt ? new Date(last.reportedAt).toISOString() : null,
+          outcomeAt: last.outcomeAt ? new Date(last.outcomeAt).toISOString() : null,
+        } : null,
+        wakesToday: mine.filter((w) => localDate(w.createdAt) === localDate(now)).length,
+        next: aoNext(m, st, mine, now, watching),
+      };
+    });
+    return view;
+  }
+
+  /** For Atlas: each always-on agent, what it did today, its bubble and whether a new one is due. */
+  function alwaysOnContext(model) {
+    const now = clock();
+    const today = localDate(now);
+    const bubbles = store.getSetting("always_on_bubbles") || {};
+    const isToday = (at) => !!at && localDate(ms(at)) === today;
+    return alwaysOnMarks().map((m) => {
+      const agent = model.agents.find((a) => a.key === m.key) || null;
+      const st = aoState(m, agent, now);
+      const sessions = (agent?.sessionIds || [aoSession(m)]).map((id) => (id ? viewCache.get(id)?.view : null)).filter(Boolean);
+      const intents = sessions.flatMap((v) => (v.intents || []).filter((x) => isToday(x.at))).sort((a, b) => ms(a.at) - ms(b.at)).slice(-6).map((x) => x.text);
+      const results = sessions
+        .map((v) => (v.task?.summary && isToday(v.task.at) ? v.task.summary : v.lastAssistant?.text && isToday(v.lastAssistant.at) ? v.lastAssistant.text : null))
+        .filter(Boolean)
+        .slice(0, 3)
+        .map((t) => cut(plain(t), 300));
+      const bubble = bubbles[m.key] || null;
+      return {
+        agent_key: m.key,
+        name: agent?.name || m.name || m.key,
+        session_id: aoSession(m),
+        state: st.state,
+        last_activity_at: agent?.lastEventAt ?? null,
+        today: { now_line: agent && isToday(agent.lastEventAt) ? agent.nowLine : null, todo: agent?.todo ?? null, intents, results },
+        bubble: bubble ? { text: bubble.text, at: new Date(bubble.at).toISOString() } : null,
+        bubble_due: bubbleDue({ bubble, lastEventAt: agent?.lastEventAt ?? null, now }),
+      };
+    });
+  }
+
   // ---------- session views ----------
 
   // The app runs short-lived helper sessions inside ~/.copilot (e.g. canvas-catalog-probe); hide them.
@@ -595,6 +917,11 @@ export async function startHub(options = {}) {
     for (const [key, o] of Object.entries(store.overrides)) {
       const m = o?.flagged ? /^(?:task:(?:project:)?|agent:project:)(.+)$/.exec(key) : null;
       if (m && (store.sessions.has(m[1]) || app.sessions.has(m[1])) && !app.sessions.get(m[1])?.archived) ids.add(m[1]);
+    }
+    // So do always-on agents' sessions.
+    for (const m of alwaysOnMarks()) {
+      const id = m.key.startsWith("project:") ? m.key.slice("project:".length) : m.sessionId;
+      if (id && (store.sessions.has(id) || app.sessions.has(id)) && !app.sessions.get(id)?.archived) ids.add(id);
     }
     return ids;
   }
@@ -799,6 +1126,7 @@ export async function startHub(options = {}) {
       planner: plannerView,
       home: homeView({ model, planner: plannerView }),
       atlas: atlasView(),
+      alwaysOn: alwaysOnView(model),
     };
   }
 
@@ -911,6 +1239,8 @@ export async function startHub(options = {}) {
       atlas_sends: model.atlasSends
         .filter((x) => new Date(ms(x.at)).toDateString() === new Date(clock()).toDateString())
         .map((x) => ({ session_id: x.sessionId, title: x.title, at: x.at, text: x.text })),
+      // The agents the user marked always-on: what each did today, and its bubble (write a new one when bubble_due).
+      always_on: alwaysOnContext(model),
       allowed: { icons: AGENT_ICONS, colors: AGENT_COLORS, note_action_types: NOTE_ACTIONS, suggestion_types: SUGGESTION_TYPES, cant_reasons: Object.keys(CANT_REASONS) },
       // The two totals every page shows: requests waiting on the user, and results they haven't read (of which
       // asks_you ask them something).
@@ -1003,7 +1333,7 @@ export async function startHub(options = {}) {
   function refreshApp() {
     if (!appDbPath) return;
     appTriedAt = new Date().toISOString();
-    const next = readAppDb(appDbPath, [...store.sessions.keys()], horizonMs());
+    const next = readAppDb(appDbPath, [...store.sessions.keys(), ...alwaysOnMarks().map((m) => m.sessionId).filter(Boolean)], horizonMs());
     if (next.ok || !app.ok) app = next;
     else app.error = next.error;
     modelDirty = true;
@@ -2187,9 +2517,93 @@ export async function startHub(options = {}) {
           patch[flag] = body[flag];
         }
       }
-      const overrides = store.setOverride(`agent:${key}`, patch);
+      // Resetting the name, description, icon and colour keeps the agent always-on: that has its own switch.
+      const keep = patch.reset ? store.overrides[`agent:${key}`]?.alwaysOn : null;
+      let overrides = store.setOverride(`agent:${key}`, patch);
+      if (keep) overrides = store.setOverride(`agent:${key}`, { alwaysOn: keep });
       touchModel();
       return sendJson(res, 200, { ok: true, key, overrides });
+    }
+    // Always-on (0.13): only you mark an agent, from a signed-in browser. A new mark needs the agent in view; it gets the
+    // first emoji no other always-on agent has. Taking it off stops any wake under way.
+    if ((req.method === "PUT" || req.method === "DELETE") && (m = p.match(/^\/api\/agents\/([^/]+)\/always-on$/))) {
+      const key = idParam(m[1], AGENT_KEY_RE);
+      const body = await readJson(req, 4000);
+      const prev = store.overrides[`agent:${key}`]?.alwaysOn || null;
+      if (req.method === "DELETE") {
+        if (!prev) throw new HttpError(404, "This agent isn't always-on.");
+        store.setOverride(`agent:${key}`, { alwaysOn: null });
+        cancelWakes(key);
+        stoppedSince.delete(key);
+        const bubbles = { ...(store.getSetting("always_on_bubbles") || {}) };
+        if (key in bubbles) {
+          delete bubbles[key];
+          store.setSetting("always_on_bubbles", bubbles);
+        }
+        touchModel();
+        log(`[agent-hub] always-on off: ${key}`);
+        return sendJson(res, 200, { ok: true, key });
+      }
+      if (key === "other") fail("Other sessions is a bucket of sessions, not one agent: mark one of them instead.");
+      const agent = prev ? current().model.agents.find((a) => a.key === key) || null : findAgent(key);
+      const marks = alwaysOnMarks();
+      if (!prev && marks.length >= MAX_ALWAYS_ON) fail(`At most ${MAX_ALWAYS_ON} agents can be always-on.`);
+      let emoji = prev?.emoji ?? null;
+      if ("emoji" in body) {
+        if (!isAlwaysOnEmoji(body.emoji)) fail("emoji must be one of the always-on emoji (alwaysOn.palette in GET /api/state)");
+        emoji = body.emoji;
+      }
+      emoji ||= pickEmoji(marks.filter((x) => x.key !== key).map((x) => x.emoji));
+      const message = "message" in body ? optString(body.message, MESSAGE_MAX, "message") : prev?.message ?? null;
+      let quietMinutes = prev?.quietMinutes ?? null;
+      if ("quiet_minutes" in body) {
+        if (body.quiet_minutes !== null && !QUIET_CHOICES.includes(body.quiet_minutes)) fail(`quiet_minutes must be null or one of ${QUIET_CHOICES.join(", ")}`);
+        quietMinutes = body.quiet_minutes;
+      }
+      const next = {
+        at: prev?.at ?? new Date(clock()).toISOString(),
+        emoji,
+        message,
+        quietMinutes,
+        // The session it's watched and woken in is the one it had when you marked it; take it off and mark it again
+        // to follow a new one.
+        sessionId: prev?.sessionId ?? agent?.targetSessionId ?? null,
+        name: agent?.name ?? prev?.name ?? key,
+      };
+      store.setOverride(`agent:${key}`, { alwaysOn: next });
+      touchModel();
+      log(`[agent-hub] always-on ${prev ? "changed" : "on"}: ${key}`);
+      return sendJson(res, prev ? 200 : 201, { ok: true, key, always_on: next });
+    }
+    // A wake Atlas was asked to send: read it with the agent token (it's the hub's, so a wake the hub didn't make can't
+    // be read), then report whether it went out. Send only while `send` is true.
+    if ((m = p.match(/^\/api\/always-on\/wakes\/([^/]+)$/)) && (req.method === "GET" || req.method === "POST")) {
+      const id = idParam(m[1], MESSAGE_ID_RE);
+      const list = wakeList();
+      const w = list.find((x) => x.id === id);
+      if (!w) throw new HttpError(404, "unknown wake");
+      if (req.method === "GET") {
+        return sendJson(res, 200, {
+          id: w.id,
+          send: !w.outcome,
+          status: w.outcome ? (w.how === "itself" ? "back by itself" : w.outcome) : "open",
+          agent: w.name,
+          agent_key: w.key,
+          session_id: w.sessionId,
+          reason: w.reason,
+          message: w.message,
+          created_at: new Date(w.createdAt).toISOString(),
+        });
+      }
+      const body = await readJson(req, 2000);
+      if (typeof body.sent !== "boolean") fail("sent must be true or false");
+      const reason = optString(body.reason, 200, "reason");
+      if (w.sent !== null && w.sent !== undefined) return sendJson(res, 200, { ok: true, already: true });
+      Object.assign(w, { reportedAt: clock(), sent: body.sent, report: body.sent ? null : reason });
+      saveWakes(list);
+      planner.answerTrigger(`wake:${w.id}`, body.sent ? "sent" : `not sent${reason ? `: ${reason}` : ""}`);
+      log(`[agent-hub] Atlas reported wake ${w.id.slice(0, 8)}: ${body.sent ? "sent" : "not sent"}`);
+      return sendJson(res, 200, { ok: true });
     }
     if (req.method === "POST" && (m = p.match(/^\/api\/agents\/([^/]+)\/note$/))) {
       const agent = findAgent(idParam(m[1], AGENT_KEY_RE));
@@ -2445,6 +2859,28 @@ export async function startHub(options = {}) {
       planner.saveReviewDraft(body.week, { markdown: body.markdown, goals: body.focus_goals });
       return sendJson(res, 200, { ok: true, week: body.week });
     }
+    // Atlas's bubbles for the always-on agents: one short line each, about what the agent is doing today.
+    if (req.method === "PUT" && p === "/api/curator/bubbles") {
+      const body = await readJson(req, 20_000);
+      if (!Array.isArray(body.bubbles) || body.bubbles.length > MAX_ALWAYS_ON) fail(`bubbles must be an array of at most ${MAX_ALWAYS_ON}`);
+      const marked = new Set(alwaysOnMarks().map((x) => x.key));
+      const now = clock();
+      const fresh = {};
+      const unknown = [];
+      body.bubbles.forEach((b, i) => {
+        const at = `bubbles[${i}]`;
+        if (!b || typeof b !== "object" || Array.isArray(b)) fail(`${at} must be an object`);
+        if (typeof b.agent_key !== "string" || !AGENT_KEY_RE.test(b.agent_key)) fail(`${at}.agent_key must be an agent key`);
+        const text = oneLine(b.text, BUBBLE_MAX, `${at}.text`, true);
+        if (marked.has(b.agent_key)) fresh[b.agent_key] = { text, at: now };
+        else unknown.push(b.agent_key);
+      });
+      // Only always-on agents have bubbles: those of agents taken off since are dropped.
+      const saved = Object.fromEntries(Object.entries({ ...(store.getSetting("always_on_bubbles") || {}), ...fresh }).filter(([k]) => marked.has(k)));
+      store.setSetting("always_on_bubbles", saved);
+      touchModel();
+      return sendJson(res, 200, { ok: true, saved: Object.keys(fresh).length, unknown_agent_keys: unknown });
+    }
 
     if (p === "/api/planner" || p.startsWith("/api/planner/")) return plannerRoute(req, res, p, url, auth);
     if (p.startsWith("/api/plan/") || p.startsWith("/api/atlas/")) return planRoute(req, res, p);
@@ -2506,6 +2942,8 @@ export async function startHub(options = {}) {
       guard("planner", tickPlanner)();
       tickNudges().catch((err) => log("[agent-hub] nudges failed:", err?.message || err));
       tickNeedsToast().catch((err) => log("[agent-hub] Needs-you notification failed:", err?.message || err));
+      // Before Atlas's schedule, so a wake goes ahead of a curation pass.
+      guard("always-on", tickAlwaysOn)();
       tickAtlas().catch((err) => log("[agent-hub] Atlas's schedule failed:", err?.message || err));
       guard("overdue automations", tickAutomations)();
     }, nudgeEvery));
@@ -2539,7 +2977,7 @@ export async function startHub(options = {}) {
       return agentToken.current;
     },
     signInUrl: (opts) => `http://127.0.0.1:${port}/login?code=${signInCode(home, opts)}`,
-    url: `http://127.0.0.1:${port}`, store, server, close, state: () => current().payload, scanPrompts: scanAllPrompts, planner, tickPlanner, tickNudges, tickAtlas, tickAutomations, noteAtlasLive, tickNeedsToast,
+    url: `http://127.0.0.1:${port}`, store, server, close, state: () => current().payload, scanPrompts: scanAllPrompts, planner, tickPlanner, tickNudges, tickAtlas, tickAutomations, noteAtlasLive, tickNeedsToast, tickAlwaysOn,
   };
 }
 

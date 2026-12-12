@@ -1148,3 +1148,55 @@ a.ref-chip:hover { border-color: var(--muted); }
 .effort-agent { min-width: 0; overflow-wrap: anywhere; }
 .srow-title .details-link, .uname .details-link, .effort-name .details-link { margin-left: 8px; font-weight: 500; flex: none; }
 .uname > span:nth-child(2) { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Always-on agents (0.13): pinned at the top of Team, Today and the home page. A friendly emoji (the user's choice of a
+   cute animal or person, an exception to the flat icons), the agent and its status, and a speech bubble of what it's
+   doing today. The card's one button covers it, so the whole card opens the agent in Copilot. */
+.today-page { display: flex; flex-direction: column; gap: 16px; }
+.aon-strip { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.aon-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+.aon-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr)); gap: 10px; }
+.aon {
+  position: relative; display: flex; align-items: flex-start; gap: 12px; padding: 14px; min-width: 0;
+  background: var(--card); border: 1px solid var(--line); border-radius: var(--r-md); box-shadow: var(--shadow-sm);
+}
+.aon:hover { border-color: var(--line-2); box-shadow: var(--shadow); }
+.aon-open { position: absolute; inset: 0; z-index: 1; border: 0; border-radius: inherit; background: transparent; cursor: pointer; padding: 0; }
+.aon-emoji {
+  flex: none; display: grid; place-items: center; width: 52px; height: 52px; border-radius: 50%;
+  background: var(--card-2); border: 1px solid var(--line); font-size: 30px; line-height: 1;
+  font-family: "Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji", var(--font);
+}
+.aon-emoji.sm { width: 32px; height: 32px; font-size: 18px; }
+.aon-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 8px; }
+.aon-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; min-width: 0; }
+.aon-name { font-weight: 600; font-size: 13px; line-height: 1.3; min-width: 0; overflow-wrap: anywhere; padding-top: 2px; }
+.aon-top .pill { flex: none; }
+.aon-bubble {
+  position: relative; padding: 8px 12px; border-radius: 14px; background: var(--card-2); border: 1px solid var(--line-2);
+  font-size: 13px; line-height: 1.4; color: var(--text); overflow-wrap: anywhere;
+}
+/* The bubble's tail, pointing back at the emoji. */
+.aon-bubble::before {
+  content: ""; position: absolute; left: -6px; top: 13px; width: 10px; height: 10px; background: var(--card-2);
+  border-left: 1px solid var(--line-2); border-bottom: 1px solid var(--line-2); transform: rotate(45deg);
+}
+.aon-bubble.quiet { color: var(--muted); }
+.aon-meta { display: flex; align-items: center; gap: 4px 10px; flex-wrap: wrap; font-size: 12px; color: var(--muted); }
+/* Details and Edit stay together, on the right, above the card's covering button. */
+.aon-links { display: inline-flex; align-items: center; gap: 10px; margin-left: auto; position: relative; z-index: 2; }
+.aon-meta .aon-edit { margin-left: 0; }
+.info-line.aon-wake { align-items: flex-start; font-size: 12px; line-height: 1.4; }
+.info-line.aon-wake > .ic { width: 14px; height: 14px; margin-top: 1px; }
+.emoji-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(42px, 1fr)); gap: 6px; }
+.emoji-pick {
+  height: 42px; border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--card); cursor: pointer;
+  font-size: 22px; line-height: 1; font-family: "Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji", var(--font);
+}
+.emoji-pick:hover { background: var(--card-2); }
+.emoji-pick.on { border-color: transparent; box-shadow: 0 0 0 2px var(--primary); }
+.ao-row {
+  display: flex; align-items: center; gap: 10px; margin: -6px 0 16px; padding: 8px 10px; font-size: 12px; color: var(--text-2);
+  background: var(--card-2); border: 1px solid var(--line); border-radius: var(--r-sm);
+}
+.ao-make { align-self: flex-start; margin: -6px 0 16px; }
+.home .aon-strip { margin-bottom: 2px; }

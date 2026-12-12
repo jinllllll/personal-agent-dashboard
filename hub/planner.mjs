@@ -47,8 +47,9 @@ export const QUIET_UNTIL = "07:00";
 export const CANT_REASONS = Object.freeze({ blocked: "Blocked", someone_else: "Needs someone else", no_time: "No time" });
 export const WEEKDAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 // Atlas's scheduled jobs, how far ahead of the user's own times they run (minutes), and the user's checks of Atlas
-// (one shell call to the hub; one read-only WorkIQ call, reported back the same way).
-export const TRIGGER_KINDS = ["plan", "midday", "diary", "weekly", "curate", "check", "check_workiq"];
+// (one shell call to the hub; one read-only WorkIQ call, reported back the same way). A wake asks Atlas to wake one of
+// the user's always-on agents (0.13).
+export const TRIGGER_KINDS = ["plan", "midday", "diary", "weekly", "curate", "check", "check_workiq", "wake"];
 export const TRIGGER_LEAD_MIN = 30;
 const BLOCKING = new Set(["question", "plan", "permission", "elicitation", "automation"]);
 const RANK = { needs: 0, working: 1, review: 2, queued: 3, done: 4, idle: 5 };

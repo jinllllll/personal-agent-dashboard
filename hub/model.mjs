@@ -463,6 +463,11 @@ export function buildModel({ views: allViews, app, overlay = null, overrides = {
     if (v.isCoordinator) coordinators.add(v.id);
     if (["project", "coordinator"].includes(v.group?.kind) && v.group.id !== v.id) coordinators.add(v.group.id);
   }
+  // An always-on Project stays one when none of its members is in view any more (its mark keeps its own session in view).
+  for (const [key, o] of Object.entries(overrides)) {
+    const id = o?.alwaysOn && key.startsWith("agent:project:") ? key.slice("agent:project:".length) : null;
+    if (id && byId.has(id)) coordinators.add(id);
+  }
   coordinators.delete(curatorId);
   const projectKeyOf = (sid) => {
     if (coordinators.has(sid)) return `project:${sid}`;
@@ -938,8 +943,10 @@ export function buildModel({ views: allViews, app, overlay = null, overrides = {
     const noteDismissed = !!curated?.note && aov.noteDismissedText === curated.note.text;
     // Flags replaced pins in 0.4 (store.mjs migrates them); a flagged agent stays in view past the cutoff.
     const flagged = !!(aov.flagged || aov.pinned);
+    // An always-on agent (0.13) stays in view too; the dashboard pins it at the top.
+    const alwaysOn = !!aov.alwaysOn;
     const hidden = !!aov.hidden || (!!curated?.hidden && !counts.needs && !blockedRun);
-    const visible = !hidden && (flagged || mine.some((t) => t.flagged) || counts.needs || !!blockedRun || counts.working || counts.review || counts.queued || recent(lastEventAt));
+    const visible = !hidden && (alwaysOn || flagged || mine.some((t) => t.flagged) || counts.needs || !!blockedRun || counts.working || counts.review || counts.queued || recent(lastEventAt));
     agentList.push({
       key: agent.key,
       kind: agent.kind,
@@ -975,6 +982,7 @@ export function buildModel({ views: allViews, app, overlay = null, overrides = {
       note: curated?.note && !noteDismissed ? curated.note : null,
       priority: curated?.priority ?? null,
       flagged,
+      alwaysOn,
       hidden,
       visible,
       lastEventAt,

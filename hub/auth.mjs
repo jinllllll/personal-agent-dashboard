@@ -20,9 +20,11 @@ const AGENT_ROUTES = [
   ["POST", /^\/api\/outbox\/[^/]+$/], // the claim
   ["GET", /^\/api\/outbox\/[^/]+$/], // the claim of sidecars before 0.6, until they're gone
   ["POST", /^\/api\/outbox\/[^/]+\/ack$/],
-  ["PUT", /^\/api\/curator\/(?:overlay|priority-matches|diary-draft|weekly-review-draft)$/],
+  ["PUT", /^\/api\/curator\/(?:overlay|priority-matches|diary-draft|weekly-review-draft|bubbles)$/],
   ["PUT", /^\/api\/plan\/(?:draft|day)$/],
   ["POST", /^\/api\/atlas\/check\/[^/]+$/],
+  // Atlas's report on a wake of an always-on agent (the user's mark is theirs alone: PUT /api/agents/<key>/always-on).
+  ["POST", /^\/api\/always-on\/wakes\/[^/]+$/],
 ];
 // Allowed to both: your list takes items from you and from your agents, and a retired endpoint explains itself.
 const SHARED_ROUTES = [["POST", /^\/api\/planner\/priorities$/], ["PUT", /^\/api\/items$/]];

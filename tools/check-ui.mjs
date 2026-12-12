@@ -75,6 +75,11 @@ async function fixtureHub(home) {
     ev("session.task_complete", { summary: "Cleaned up the potoroo folder.", success: true }, -290), ev("user.message", { content: "Thanks" }, -200),
     ev("assistant.turn_start", {}, -199), ev("assistant.message", { content: "You're welcome." }, -199), ev("assistant.turn_end", {}, -199), ev("session.idle", {}, -199),
   ]);
+  // An always-on desk whose session isn't open any more.
+  await session(SID(10), "Kiwi review desk", [
+    ev("user.message", { content: "Watch the kiwi channel for reviews" }, -90), ev("assistant.turn_start", {}, -89),
+    ev("session.task_complete", { summary: "Reviewed two kiwi pull requests and posted notes.", success: true }, -80),
+  ]);
   // Agents with long names, so the cards have to wrap them.
   await call("PUT", "/api/curator/overlay", {
     agents: [
@@ -82,9 +87,19 @@ async function fixtureHub(home) {
       { key: "fx-wombat", name: "Wombat exporter", icon: "code", color: "blue", session_ids: [SID(2), SID(3)], target_session_id: SID(2) },
       { key: "fx-quokka", name: "Quokka index and search maintenance agent", icon: "search", color: "green", session_ids: [SID(4), SID(6), SID(9)], target_session_id: SID(4) },
       { key: "fx-bilby", name: "Bilby reporter", icon: "chart", color: "orange", session_ids: [SID(5), SID(7), SID(8)], target_session_id: SID(5) },
+      { key: "fx-kiwi", name: "Kiwi review desk", icon: "search", color: "teal", session_ids: [SID(10)], target_session_id: SID(10) },
     ],
   });
   for (const text of ["Review the wombat exporter PR", "Prepare the numbat beta notes", "Reply to the bilby report"]) await call("POST", "/api/planner/priorities", { text });
+  // Always on (0.13): one working with Atlas's bubble, one waiting on you, and one whose session isn't open. Marks are the
+  // user's (a signed-in browser's), so the fixture sets them in the store.
+  [["fx-wombat", "🦉", SID(2)], ["fx-numbat", "🦊", SID(1)], ["fx-kiwi", "🐨", SID(10)]].forEach(([key, emoji, sid], i) => {
+    hub.store.setOverride(`agent:${key}`, { alwaysOn: { at: at(-120 + i), emoji, message: null, quietMinutes: null, sessionId: sid, name: key } });
+  });
+  await call("PUT", "/api/curator/bubbles", { bubbles: [{ agent_key: "fx-wombat", text: "I'm adding tests to the wombat exporter, then I open the PR." }] });
+  hub.store.markSidecarLost(SID(10), 0);
+  await fetch(`${hub.url}/api/curator/context`, { headers: { Authorization: `Bearer ${hub.token}` } });
+  hub.tickAlwaysOn();
   return hub;
 }
 
@@ -221,7 +236,7 @@ function pageChecks(expect) {
     const name = (el.getAttribute("aria-label") || labelled || (el.labels ? [...el.labels].map((l) => l.textContent).join(" ") : "") || el.textContent || el.getAttribute("title") || el.getAttribute("placeholder") || "").trim();
     if (!name) out.unnamed.push(`${describe(el)}${el.type ? `[${el.type}]` : ""} in “${(el.closest(".card, .panel, section")?.querySelector("h2, h3, .flabel")?.textContent || "").trim().slice(0, 40)}”`);
   }
-  for (const el of document.querySelectorAll("#app .rcard-name, #app .tc-agent-name, #app .acard-name, #app .hrow-name")) {
+  for (const el of document.querySelectorAll("#app .rcard-name, #app .tc-agent-name, #app .acard-name, #app .hrow-name, #app .aon-name")) {
     if (!shown(el)) continue;
     if (el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1) out.cutNames.push(`“${el.textContent.trim().slice(0, 40)}”`);
   }
@@ -287,7 +302,7 @@ async function main() {
       await sleep(700);
     };
     const pages = [["today", "#/"], ["week", "#/week"], ["team", "#/team"], ["review", "#/review"], ["schedule", "#/schedule"], ["usage", "#/usage"],
-      ["settings", "#/settings"], ["home", "#/home"], ["agent", "#/agent/fx-quokka"]];
+      ["settings", "#/settings"], ["home", "#/home"], ["agent", "#/agent/fx-quokka"], ["agent-always-on", "#/agent/fx-wombat"]];
     // Team in its two looks: the roster (the default), then the big cards.
     for (const [w, hgt] of SIZES) {
       await size(w, hgt);
@@ -342,6 +357,7 @@ async function main() {
     };
     await trapped("the palette", '[data-key="ask"]', ".pal", ".pal-overlay");
     await trapped("the New task dialog", ".pipeline .panel-head .btn.primary", ".modal", ".overlay");
+    await trapped("the always-on dialog", ".aon-edit", ".modal", ".overlay");
     await trapped("the bell", '[data-key="bell"]', ".pop", ".layer");
     if (!(await evaluate("document.querySelector('[data-key=\"bell\"]').getAttribute('aria-expanded') === 'false'"))) fail("keyboard", "the bell doesn't say it's closed (aria-expanded)");
     const askName = await evaluate("document.querySelector('[data-key=\"ask\"]').getAttribute('aria-label') || ''");
@@ -359,6 +375,24 @@ async function main() {
     if (!(await evaluate("document.activeElement === document.querySelector('.modal textarea')"))) fail("keyboard", `closing Ask Atlas over a dialog loses focus (it's on ${await focusName()})`);
     await press("Escape");
     await sleep(200);
+
+    // Always on: marking an agent from its page keeps focus there, on its new row; taking it off brings the button back.
+    const until = async (expr) => {
+      for (let i = 0; i < 40 && !(await evaluate(expr)); i++) await sleep(150);
+      return evaluate(expr);
+    };
+    await go("#/agent/fx-quokka");
+    await evaluate("document.querySelector('.ao-make').focus(), true");
+    await press("Enter");
+    await until("!!document.querySelector('.ao-row')");
+    await sleep(300);
+    if (!(await evaluate("!!document.activeElement?.closest('.ao-row')"))) fail("keyboard", `marking an agent always-on loses focus (it's on ${await focusName()})`);
+    await evaluate("(() => { const b = document.querySelector('.ao-row .btn'); b.focus(); b.click(); return true; })()");
+    await sleep(400);
+    await evaluate("[...document.querySelectorAll('.modal .btn')].find((b) => /Take off/.test(b.textContent)).click(), true");
+    await until("!!document.querySelector('.ao-make')");
+    await sleep(300);
+    if (!(await evaluate("!!document.activeElement?.matches('.ao-make')"))) fail("keyboard", `taking an agent off always-on loses focus (it's on ${await focusName()})`);
 
     // The side panel: Tab reaches the lanes in the order they're shown, Needs you first, and "Show N more" keeps focus.
     await size(560, 800);

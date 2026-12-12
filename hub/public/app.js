@@ -625,6 +625,8 @@
 
   /** Runs a user action: disables its button meanwhile and reports success or the hub's error. */
   async function act(btn, fn, ok) {
+    // A disabled button loses focus. If it had it, it gets it back when the action is done, or what took its place does.
+    const had = btn && document.activeElement === btn ? focusOf(btn) : null;
     if (btn) btn.disabled = true;
     try {
       const result = await fn();
@@ -636,6 +638,10 @@
       return null;
     } finally {
       if (btn) btn.disabled = false;
+      if (had && (!document.activeElement || document.activeElement === document.body)) {
+        if (btn.isConnected) btn.focus({ preventScroll: true });
+        else refocus(had);
+      }
     }
   }
 
@@ -852,45 +858,52 @@
     return [owner ? owner.dataset.key || owner.dataset.id : "", el.tagName, el.getAttribute("href") || "", label].join("|");
   }
 
+  /** Where focus is, in terms a re-render can find again: a draft's key, else its name and the keyed rows around it. */
+  function focusOf(a) {
+    if (!a || a === document.body || !app.contains(a)) return null;
+    if (a.dataset?.k) return { k: a.dataset.k, s: a.selectionStart, e: a.selectionEnd };
+    const name = focusName(a);
+    const same = [...app.querySelectorAll(FOCUSABLE)].filter((x) => focusName(x) === name);
+    // The keyed rows and cards around it, nearest first: if it goes, focus moves to the nearest one that's left.
+    const owners = [];
+    for (let o = a.closest("[data-key], [data-id]"); o; o = o.parentElement?.closest("[data-key], [data-id]")) owners.push(o.dataset.key || o.dataset.id);
+    return { name, n: Math.max(0, same.indexOf(a)), owners };
+  }
   function snapshot() {
-    const a = document.activeElement;
-    let focus = null;
-    if (a && a !== document.body && app.contains(a)) {
-      if (a.dataset?.k) focus = { k: a.dataset.k, s: a.selectionStart, e: a.selectionEnd };
-      else {
-        const name = focusName(a);
-        const same = [...app.querySelectorAll(FOCUSABLE)].filter((x) => focusName(x) === name);
-        const owner = a.closest("[data-key], [data-id]");
-        focus = { name, n: Math.max(0, same.indexOf(a)), owner: owner ? owner.dataset.key || owner.dataset.id : null };
-      }
-    }
+    const focus = focusOf(document.activeElement);
     const scroll = {};
     for (const el of app.querySelectorAll("[data-scroll]")) scroll[el.dataset.scroll] = [el.scrollTop, el.scrollLeft];
     return { focus, scroll };
   }
-  function restore(snap) {
-    for (const el of app.querySelectorAll("[data-scroll]")) {
-      const v = snap.scroll[el.dataset.scroll];
-      if (v) [el.scrollTop, el.scrollLeft] = v;
-    }
-    const f = snap.focus;
+  /** Puts focus back where focusOf found it, or on what took its place. */
+  function refocus(f) {
     if (!f) return;
     let el = null;
     if (f.k) el = app.querySelector(`[data-k="${CSS.escape(f.k)}"]`);
     else {
       const same = [...app.querySelectorAll(FOCUSABLE)].filter((x) => focusName(x) === f.name);
       el = same[Math.min(f.n, same.length - 1)] || null;
-      // The control changed (Flag became Unflag, say): focus its row or card instead of losing focus to the page.
-      if (!el && f.owner) {
-        const owner = app.querySelector(`[data-key="${CSS.escape(f.owner)}"], [data-id="${CSS.escape(f.owner)}"]`);
+      // The control changed (Flag became Unflag, say) or went: focus its row or card instead, or the nearest one around
+      // it that's left, or else the page, instead of losing focus.
+      for (const key of el ? [] : f.owners || []) {
+        const owner = app.querySelector(`[data-key="${CSS.escape(key)}"], [data-id="${CSS.escape(key)}"]`);
         el = owner ? (owner.matches(FOCUSABLE) ? owner : owner.querySelector(FOCUSABLE)) : null;
+        if (el) break;
       }
+      if (!el) el = document.getElementById("main");
     }
     if (!el) return;
     el.focus({ preventScroll: true });
     try {
       if (f.s != null) el.setSelectionRange(f.s, f.e);
     } catch {}
+  }
+  function restore(snap) {
+    for (const el of app.querySelectorAll("[data-scroll]")) {
+      const v = snap.scroll[el.dataset.scroll];
+      if (v) [el.scrollTop, el.scrollLeft] = v;
+    }
+    refocus(snap.focus);
   }
 
   /** An input or textarea whose text survives re-renders (kept in `drafts` under key `k`). */
@@ -1131,19 +1144,176 @@
     return h("div", { class: "boot" }, h("div", { class: "boot-card" }, logo, h("h1", {}, "Connecting to Agent Hub…")));
   }
 
+  // ---------- always-on agents (0.13) ----------
+  // The agents you keep running: pinned at the top of Team, Today and the home page, each with its emoji and a bubble
+  // of what it's doing today. A click opens it in Copilot, Details its page here, Edit its emoji and how Atlas wakes it.
+
+  const AO = () => S.alwaysOn || { agents: [], palette: [], quietChoices: [], watch: null };
+  const AO_STATE = {
+    working: ["blue", "Working"], idle: ["grey", "Idle"], needs: ["purple", "Needs you"], stopped: ["yellow", "Not running"],
+    "no-session": ["grey", "No session"], archived: ["grey", "Archived"], gone: ["grey", "Not found"], unknown: ["grey", "Unknown"],
+  };
+  const aoWord = (x) => (x.state === "stopped" && x.next?.state === "waking" ? ["blue", "Waking"] : AO_STATE[x.state] || ["grey", x.state]);
+  const minutesWord = (m) => (m % 60 ? `${m} minutes` : m === 60 ? "an hour" : `${m / 60} hours`);
+  const RECENT_WAKE_MS = 3 * 3600_000;
+  // What happens next for a stopped one (the hub's aoNext), in words.
+  function aoNextText(x) {
+    const name = atlasName();
+    const n = x.next || {};
+    const w = AO().watch;
+    switch (n.state) {
+      case "waking": return `${name} is waking it.`;
+      case "soon": return `${name} wakes it if it's still stopped at ${clockOnly(n.at)}.`;
+      case "retry": return `${name} tries again at ${clockOnly(n.at)}.`;
+      case "due": return `${name} is about to wake it.`;
+      case "later": return w ? `${name} wakes it in working hours, from ${hhmm(w.from)} on weekdays.` : `${name} wakes it in working hours.`;
+      case "stuck": return `${name} tried ${n.tries || 3} times today, so open it in Copilot.`;
+      case "waiting": return `Waiting for ${name}: ${n.reason}.`;
+      case "off": return `The hub's schedule for ${name} is off (Settings, ${name}), so nothing wakes it.`;
+      default: return "";
+    }
+  }
+  // Under the bubble: why it isn't running and what happens next, else how its last wake went (for a few hours).
+  function aoWakeLine(x) {
+    const name = atlasName();
+    if (x.state === "stopped") {
+      const since = x.stoppedSince ? ` since ${clockOnly(x.stoppedSince)}` : "";
+      const what = x.rule === "quiet" ? `Quiet: ${x.reason}.` : x.rule === "error" ? "Its last turn failed." : `Not open in Copilot${since}.`;
+      const stuck = x.next?.state === "stuck";
+      return infoLine(`${what} ${aoNextText(x)}`.trim(), { ic: stuck ? "alert" : "clock", tone: stuck ? "red" : "yellow", cls: "aon-wake" });
+    }
+    const w = x.wake;
+    if (w?.outcome && Date.now() - ms(w.outcomeAt) < RECENT_WAKE_MS) {
+      if (w.outcome === "missed") return infoLine(`Didn't wake at ${clockOnly(w.outcomeAt)}: ${w.reason}.`, { ic: "alert", tone: "red", cls: "aon-wake" });
+      if (w.outcome === "woke") {
+        return infoLine(w.how === "itself" ? `Back by itself at ${clockOnly(w.outcomeAt)}.` : `${name} woke it at ${clockOnly(w.outcomeAt)}.`, { ic: "check", tone: "green", cls: "aon-wake" });
+      }
+    }
+    // "Needs you" is its pill already; the rest (no session, archived…) says why it can't be woken.
+    return x.why && x.state !== "needs" ? infoLine(x.why, { ic: "help", tone: "grey", cls: "aon-wake" }) : null;
+  }
+  function aoCard(x) {
+    const session = x.sessionId && SESSION_UUID.test(x.sessionId) ? x.sessionId : null;
+    const open = (e) => openSession(e, session, agentHref(x.key));
+    const [tone, word] = aoWord(x);
+    const b = x.bubble;
+    return h("div", { class: "aon", role: "listitem", "data-key": `ao:${x.key}`, "data-session": session },
+      // The card's one button covers it, so the whole card opens the agent; Details and Edit sit above it.
+      h("button", {
+        class: "aon-open",
+        title: session ? `Open ${x.name} in Copilot` : `Open ${x.name}'s page`,
+        "aria-label": `${x.name}, ${word}${session ? "" : ". Opens its page"}`,
+        onclick: open,
+      }),
+      h("span", { class: "aon-emoji", role: "img", "aria-label": x.emojiName }, x.emoji),
+      h("div", { class: "aon-body" },
+        h("div", { class: "aon-top" }, h("span", { class: "aon-name" }, x.name), pill(tone, word)),
+        h("div", { class: `aon-bubble${b ? "" : " quiet"}` }, b ? b.text : "Nothing yet today."),
+        h("div", { class: "aon-meta" },
+          b ? h("span", {}, `${b.by === "atlas" ? atlasName() : "From its activity"} · ${clockOnly(b.at)}`) : null,
+          h("span", { class: "aon-links" },
+            detailsLink(agentHref(x.key)),
+            h("button", {
+              class: "link-btn aon-edit",
+              "aria-label": `Edit ${x.name}'s always-on settings`,
+              onclick: (e) => {
+                e.stopPropagation();
+                openAlwaysOn(x);
+              },
+            }, "Edit"))),
+        aoWakeLine(x)));
+  }
+  function alwaysOnStrip() {
+    const A = AO();
+    if (!A.agents.length) return null;
+    const w = A.watch;
+    const sub = !w ? null : w.on === false ? `${atlasName()}'s schedule is off (Settings, ${atlasName()}), so nothing wakes them`
+      : `${atlasName()} wakes them when they stop, ${hhmm(w.from)} to ${hhmm(w.until)} on weekdays`;
+    return h("section", { class: "aon-strip", "aria-label": "Always on", "data-key": "ao-strip" },
+      h("div", { class: "aon-head" }, h("h2", { class: "panel-title" }, "Always on"), sub ? h("span", { class: "muted small" }, sub) : null),
+      h("div", { class: "aon-list", role: "list" }, A.agents.map(aoCard)));
+  }
+  // On an agent's page: keep it always on, or its emoji and Edit once it is. Both share a key, so focus stays here
+  // when one becomes the other.
+  function alwaysOnRow(a) {
+    const x = AO().agents.find((y) => y.key === a.key);
+    const off = AO().watch?.on === false;
+    const name = atlasName();
+    if (x) {
+      return h("div", { class: "ao-row", "data-key": `ao-row:${a.key}` }, h("span", { class: "aon-emoji sm", role: "img", "aria-label": x.emojiName }, x.emoji),
+        h("span", { class: "grow" }, h("b", {}, "Always on. "), off ? `${name}'s schedule is off, so nothing wakes it.` : `${name} wakes it when it stops.`),
+        h("button", { class: "btn sm soft", "aria-label": `Edit ${x.name}'s always-on settings`, onclick: () => openAlwaysOn(x) }, "Edit"));
+    }
+    if (a.key === "other") return null;
+    return h("button", {
+      class: "btn sm soft ao-make",
+      "data-key": `ao-row:${a.key}`,
+      title: off ? `Pin it at the top. ${name}'s schedule is off, so nothing wakes it.` : `Pin it at the top, and let ${name} wake it when it stops`,
+      onclick: (e) => act(e.currentTarget, () => api("PUT", `/api/agents/${enc(a.key)}/always-on`, {}),
+        `${a.name} is always on now.${off ? "" : ` ${name} wakes it when it stops.`}`),
+    }, icon("bolt"), "Keep it always on");
+  }
+  function openAlwaysOn(x) {
+    const A = AO();
+    let emoji = x.emoji;
+    // The buttons stay put when one is picked (only their state changes), so keyboard focus stays on the pick.
+    const picks = A.palette.map((e) => h("button", {
+      class: `emoji-pick${e.emoji === emoji ? " on" : ""}`,
+      type: "button",
+      title: e.name,
+      "aria-label": e.name,
+      "aria-pressed": e.emoji === emoji ? "true" : "false",
+      "data-emoji": e.emoji,
+      onclick: () => {
+        emoji = e.emoji;
+        for (const b of picks) {
+          const on = b.dataset.emoji === emoji;
+          b.classList.toggle("on", on);
+          b.setAttribute("aria-pressed", on ? "true" : "false");
+        }
+      },
+    }, e.emoji));
+    const grid = h("div", { class: "emoji-grid", role: "group", "aria-label": "Avatar" }, picks);
+    const quiet = h("select", { class: "input" },
+      h("option", { value: "", selected: !x.quietMinutes }, "It isn't open in Copilot (the default)"),
+      A.quietChoices.map((m) => h("option", { value: String(m), selected: x.quietMinutes === m }, `It isn't open, or it has had no turn for ${minutesWord(m)}`)));
+    const message = h("textarea", { class: "input", rows: "4", value: x.message || "", placeholder: x.defaultMessage, maxlength: "1000" });
+    const save = async (btn) => {
+      const body = { emoji, message: message.value.trim() || null, quiet_minutes: quiet.value ? Number(quiet.value) : null };
+      if (await act(btn, () => api("PUT", `/api/agents/${enc(x.key)}/always-on`, body), "Saved")) close();
+    };
+    const remove = async (btn) => {
+      if (await act(btn, () => api("DELETE", `/api/agents/${enc(x.key)}/always-on`, {}), `${x.name} isn't always on any more`)) close();
+    };
+    const close = modal(`Always on: ${x.name}`,
+      h("div", { class: "form" },
+        h("div", { class: "ffield" }, h("span", { class: "flabel" }, "Avatar"), grid),
+        h("label", { class: "ffield" }, h("span", { class: "flabel" }, `${atlasName()} wakes it when`), quiet),
+        h("label", { class: "ffield" }, h("span", { class: "flabel" }, `What ${atlasName()} sends it`), message),
+        h("p", { class: "muted small" }, `Leave the message empty for the default. ${atlasName()} sends it queued, never as an interrupt, and says so in its chat; `
+          + `the bell says whether it woke. It waits 5 minutes after the agent stops, tries at most 3 times a day, and only in working hours.`)),
+      [h("button", { class: "btn ghost", onclick: (e) => remove(e.currentTarget) }, icon("trash"), "Take off always-on"), h("span", { class: "grow" }),
+        h("button", { class: "btn ghost", onclick: () => close() }, "Cancel"),
+        h("button", { class: "btn primary", onclick: (e) => save(e.currentTarget) }, "Save")]);
+  }
+
   // ---------- page: overview ("Your AI team") ----------
 
   function pageOverview() {
     const sc = scopeNow();
     const scope = SCOPES.find((x) => x.id === ui.scope) || SCOPES[0];
     const agents = S.model.agents.filter((a) => sc.agents.has(a.key));
+    // Always-on agents are pinned above, so the roster and the big cards leave them out.
+    const cards = agents.filter((a) => !a.alwaysOn);
     // P5: every agent as a small card by default; the big cards sit behind the toggle, which is remembered.
     const roster = ui.teamView !== "cards";
     return h("div", { class: "overview" },
+      alwaysOnStrip(),
       scopeBar(sc),
-      agents.length
-        ? roster ? h("div", { class: "roster", role: "list", "aria-label": "Your agents" }, agents.map(rosterCard))
-          : h("div", { class: "strip", "data-scroll": "strip" }, agents.map(agentCard))
+      cards.length
+        ? roster ? h("div", { class: "roster", role: "list", "aria-label": "Your agents" }, cards.map(rosterCard))
+          : h("div", { class: "strip", "data-scroll": "strip" }, cards.map(agentCard))
+        : agents.length ? null
         : emptyCard(scope.empty[0], scope.empty[1], ...(ui.scope === "all" ? [] : [h("button", { class: "btn soft", onclick: () => setScope("all") }, "Show all")])),
       pipeline(agents, sc, scope));
   }
@@ -1388,6 +1558,7 @@
       avatar(a, "xl"),
       h("h2", { class: "prof-name" }, a.name),
       h("p", { class: "prof-desc" }, a.description),
+      alwaysOnRow(a),
       h("div", { class: "stats" }, stat(a.tasksToday, "Tasks today"), stat(a.tasksWeek, "This week"), stat(a.donePct == null ? "–" : `${a.donePct}%`, "Done")),
       h("div", { class: "label" }, "Tools"),
       a.tools.length
@@ -2533,7 +2704,7 @@
   // ---------- page: today (priorities, diary, nudges) ----------
 
   const CANT = [["blocked", "Blocked"], ["someone_else", "Needs someone else"], ["no_time", "No time"]];
-  const NUDGE_ICON = { plan: ["sun", "orange"], checkin: ["clock", "blue"], wrapup: ["moon", "indigo"], weekly: ["calendar", "green"], need: ["help", "purple"], "needs-you": ["help", "purple"], atlas: ["sparkle", "orange"], automations: ["repeat", "orange"] };
+  const NUDGE_ICON = { plan: ["sun", "orange"], checkin: ["clock", "blue"], wrapup: ["moon", "indigo"], weekly: ["calendar", "green"], need: ["help", "purple"], "needs-you": ["help", "purple"], atlas: ["sparkle", "orange"], automations: ["repeat", "orange"], "always-on": ["play", "green"], "always-on-missed": ["alert", "red"] };
   const PRIO_ORDER = { open: 0, done: 1, blocked: 2, pushed: 3, dropped: 4 };
   const LINK_STATUS = { review: "has a result for you", queued: "queued", done: "done", idle: "idle" };
   const WEEKDAY_NAMES = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
@@ -2562,9 +2733,11 @@
   function pageToday() {
     const P = S.planner;
     if (!P) return emptyCard("Daily planning needs a newer hub", "Restart the hub to get Agent Hub 0.5.");
-    return h("div", { class: "today" },
-      h("div", { class: "today-main" }, planCard(P), P.phase !== "plan" || P.evening || P.diary.source !== "hub" ? diaryCard(P) : null),
-      h("div", { class: "today-side" }, teamCard(), weekCard(P), nudgeCard(P)));
+    return h("div", { class: "today-page" },
+      alwaysOnStrip(),
+      h("div", { class: "today" },
+        h("div", { class: "today-main" }, planCard(P), P.phase !== "plan" || P.evening || P.diary.source !== "hub" ? diaryCard(P) : null),
+        h("div", { class: "today-side" }, teamCard(), weekCard(P), nudgeCard(P))));
   }
 
   function planCard(P) {
@@ -3655,6 +3828,7 @@
     const H = S.home;
     if (!H) return emptyCard("The new home needs a newer hub", "Restart the hub to get it.");
     return h("div", { class: "home" },
+      alwaysOnStrip(),
       homeNote(H.note),
       H.overdue.length ? homeOverdue(H.overdue) : null,
       homeNeeds(H.needs, H.totals?.needs ?? 0),

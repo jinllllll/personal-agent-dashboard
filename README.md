@@ -45,7 +45,9 @@ npm start                   # the hub; keep this terminal open (a running sessio
 **What it does:** the hub reads the Copilot app's local data (`~/.copilot`) read-only, and the
 sidecar loads into every session to report to the hub on `127.0.0.1`. It messages a session only
 when you click (Steer, Queue, New task, an answer…), plus Atlas's scheduled automation turns to the
-one session you chose, which **Settings → Atlas** turns off. See [Safety model](#safety-model).
+one session you chose, which **Settings → Atlas** turns off. Among those turns are the wakes of the
+agents you mark **always on**: Atlas then messages that agent itself, because your mark asked it to
+([Always-on agents](#always-on-agents)). See [Safety model](#safety-model).
 
 **Windows-only:** desktop notifications (elsewhere, nudges show only in the bell) and Atlas's
 **Check** buttons, which ask Atlas to run PowerShell. The rest is plain Node, but untested on macOS.
@@ -56,7 +58,7 @@ one session you chose, which **Settings → Atlas** turns off. See [Safety model
 | --- | --- | --- |
 | **Reads** | The Copilot app's local data, read-only: `~/.copilot/data.db` (sessions, Projects, automations) and each session's `events.jsonl` and `workspace.yaml`. Never account credentials. | Into `hub.db`, as far as the dashboard needs it |
 | **Keeps** | `~/.agent-hub/hub.db`: each session's state with short excerpts of its prompts and replies, your priorities, plans, diaries, reviews and nudges, Atlas's **Your day** block, your settings and your signed-in browsers (hashed). Also `hub.log`, which never holds the token, and the `token` and `signin.key` files. | Your machine only |
-| **Sends** | Messages to your sessions: the ones you send (Steer, Queue, New task, an answer, Ask Atlas, plan directions) and Atlas's scheduled jobs. Windows notifications. | Into the Copilot app, like a message you type |
+| **Sends** | Messages to your sessions: the ones you send (Steer, Queue, New task, an answer, Ask Atlas, plan directions) and Atlas's scheduled jobs. Atlas, in turn, messages an always-on agent that stopped. Windows notifications. | Into the Copilot app, like a message you type |
 
 The hub itself sends nothing anywhere else. Each turn of a Copilot session goes to the model under
 your Copilot account, with what the session has read. For Atlas that's the hub's context (your
@@ -68,7 +70,8 @@ mentions.
 Atlas's turns count against your Copilot plan like any session's. With the defaults it gets a
 curation pass every 30 minutes from 8:00 to 18:00 (only when sessions changed), plus the plan,
 midday and diary jobs and Friday's review: about 15 to 20 turns a weekday, which came to about 100
-model calls on a measured day. Each call carries Atlas's whole conversation, which grows through
+model calls on a measured day. Each wake of an always-on agent adds a turn for Atlas and one for the
+agent, at most 3 a day per agent. Each call carries Atlas's whole conversation, which grows through
 the day. To spend less, raise **Curation pass every** in **Settings → Atlas** (up to 240 minutes),
 give Atlas's session a lighter model, or now and then pick a new session as Atlas. Clearing **Let
 the hub wake Atlas on this schedule** there stops the scheduled jobs altogether.
@@ -101,10 +104,11 @@ the hub wake Atlas on this schedule** there stops the scheduled jobs altogether.
   - **Done today**, the evening diary, and the rest of your list, with earlier days' leftovers newest
     day first.
 
-  Every row opens the agent in Copilot. **Full dashboard** leads back.
+  Every row opens the agent in Copilot. **Full dashboard** leads back. Your
+  [always-on agents](#always-on-agents) are pinned at the top.
 - **Today** (the start page, `#/`) is your day: what matters, who's on it, and how it went. See
-  [Today](#today-priorities-atlas-nudges-diary) below.
-- **Your AI team** (`#/team`) has three parts:
+  [Today](#today-priorities-atlas-nudges-diary) below. Your always-on agents are pinned at the top.
+- **Your AI team** (`#/team`) has three parts, under your always-on agents (pinned at the top):
   - A **scope** control: **Today** (agents you prompted today, the default), **This week** (in the
     last 7 days), **Flagged** and **All** (everything active within the cutoff, plus flags). It
     applies to the agent row, the pipeline and the counts, which say when they're a share of the
@@ -114,7 +118,8 @@ the hub wake Atlas on this schedule** there stops the scheduled jobs altogether.
     with its icon, its whole name, a status pill (Working, Needs you, To review or Idle) and one
     line on what it's doing now. **Big cards** (the toggle on the right, remembered) shows larger
     cards with its tasks today. For a working agent, the line is its active task's title (the
-    curator's title when there is one); hover it to see the latest raw message.
+    curator's title when there is one); hover it to see the latest raw message. Always-on agents
+    are pinned above instead, so they aren't repeated here.
   - The **task pipeline**, with columns **Queued, Working, To review, Needs you and Done**. A Project
     is one card that sums up its coordinator and sub-sessions. **Needs you** counts requests, like
     every other page. A result that left To review unopened shows **Not opened** under Done. You can
@@ -129,8 +134,8 @@ the hub wake Atlas on this schedule** there stops the scheduled jobs altogether.
   the cutoff. Flags replaced pins in 0.4, and existing pins became flags.
 - **Agent page** (**Details** on an agent) has three columns:
   - **Profile:** the agent's stats, the MCP servers and repositories it actually used, its limits
-    (mode, schedule, auto-approve), the curator's note, and **Open in Copilot** (first, in black),
-    **Stop** and **Edit**.
+    (mode, schedule, auto-approve), the curator's note, **Keep it always on** (or its emoji and
+    **Edit** once it is), and **Open in Copilot** (first, in black), **Stop** and **Edit**.
   - **Current task:** a step timeline with times, "Results so far" tiles (files, PRs, tool calls,
     tokens), the latest message, and a message box with **Steer now** and **Queue**. A line above
     it says whether the session is running a turn, idle but connected, or not running: **Steer now**
@@ -203,6 +208,71 @@ the hub wake Atlas on this schedule** there stops the scheduled jobs altogether.
   is, focus returns to the same row, card or button.
 - **The rail** names each page under its icon: Today, Week, Team, Review, Schedule, Usage, Settings
   and Home. On a window under about 760 pixels tall it tightens, so it all fits.
+
+## Always-on agents
+
+Some agents should simply keep running, like one that watches a support channel for pull requests.
+Mark one **always on** and it's pinned at the top of **Today**, **Your AI team** and the one-page
+home, whatever the scope, whether it's hidden, and however quiet it's been. Atlas makes sure it
+keeps running.
+
+- **Marking one is yours:** **Keep it always on** on the agent's page (**Details**), in your
+  signed-in browser. The agent token can't mark or unmark one. **Edit** on its card changes its
+  emoji, how Atlas wakes it and what it sends, or takes it off always-on. At most 12. Other
+  sessions, a bucket rather than one agent, can't be marked.
+- **Its card:** a cute emoji (an animal or a person; each new one gets one no other always-on agent
+  has, and you can pick another), its name and status, and a speech bubble with what it's doing
+  today. The whole card opens it in Copilot, and **Details** opens its page here.
+- **The bubble:** Atlas writes a short first-person line for each one during its curation passes,
+  when the agent did something since the last line. Until it does, the bubble shows the agent's
+  own latest line from today: what it's waiting on you for, what it's working on, or its latest
+  result. Under it: who wrote it, and when.
+- **When it counts as stopped:** its session isn't open in the Copilot app. An agent whose session
+  isn't loaded runs nothing until something messages it, which is what happens after the app
+  restarts. An agent waiting on you never counts, even when it's one of a Project's members or a
+  blocked automation that waits: that's under **Needs you**. Some agents run their
+  loop elsewhere, such as a Windows scheduled task that starts headless passes, and their own chat
+  stays quiet for hours between your messages, so a quiet chat doesn't count by default. **Edit** can
+  add "or it has had no turn for 30 minutes, an hour, 2 hours or 4 hours" for an agent that loops
+  in its own session. A session whose last turn failed counts too.
+- **Waking it:** in working hours on weekdays (the hub's **Working hours** in Settings → Atlas,
+  8:00 to 18:00 by default), once an always-on agent has been stopped for 5 minutes, the hub gives
+  Atlas a wake job ([Atlas's schedule](#atlass-schedule)). Atlas reads the wake from the hub, sends
+  the agent its message with the app's `send_session_message`, queued and never as an interrupt,
+  reports back, and says in its chat what it sent. The message is yours if you wrote one, else the
+  hub's fixed text (quoting the agent's description only when you wrote that description yourself):
+  it asks the agent to carry on, start its loop again if it stopped, and say in one line what it's
+  doing today. The wake goes to the session the agent had when you marked it; to follow a new one,
+  take it off always-on and mark it again. One wake at a time, the next try at least 30
+  minutes later, at most 3 a day per agent. While Atlas isn't running, the card says it's waiting
+  for Atlas, and nothing piles up. Wakes are part of Atlas's schedule: clearing **Let the hub wake
+  Atlas on this schedule** (Settings → Atlas) stops them too, and the card says so.
+- **How it went:** a wake **woke** the agent when its session opened again (or Atlas's message
+  arrived in it) within 10 minutes of Atlas sending it, and **didn't wake** it otherwise: Atlas
+  couldn't send it, didn't get to the job, or sent it and the agent didn't come up. An agent that
+  came back before Atlas got to it came back by itself, and Atlas sends nothing. Each outcome is a
+  quiet entry in the bell, never a notification, and the card says it for a few hours. Atlas's
+  sends also show in the diary, like everything it sends.
+
+Marks, bubbles and wakes live in `hub.db`: a mark is one of your overrides (`agent:<key>`).
+
+**API**
+
+| Endpoint | Who | What it does |
+| --- | --- | --- |
+| `PUT /api/agents/{key}/always-on` `{ emoji?, message?, quiet_minutes? }` | You | Marks the agent always-on (`201`), or changes it (`200`). A new mark needs the agent in view; `emoji` must be one of `alwaysOn.palette`, `message` is at most 1,000 characters (`null` for the default), and `quiet_minutes` is `null` or 30, 60, 120 or 240. |
+| `DELETE /api/agents/{key}/always-on` | You | Takes it off always-on, and stops a wake under way |
+| `PUT /api/curator/bubbles` `{ bubbles: [{ agent_key, text }] }` | Atlas (token) | Writes bubbles, at most 140 characters each. Keys that aren't always-on come back in `unknown_agent_keys`. |
+| `GET /api/always-on/wakes/{id}` | Both | A wake: `{ id, send, status, agent, agent_key, session_id, reason, message, created_at }`. Send the message only while `send` is `true`. |
+| `POST /api/always-on/wakes/{id}` `{ sent, reason? }` | Atlas (token) | Atlas's report: whether it sent the message, and why not |
+
+`GET /api/state` carries `alwaysOn`: `{ palette, quietChoices, watch: { from, until, now, on }, agents }`
+(`on` is false while Atlas's schedule is off).
+Each agent there has its `key`, `name`, `emoji`, `sessionId`, `state` (`working`, `idle`, `needs`,
+`stopped`, `no-session`, `archived`, `gone` or `unknown`), `bubble` (`{ text, at, by: "atlas" |
+"hub" }`), its last `wake` (`{ at, outcome, how, reason }`) and, while stopped, `next` (`waking`,
+`soon`, `due`, `retry`, `later`, `stuck`, `off` or `waiting`). The curator context lists them for Atlas
+under `always_on`, each with what it did today and `bubble_due`.
 
 ## Today: priorities, Atlas, nudges, diary
 
@@ -614,12 +684,13 @@ sidecar resolves them through the SDK's `session.rpc.ui.handlePendingUserInput`,
 - **No auto-answer handlers:** the sidecar registers no permission or user-input handlers, so
   nothing answers on your behalf automatically.
 
-## Curator API (for the always-on agent)
+## Curator API (for Atlas)
 
-The curator is a scheduled Copilot session that improves the automatic view. It names and describes
-agents, picks icons and colours, groups sessions, writes a short note with a suggested next step,
-renames tasks and hides noise. It reads one endpoint and writes one. It never messages other
-sessions.
+The curator (Atlas, unless you set another session as the curator) is a scheduled Copilot session
+that improves the automatic view. It names and describes agents, picks icons and colours, groups
+sessions, writes a short note with a suggested next step, renames tasks and hides noise. It reads
+one endpoint and writes one. It never messages other sessions; Atlas does only when you ask, or to
+wake an [always-on agent](#always-on-agents).
 
 Every endpoint lives on the hub at `http://127.0.0.1:<port>`.
 
@@ -629,10 +700,11 @@ Every endpoint lives on the hub at `http://127.0.0.1:<port>`.
   previous token works for one more hour.
 - **What the token may do:** read anything, and write only what an agent writes: the sidecars'
   reports and their messages (`/api/ingest`, `/api/outbox/…`), the curator and Atlas endpoints below
-  (`PUT /api/curator/…`, `PUT /api/plan/draft` and `/day`, `POST /api/atlas/check/…`), and new items
-  on your list (`POST /api/planner/priorities`). Every other write (answers, messages, tasks,
-  reviews, settings, opening a session, your plan's actions) needs your signed-in browser and gets
-  `403` with the token. The token never signs a browser in.
+  (`PUT /api/curator/…`, `PUT /api/plan/draft` and `/day`, `POST /api/atlas/check/…`, and Atlas's
+  report on a wake, `POST /api/always-on/wakes/…`), and new items on your list
+  (`POST /api/planner/priorities`). Every other write (answers, messages, tasks, reviews, settings,
+  opening a session, marking an agent always-on, your plan's actions) needs your signed-in browser
+  and gets `403` with the token. The token never signs a browser in.
 - **Request format:** `PUT` and `POST` need `Content-Type: application/json`. The `Host` header
   must be `127.0.0.1:<port>` or `localhost:<port>`, which normal clients send. If you send an
   `Origin` header, it must be the hub's own origin. Scripts usually send none.
@@ -661,6 +733,14 @@ Returns a compact snapshot for an LLM. Fields are snake_case, and timestamps are
   "orchestrator_session_id": "…" | null,      // Atlas's session: Ask Atlas goes there (one Atlas since 0.9)
   "planner_session_id": "…" | null,         // Atlas: planner_session_id, else the curator (0.5)
   "atlas_sends": [{ "session_id": "…", "title": "…" | null, "at": "…", "text": "…" }],   // today's messages from Atlas, found by its agent-<id> source
+  "always_on": [{                           // the agents the user marked always-on (0.13)
+    "agent_key": "…", "name": "…", "session_id": "…" | null,
+    "state": "working" | "idle" | "needs" | "stopped" | "no-session" | "archived" | "gone" | "unknown",
+    "last_activity_at": "…" | null,
+    "today": { "now_line": "…" | null, "todo": { "done": 3, "total": 5, "current": "…" } | null, "intents": ["…"], "results": ["…"] },
+    "bubble": { "text": "…", "at": "…" } | null,
+    "bubble_due": true                      // it did something today since its bubble: write a new one (PUT /api/curator/bubbles)
+  }],
   "allowed": {
     "icons": ["briefcase", "chart", "megaphone", "building", "people", "scale", "code", "bug", "sparkle", "robot", "book",
               "shield", "calendar", "mail", "search", "rocket", "flask", "database", "clock", "repeat", "chat", "globe"],
@@ -941,7 +1021,9 @@ write through the endpoints below.
 Atlas or in its own chat, and lists each message it sent in its reply and in the evening diary. It
 messages through the app's `send_session_message`, so the message arrives from Atlas, not as your
 own words. To rename, it renames the agent on the dashboard and asks the session to rename itself;
-names you set in the app stay as they are. The hub can't rename a session in the app itself. See
+names you set in the app stay as they are. The hub can't rename a session in the app itself. Your
+always-on mark is a standing request of this kind: Atlas wakes that agent when the hub's wake job
+says it stopped, and says so ([Always-on agents](#always-on-agents)). See
 [docs/atlas.md](docs/atlas.md).
 
 ### Atlas's schedule
@@ -964,6 +1046,7 @@ exception to "the hub never messages a session by itself".
 | `curate` | Every 30 minutes from 8:00 to 18:00, only if sessions other than Atlas's changed since its last overlay | `[Agent Hub schedule: curate, <date>] Curation pass…` |
 | `check` | When you press **Check Atlas** in Settings | `[Agent Hub schedule: check, <date>] Agent Hub automation check…`, asking for one shell call to `POST /api/atlas/check/<id>` |
 | `check_workiq` | When you press **Check WorkIQ** in Settings | `[Agent Hub schedule: check_workiq, <date>] Agent Hub automation check (WorkIQ)…`: one read-only WorkIQ call for today's meetings, then the same shell call with `{ "meetings": <count> }` (only the count reaches the hub) |
+| `wake` | When an [always-on agent](#always-on-agents) has been stopped for 5 minutes in working hours | `[Agent Hub schedule: wake, <date>] Always-on wake…`: one shell call to read the wake (`GET /api/always-on/wakes/<id>`), its message sent to its session with `send_session_message`, queued, then one shell call to report back. The text names no agent or session: the wake stays in the hub. |
 
 - **When Atlas can't take a job** (it isn't running, its sidecar is too old, or the kill switch is
   on), the job is marked missed, not queued. It stays due while its window is open and goes out
@@ -1049,7 +1132,8 @@ How the hub treats it:
 
 The browser uses these with its cookie. With the agent token, scripts can read them all but write
 only `POST /api/planner/priorities`; every other write here needs a signed-in browser (see
-[Curator API](#curator-api-for-the-always-on-agent)).
+[Curator API](#curator-api-for-atlas)). The always-on endpoints are in
+[Always-on agents](#always-on-agents).
 
 **Signing in and access**
 
@@ -1064,7 +1148,7 @@ only `POST /api/planner/priorities`; every other write here needs a signed-in br
 
 | Endpoint | What it does |
 | --- | --- |
-| `GET /api/state`, `GET /api/stream` (SSE `state` and `tick` events) | The whole page model: `{ hub, settings, orchestrator, curator, model: { agents, tasks, review, scopes, schedule, usage, counts, reconcile }, planner, home, atlas }`. `counts.needs` and `counts.review` are the Needs you and To review totals every page shows, and `counts.asks` how many of To review ask you something; `review.items` lists them, requests first, then the results that ask you (`ask: { text, by }`), each result with its `line` and the `prs` its session opened (`{ url, repo, number, state }`); type `automation` is a blocked automation, with `next`. `review.routine` folds clean scheduled runs: one entry per agent with its `runs` and `last` run. A working task, its agent and a Project's card carry `todo` (`{ done, total, current }`) when the task keeps a todo list: the only progress the page shows ("3 of 5 steps"). `scopes.today`, `week`, `flagged` and `all` each list `agents` (keys), `tasks` (card ids), their share of the totals (`needs`, `review`) and the requests they leave out (`moreNeeds`). `reconcile` counts the sessions waiting on you and any not shown (`notShown`, always 0). `schedule` entries carry their `latestRun`, whether they're `failing` or `blocked` (`trust` or `permission`), and the `next` step. `planner` is the Today page (priorities, each with `looksDone` or `dropHint` when its links show it, Atlas's plan, carry-overs, diary, week, `monday` on a Monday while last week's review isn't kept, nudges, settings); `home` is the one-page home (`totals`, `needs`, `toReview`, `olderResults`, `working`, `workingEarlier`, `done`, `overdue`, `note` with its `top`, `meetings` and `asks`, and `list`; hub/home.mjs); `atlas` is Atlas's session, whether it runs and can take the schedule, its recent jobs, its `jobs` over the last 5 workdays, today's `curation` and its wake-ups (`wake`: each run `woke`, `pending` or `missed`, with the reason). The stream sends `state` on every change and a `tick` every 15 seconds: `{ now, computedAt, appDb: { ok, at, error, triedAt }, liveSidecars }`. |
+| `GET /api/state`, `GET /api/stream` (SSE `state` and `tick` events) | The whole page model: `{ hub, settings, orchestrator, curator, model: { agents, tasks, review, scopes, schedule, usage, counts, reconcile }, planner, home, atlas, alwaysOn }`. `alwaysOn` holds the always-on agents ([Always-on agents](#always-on-agents)), and an always-on agent in `model.agents` has `alwaysOn: true`. `counts.needs` and `counts.review` are the Needs you and To review totals every page shows, and `counts.asks` how many of To review ask you something; `review.items` lists them, requests first, then the results that ask you (`ask: { text, by }`), each result with its `line` and the `prs` its session opened (`{ url, repo, number, state }`); type `automation` is a blocked automation, with `next`. `review.routine` folds clean scheduled runs: one entry per agent with its `runs` and `last` run. A working task, its agent and a Project's card carry `todo` (`{ done, total, current }`) when the task keeps a todo list: the only progress the page shows ("3 of 5 steps"). `scopes.today`, `week`, `flagged` and `all` each list `agents` (keys), `tasks` (card ids), their share of the totals (`needs`, `review`) and the requests they leave out (`moreNeeds`). `reconcile` counts the sessions waiting on you and any not shown (`notShown`, always 0). `schedule` entries carry their `latestRun`, whether they're `failing` or `blocked` (`trust` or `permission`), and the `next` step. `planner` is the Today page (priorities, each with `looksDone` or `dropHint` when its links show it, Atlas's plan, carry-overs, diary, week, `monday` on a Monday while last week's review isn't kept, nudges, settings); `home` is the one-page home (`totals`, `needs`, `toReview`, `olderResults`, `working`, `workingEarlier`, `done`, `overdue`, `note` with its `top`, `meetings` and `asks`, and `list`; hub/home.mjs); `atlas` is Atlas's session, whether it runs and can take the schedule, its recent jobs, its `jobs` over the last 5 workdays, today's `curation` and its wake-ups (`wake`: each run `woke`, `pending` or `missed`, with the reason). The stream sends `state` on every change and a `tick` every 15 seconds: `{ now, computedAt, appDb: { ok, at, error, triedAt }, liveSidecars }`. |
 | `GET /api/sessions` | Every session in view, newest activity first: `{ sessions: [{ id, title, state, live, lastEventAt, run }], liveSidecars }`. `run` marks workflow runs and wake-ups, which Settings' pickers leave out. |
 | `POST /api/sessions/{id}/messages` `{ text, mode: "immediate" \| "enqueue" }` | **Steer now** or **Queue** |
 | `POST /api/sessions/{id}/abort` | **Stop** the current turn (live sessions only) |
@@ -1165,6 +1249,13 @@ The `response` shape depends on `kind`:
   exception is [Atlas's schedule](#atlass-schedule): fixed texts to the planner session alone, sent
   as automation turns (`source: "automation-agent-hub"`) that carry no human authority, through
   0.5 sidecars only, one at a time, never with the kill switch on.
+- **Always-on wakes:** an always-on agent is woken by Atlas, never by the hub, and only because you
+  marked it in your signed-in browser. The wake job names no agent: Atlas reads the wake from the
+  hub with the token, so a wake the hub didn't make can't be read. The wake goes to the session
+  saved with your mark, with your message or the hub's fixed text, so nothing an agent can write
+  (the curator's overlay) redirects it or adds to it. Atlas sends it queued, never as an interrupt,
+  at most 3 times a day per agent and only in working hours, and says in its chat what it sent; the
+  bell records whether it woke.
 - **Your day stays here:** priorities, diaries, reviews and nudges live in `hub.db`. Notifications
   link to the dashboard without a credential, or to Atlas's session in the Copilot app.
 - **Read-only app data:** the hub opens the app's `data.db` and session logs read-only, and never
@@ -1181,7 +1272,7 @@ The `response` shape depends on `kind`:
 ## Develop
 
 ```powershell
-npm test        # reducer, model, prompts and scopes, Project cards, Needs you and To review (one count, read rules, answered live), auth (sign-in links, the agent token's scope, rotation, Origin/Host checks), outbox, liveness, flags, answers, review, the hub log, curator API, planner (the day's stages, the hub's fallback plan, the Backlog, D7, closing at night, meetings left out, schema backups, Looks done, the week's shipped PRs, Monday's note, the wrap-up), Atlas, asks and routine runs, PR state, todo steps, the release gate and rewrite
+npm test        # reducer, model, prompts and scopes, Project cards, Needs you and To review (one count, read rules, answered live), auth (sign-in links, the agent token's scope, rotation, Origin/Host checks), outbox, liveness, flags, answers, review, the hub log, curator API, planner (the day's stages, the hub's fallback plan, the Backlog, D7, closing at night, meetings left out, schema backups, Looks done, the week's shipped PRs, Monday's note, the wrap-up), Atlas, asks and routine runs, PR state, todo steps, always-on agents (marks, bubbles, wakes and their outcomes), the release gate and rewrite
 npm run check:ui  # the look and the keyboard, in a headless Edge (skipped without Edge; not part of npm test)
 ```
 
@@ -1285,6 +1376,11 @@ and `hub.db` read-only, to know what not to publish.
   them, for example one that uses a credential. **Check Atlas** tells you whether its calls to the
   hub go through.
 - **The weekly effort covers about 7 days.** Tokens and task activity for older weeks are sparse.
+- **Always-on watches the agent's session, not its loop.** The hub sees whether an always-on
+  agent's session is open in the Copilot app (and, if you choose, whether it has had turns). A loop
+  that runs outside it, such as a scheduled task that starts headless passes, isn't watched: if
+  that stops while the session stays open, the hub doesn't notice. A wake asks the agent to start
+  its loop again, which only helps when the agent knows how.
 - **Notifications are Windows only.** Elsewhere, nudges show in the bell.
 
 ## License
