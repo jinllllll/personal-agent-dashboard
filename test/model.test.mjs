@@ -442,6 +442,8 @@ test("previews strip markup: tables, list markers, quotes, fences and the app's 
   assert.equal(plain('See <copilot-ref kind="session" target-id="x" label="the wombat run" /> for details.'), "See the wombat run for details.");
   assert.equal(firstLine("## Summary\n\n---\n| a | b |\nThe export is **fixed**.\nMore."), "The export is fixed.");
   assert.equal(firstLine("## Only a heading"), "Only a heading");
+  assert.equal(firstLine("#5352 now only needs your approval."), "#5352 now only needs your approval.", "a PR number isn't a heading");
+  assert.equal(plain("#\n# Title\n#12 is merged"), "Title #12 is merged");
 });
 
 test("PRs (REV-5): only the ones a session opened, as repo#N with their state; a merge the app's feed noted counts; once each is merged or closed the result leaves To review", () => {

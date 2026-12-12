@@ -13,8 +13,9 @@ import { STATE_PRIORITY, cut } from "./reducer.mjs";
 import { buildModel, taskDetail, answerBlock, promptedAt, atlasWakeUps, wakeOutcomes, BLOCKING, OVERDUE_MS, AGENT_ICONS, AGENT_COLORS, plain, ms, firstLine } from "./model.mjs";
 import { Planner, PlannerError, CANT_REASONS, MAX_PLAN_ITEMS, MAX_PICKS, MAX_MARKS, cleanDayBlock, isDate, weekStart, clockOf, inQuietHours, localDate } from "./planner.mjs";
 import {
-  ALWAYS_ON_EMOJI, QUIET_CHOICES, MESSAGE_MAX, BUBBLE_MAX, MAX_ALWAYS_ON, MAX_WAKES_PER_DAY, STOP_GRACE_MS, RETRY_MS,
+  ALWAYS_ON_EMOJI, QUIET_CHOICES, MESSAGE_MAX, BUBBLE_MAX, MAX_ALWAYS_ON, MAX_WAKES_PER_DAY, STOP_GRACE_MS, RETRY_MS, LOOP_MINUTES,
   isAlwaysOnEmoji, emojiName, pickEmoji, inWatchHours, agentState, wakeBlock, defaultWakeMessage, wakeOutcome, bubbleFor, bubbleDue,
+  loopPasses, loopHealth,
 } from "./alwayson.mjs";
 import { homeView } from "./home.mjs";
 import { rotateLog, startupLines, tidyLogs } from "./hublog.mjs";
@@ -614,6 +615,56 @@ export async function startHub(options = {}) {
   const aoSession = (m) => m.sessionId || null;
   const aoOpenSession = (m, agent) => m.sessionId || agent?.targetSessionId || null;
 
+  // The loop check reads the file you named, read-only, at most every 10 seconds: its folder's newest change (the sign
+  // of life) and the last 32 KB of it (its passes, as JSON lines). Only times, a short outcome word and an exit code
+  // leave it.
+  const loopReads = new Map();
+  const loopReadTtlMs = options.loopReadTtlMs ?? 10_000;
+  const LOOP_DIR_FILES = 1000;
+  function readLoop(file) {
+    const hit = loopReads.get(file);
+    if (hit && Date.now() - hit.at < loopReadTtlMs) return hit.read;
+    let read;
+    try {
+      const st = fs.statSync(file);
+      if (!st.isFile()) throw new Error("not a file");
+      const dir = path.dirname(file);
+      // A new file changes the folder's own time; a pass that's still writing its log changes that file's. Loops name
+      // their files by time, so a big folder's last names (in order) are its newest.
+      let signAt = Math.max(st.mtimeMs, fs.statSync(dir).mtimeMs);
+      let names = fs.readdirSync(dir);
+      if (names.length > LOOP_DIR_FILES) names = names.sort().slice(-LOOP_DIR_FILES);
+      for (const name of names) {
+        try {
+          const s2 = fs.statSync(path.join(dir, name));
+          if (s2.isFile() && s2.mtimeMs > signAt) signAt = s2.mtimeMs;
+        } catch {}
+      }
+      const n = Math.min(st.size, 32_768);
+      const buf = Buffer.alloc(n);
+      const fd = fs.openSync(file, "r");
+      try {
+        fs.readSync(fd, buf, 0, n, st.size - n);
+      } finally {
+        fs.closeSync(fd);
+      }
+      const text = buf.toString("utf8");
+      // A tail that starts mid-line loses that line, not the rest.
+      read = { signAt, passes: loopPasses(st.size > n ? text.slice(text.indexOf("\n") + 1) : text).slice(-100) };
+    } catch {
+      read = { missing: true };
+    }
+    loopReads.set(file, { at: Date.now(), read });
+    return read;
+  }
+  /** The loop check's state for a mark (loopHealth, on the hub's working hours), { missing } when its file can't be read, or null without one. */
+  function aoLoop(m, now = clock()) {
+    if (!m.loop?.path) return null;
+    const read = readLoop(m.loop.path);
+    const minutes = m.loop.minutes || LOOP_MINUTES;
+    return read.missing ? { missing: true, minutes } : loopHealth({ passes: read.passes, signAt: read.signAt, minutes, hours: planner.settings(), now });
+  }
+
   function aoState(m, agent, now = clock()) {
     if (killSwitchOn()) return { state: "unknown", wakeable: false, why: "The kill switch is on, so the hub can't tell whether it runs." };
     // Something of it waits on you (a Project member's question, a blocked automation): that's Needs you, not a stop.
@@ -625,6 +676,7 @@ export async function startHub(options = {}) {
       appSession: sessionId ? app.sessions.get(sessionId) ?? null : null,
       known: !!sessionId && (store.sessions.has(sessionId) || app.sessions.has(sessionId)),
       quietMinutes: m.quietMinutes ?? null,
+      loop: aoLoop(m, now),
       now,
     });
   }
@@ -655,6 +707,7 @@ export async function startHub(options = {}) {
     const list = wakeList();
     const settled = [];
     let changed = false;
+    const marks = new Map(alwaysOnMarks().map((m) => [m.key, m]));
     for (const w of list) {
       if (w.outcome) continue;
       const job = w.messageId ? store.getMessage(w.messageId) : null;
@@ -663,11 +716,13 @@ export async function startHub(options = {}) {
         changed = true;
       }
       const rec = w.sessionId ? store.sessions.get(w.sessionId) : null;
+      const loop = marks.has(w.key) ? aoLoop(marks.get(w.key), now) : null;
       const r = wakeOutcome(w, {
         live: !!w.sessionId && sessionLive(w.sessionId),
         lastEventAt: rec?.state?.lastEventAt ?? null,
         received: rec?.state?.fromAgents || [],
         job,
+        loop: loop && !loop.missing ? loop : null,
         now,
         atlas: orchestratorName(),
       });
@@ -691,6 +746,7 @@ export async function startHub(options = {}) {
       name: m.name || m.key,
       sessionId: aoSession(m),
       rule: st.rule,
+      loopWhy: st.loopWhy ?? null,
       reason: st.reason,
       message: m.message || defaultWakeMessage({ description: agent?.overrides?.description ?? null, reason: st.reason }),
       createdAt: now,
@@ -818,6 +874,7 @@ export async function startHub(options = {}) {
     view.agents = marks.map((m) => {
       const agent = model.agents.find((a) => a.key === m.key) || null;
       const st = aoState(m, agent, now);
+      const loop = aoLoop(m, now);
       const mine = wakes.filter((w) => w.key === m.key && w.outcome !== "cancelled");
       const last = mine[0] || null;
       const since = stoppedSince.get(m.key);
@@ -830,7 +887,7 @@ export async function startHub(options = {}) {
         emojiName: emojiName(m.emoji),
         markedAt: m.at,
         message: m.message ?? null,
-        defaultMessage: defaultWakeMessage({ description: agent?.overrides?.description ?? null, reason: "it wasn't open in the Copilot app" }),
+        defaultMessage: defaultWakeMessage({ description: agent?.overrides?.description ?? null, reason: "its last turn failed" }),
         quietMinutes: m.quietMinutes ?? null,
         sessionId: aoOpenSession(m, agent),
         state: st.state,
@@ -839,7 +896,20 @@ export async function startHub(options = {}) {
         reason: st.reason ?? null,
         stoppedSince: st.state === "stopped" && since ? new Date(since).toISOString() : null,
         lastActivityAt: agent?.lastEventAt ?? null,
-        bubble: bubbleFor({ bubble: bubbles[m.key], agent, latest: latestLine(agent, now), now }),
+        // The loop check: its file, when it last showed life, its last pass, and how many in a row failed.
+        loop: m.loop?.path ? {
+          path: m.loop.path,
+          minutes: loop.minutes,
+          missing: !!loop.missing,
+          lastAt: !loop.missing && loop.signAt ? new Date(loop.signAt).toISOString() : null,
+          last: loop.last ? { startedAt: loop.last.startedAt, completedAt: loop.last.completedAt, outcome: loop.last.outcome, exitCode: loop.last.exitCode, failed: loop.last.failed } : null,
+          failedRun: loop.failedRun ?? 0,
+          stale: !!loop.stale,
+          overdue: !!loop.overdue,
+          passesToday: loop.passesToday ?? 0,
+          failedToday: loop.failedToday ?? 0,
+        } : null,
+        bubble: bubbleFor({ bubble: bubbles[m.key], agent, latest: latestLine(agent, now), loop: loop && !loop.missing ? loop : null, now }),
         wake: last ? {
           id: last.id,
           at: new Date(last.createdAt).toISOString(),
@@ -873,6 +943,8 @@ export async function startHub(options = {}) {
         .slice(0, 3)
         .map((t) => cut(plain(t), 300));
       const bubble = bubbles[m.key] || null;
+      const loop = aoLoop(m, now);
+      const loopAt = loop && !loop.missing && loop.signAt ? new Date(loop.signAt).toISOString() : null;
       return {
         agent_key: m.key,
         name: agent?.name || m.name || m.key,
@@ -880,8 +952,18 @@ export async function startHub(options = {}) {
         state: st.state,
         last_activity_at: agent?.lastEventAt ?? null,
         today: { now_line: agent && isToday(agent.lastEventAt) ? agent.nowLine : null, todo: agent?.todo ?? null, intents, results },
+        // Its loop, when the user set a loop check: when it last showed life, its last pass, and today's passes.
+        loop: loop ? {
+          missing: !!loop.missing,
+          last_activity_at: loopAt,
+          last_pass: loop.last ? { started_at: loop.last.startedAt, completed_at: loop.last.completedAt, outcome: loop.last.outcome } : null,
+          passes_today: loop.passesToday ?? 0,
+          failed_today: loop.failedToday ?? 0,
+          failing_in_a_row: loop.failedRun ?? 0,
+        } : null,
         bubble: bubble ? { text: bubble.text, at: new Date(bubble.at).toISOString() } : null,
-        bubble_due: bubbleDue({ bubble, lastEventAt: agent?.lastEventAt ?? null, now }),
+        // Its loop counts as activity today too, so a quiet chat with a busy loop still gets a fresh bubble.
+        bubble_due: bubbleDue({ bubble, lastEventAt: agent?.lastEventAt ?? null, now }) || bubbleDue({ bubble, lastEventAt: loopAt, now }),
       };
     });
   }
@@ -1003,6 +1085,8 @@ export async function startHub(options = {}) {
       subagents: Object.values(s.subagents || {}),
       task: s.task,
       error: s.error,
+      // Its turn was cut off: the session shut down with it open, or its runtime went away mid-turn (a crash).
+      cutOffAt: s.cutOffAt || (stopped && s.turnOpen ? s.lastEventAt || s.statusAt || null : null),
       turns: s.turns,
       lastEventAt: s.lastEventAt || a?.updatedAt || null,
       startedAt: s.startedAt || a?.createdAt || null,
@@ -2560,11 +2644,39 @@ export async function startHub(options = {}) {
         if (body.quiet_minutes !== null && !QUIET_CHOICES.includes(body.quiet_minutes)) fail(`quiet_minutes must be null or one of ${QUIET_CHOICES.join(", ")}`);
         quietMinutes = body.quiet_minutes;
       }
+      // The loop check (0.13.1): a file its loop writes on every pass, and how long without a sign of life is a stop.
+      let loop = prev?.loop ?? null;
+      if ("loop_file" in body) {
+        if (body.loop_file === null || body.loop_file === "") loop = null;
+        else {
+          if (typeof body.loop_file !== "string" || body.loop_file.length > 500) fail("loop_file must be the path of a file, at most 500 characters");
+          // A path copied from Explorer comes in quotes.
+          const file = body.loop_file.trim().replace(/^"(.*)"$/, "$1");
+          if (!path.isAbsolute(file)) fail("loop_file must be a full path, such as C:\\…\\runs.jsonl");
+          // The path it has stays as it is, even while the hub can't read it, so the rest of the dialog still saves.
+          if (prev?.loop?.path !== path.resolve(file)) {
+            let st = null;
+            try {
+              st = fs.statSync(file);
+            } catch {
+              fail("loop_file: there's no file at that path");
+            }
+            if (!st.isFile()) fail("loop_file must be a file (changes in its folder count too)");
+            loop = { path: path.resolve(file), minutes: loop?.minutes ?? LOOP_MINUTES };
+          }
+        }
+      }
+      if ("loop_minutes" in body && body.loop_minutes !== null) {
+        const v = body.loop_minutes;
+        if (!Number.isInteger(v) || v < 15 || v > 1440) fail("loop_minutes must be a whole number of minutes from 15 to 1440");
+        if (loop) loop = { ...loop, minutes: v };
+      }
       const next = {
         at: prev?.at ?? new Date(clock()).toISOString(),
         emoji,
         message,
         quietMinutes,
+        loop,
         // The session it's watched and woken in is the one it had when you marked it; take it off and mark it again
         // to follow a new one.
         sessionId: prev?.sessionId ?? agent?.targetSessionId ?? null,

@@ -1150,10 +1150,18 @@
 
   const AO = () => S.alwaysOn || { agents: [], palette: [], quietChoices: [], watch: null };
   const AO_STATE = {
-    working: ["blue", "Working"], idle: ["grey", "Idle"], needs: ["purple", "Needs you"], stopped: ["yellow", "Not running"],
+    working: ["blue", "Working"], idle: ["grey", "Idle"], needs: ["purple", "Needs you"], stopped: ["yellow", "Stopped"],
     "no-session": ["grey", "No session"], archived: ["grey", "Archived"], gone: ["grey", "Not found"], unknown: ["grey", "Unknown"],
   };
-  const aoWord = (x) => (x.state === "stopped" && x.next?.state === "waking" ? ["blue", "Waking"] : AO_STATE[x.state] || ["grey", x.state]);
+  // How it stopped, in the pill: its last turn failed, the app cut its turn off, it went quiet, or its loop stopped.
+  const AO_STOP = { error: ["red", "Failed"], cutoff: ["yellow", "Cut off"], quiet: ["yellow", "Quiet"], loop: ["yellow", "Loop stopped"] };
+  function aoWord(x) {
+    if (x.state === "stopped") return x.next?.state === "waking" ? ["blue", "Waking"] : AO_STOP[x.rule] || AO_STATE.stopped;
+    // An idle chat with a loop that runs: the loop is what's on. Grey once it's overdue outside working hours, which
+    // isn't a stop (a PC asleep at night, say).
+    if (x.state === "idle" && x.loop?.lastAt && !x.loop.missing) return [x.loop.overdue ? "grey" : "green", `Loop ran ${timeLabel(x.loop.lastAt)}`];
+    return AO_STATE[x.state] || ["grey", x.state];
+  }
   const minutesWord = (m) => (m % 60 ? `${m} minutes` : m === 60 ? "an hour" : `${m / 60} hours`);
   const RECENT_WAKE_MS = 3 * 3600_000;
   // What happens next for a stopped one (the hub's aoNext), in words.
@@ -1173,14 +1181,26 @@
       default: return "";
     }
   }
-  // Under the bubble: why it isn't running and what happens next, else how its last wake went (for a few hours).
+  // What stopped it, in words (the hub's rule).
+  function aoStopText(x) {
+    const l = x.loop;
+    switch (x.rule) {
+      case "error": return "Its last turn failed.";
+      case "cutoff": return "Its turn was cut off: the app restarted or crashed mid-turn.";
+      case "quiet": return `No turn for ${minutesWord(x.quietMinutes || 60)}.`;
+      case "loop":
+        if (l?.failedRun >= 3 && !l.stale) return `Its last ${l.failedRun} loop passes failed.`;
+        return l?.lastAt ? `Its loop hasn't run since ${timeLabel(l.lastAt)}.` : "Its loop hasn't run.";
+      default: return "It stopped.";
+    }
+  }
+  // Under the bubble: why it stopped and what happens next, else how its last wake went (for a few hours), else how
+  // its loop's last pass went.
   function aoWakeLine(x) {
     const name = atlasName();
     if (x.state === "stopped") {
-      const since = x.stoppedSince ? ` since ${clockOnly(x.stoppedSince)}` : "";
-      const what = x.rule === "quiet" ? `Quiet: ${x.reason}.` : x.rule === "error" ? "Its last turn failed." : `Not open in Copilot${since}.`;
       const stuck = x.next?.state === "stuck";
-      return infoLine(`${what} ${aoNextText(x)}`.trim(), { ic: stuck ? "alert" : "clock", tone: stuck ? "red" : "yellow", cls: "aon-wake" });
+      return infoLine(`${aoStopText(x)} ${aoNextText(x)}`.trim(), { ic: stuck ? "alert" : "clock", tone: stuck || x.rule === "error" ? "red" : "yellow", cls: "aon-wake" });
     }
     const w = x.wake;
     if (w?.outcome && Date.now() - ms(w.outcomeAt) < RECENT_WAKE_MS) {
@@ -1188,6 +1208,14 @@
       if (w.outcome === "woke") {
         return infoLine(w.how === "itself" ? `Back by itself at ${clockOnly(w.outcomeAt)}.` : `${name} woke it at ${clockOnly(w.outcomeAt)}.`, { ic: "check", tone: "green", cls: "aon-wake" });
       }
+    }
+    const l = x.loop;
+    if (l?.missing) return infoLine("Can't read its loop file. Check the path under Edit.", { ic: "alert", tone: "red", cls: "aon-wake" });
+    if (l?.last) {
+      const failed = l.failedRun > 0;
+      const when = l.last.startedAt ? ` at ${timeLabel(l.last.startedAt)}` : "";
+      return infoLine(`Last loop pass${when}${l.last.outcome ? `: ${l.last.outcome}` : ""}.${failed ? ` ${plural(l.failedRun, "failed pass", "failed passes")} in a row.` : ""}`,
+        { ic: failed ? "alert" : "repeat", tone: failed ? "red" : "green", cls: "aon-wake" });
     }
     // "Needs you" is its pill already; the rest (no session, archived…) says why it can't be woken.
     return x.why && x.state !== "needs" ? infoLine(x.why, { ic: "help", tone: "grey", cls: "aon-wake" }) : null;
@@ -1210,7 +1238,7 @@
         h("div", { class: "aon-top" }, h("span", { class: "aon-name" }, x.name), pill(tone, word)),
         h("div", { class: `aon-bubble${b ? "" : " quiet"}` }, b ? b.text : "Nothing yet today."),
         h("div", { class: "aon-meta" },
-          b ? h("span", {}, `${b.by === "atlas" ? atlasName() : "From its activity"} · ${clockOnly(b.at)}`) : null,
+          b ? h("span", {}, `${b.by === "atlas" ? atlasName() : b.by === "loop" ? "From its loop" : "From its activity"} · ${clockOnly(b.at)}`) : null,
           h("span", { class: "aon-links" },
             detailsLink(agentHref(x.key)),
             h("button", {
@@ -1275,20 +1303,39 @@
     }, e.emoji));
     const grid = h("div", { class: "emoji-grid", role: "group", "aria-label": "Avatar" }, picks);
     const quiet = h("select", { class: "input" },
-      h("option", { value: "", selected: !x.quietMinutes }, "It isn't open in Copilot (the default)"),
-      A.quietChoices.map((m) => h("option", { value: String(m), selected: x.quietMinutes === m }, `It isn't open, or it has had no turn for ${minutesWord(m)}`)));
+      h("option", { value: "", selected: !x.quietMinutes }, "Never (the default)"),
+      A.quietChoices.map((m) => h("option", { value: String(m), selected: x.quietMinutes === m }, `After ${minutesWord(m)} without a turn`)));
+    const loopFile = h("input", { class: "input", value: x.loop?.path || "", placeholder: "Optional: the full path of a file its loop writes on every pass", spellcheck: "false" });
+    const loopMinutes = h("input", { class: "input", type: "number", min: "15", max: "1440", step: "5", value: String(x.loop?.minutes || 60) });
     const message = h("textarea", { class: "input", rows: "4", value: x.message || "", placeholder: x.defaultMessage, maxlength: "1000" });
     const save = async (btn) => {
-      const body = { emoji, message: message.value.trim() || null, quiet_minutes: quiet.value ? Number(quiet.value) : null };
+      const body = {
+        emoji,
+        message: message.value.trim() || null,
+        quiet_minutes: quiet.value ? Number(quiet.value) : null,
+        loop_file: loopFile.value.trim() || null,
+        loop_minutes: Number(loopMinutes.value) || null,
+      };
       if (await act(btn, () => api("PUT", `/api/agents/${enc(x.key)}/always-on`, body), "Saved")) close();
     };
     const remove = async (btn) => {
       if (await act(btn, () => api("DELETE", `/api/agents/${enc(x.key)}/always-on`, {}), `${x.name} isn't always on any more`)) close();
     };
+    const l = x.loop;
+    const loopNow = !l ? null : l.missing ? "The hub can't read this file now."
+      : `${l.lastAt ? `Last change ${timeLabel(l.lastAt)}` : "No change seen yet"}${l.last ? `; last pass ${l.last.startedAt ? timeLabel(l.last.startedAt) : ""}${l.last.outcome ? `, ${l.last.outcome}` : ""}` : ""}.`;
     const close = modal(`Always on: ${x.name}`,
       h("div", { class: "form" },
         h("div", { class: "ffield" }, h("span", { class: "flabel" }, "Avatar"), grid),
-        h("label", { class: "ffield" }, h("span", { class: "flabel" }, `${atlasName()} wakes it when`), quiet),
+        h("p", { class: "muted small" }, `${atlasName()} wakes it when it stops: its last turn failed, or the app cut its turn off (a restart or a crash). `
+          + "A session the app closed after its turn ended is just idle."),
+        h("label", { class: "ffield" }, h("span", { class: "flabel" }, "Also when it's quiet"), quiet),
+        h("div", { class: "form two" },
+          h("label", { class: "ffield" }, h("span", { class: "flabel" }, "Loop check: its loop's file"), loopFile),
+          h("label", { class: "ffield" }, h("span", { class: "flabel" }, "Stopped after (minutes of working hours)"), loopMinutes)),
+        h("p", { class: "muted small" }, "For an agent whose work runs outside its chat, such as a scheduled task. It counts as stopped when nothing in the file's folder "
+          + "changes for that many minutes of working hours (a long pass that's still writing its log isn't a stop), or when its last 3 passes failed "
+          + "(JSON lines with an outcome).", loopNow ? [" ", h("b", {}, loopNow)] : null),
         h("label", { class: "ffield" }, h("span", { class: "flabel" }, `What ${atlasName()} sends it`), message),
         h("p", { class: "muted small" }, `Leave the message empty for the default. ${atlasName()} sends it queued, never as an interrupt, and says so in its chat; `
           + `the bell says whether it woke. It waits 5 minutes after the agent stops, tries at most 3 times a day, and only in working hours.`)),

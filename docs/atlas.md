@@ -126,12 +126,15 @@ standing request that you keep that agent running. You have two duties for them:
 
 - **Bubbles:** in each curation pass, for every agent in `always_on` whose `bubble_due` is true,
   write one line, in the agent's voice, about what it's doing today, from `today` (its intents, its
-  results, its todo list). For example: "I reviewed three PRs this morning and I'm on the fourth."
+  results, its todo list) and, when it has one, its `loop` (its passes today and how the last one
+  went). For example: "I reviewed three PRs this morning and I'm on the fourth."
   At most 140 characters, plain text, nothing private beyond what the dashboard shows. Send them
   together with `PUT /api/curator/bubbles` (`{ "bubbles": [{ "agent_key": "…", "text": "…" }] }`).
-- **Wakes:** when an always-on agent stops (its session isn't open in the Copilot app, or one of
-  the user's rules for it), the hub sends you a **wake** job. It names no agent: read the wake from
-  the hub with the command in the job (`GET /api/always-on/wakes/<id>`).
+- **Wakes:** when an always-on agent stops (its last turn failed, its turn was cut off by an app
+  restart or crash, or one of the user's checks for it says so: its loop stopped, or it went quiet),
+  the hub sends you a **wake** job. A session the app closed after its turn isn't stopped. The job
+  names no agent: read the wake from the hub with the command in the job
+  (`GET /api/always-on/wakes/<id>`).
   - Send only while its `send` is true. Then send its `message`, exactly as it is, to its
     `session_id` with `send_session_message`: queued, never an interrupt. Don't add to it.
   - Report back with the job's second command: `{"sent": true}`, or

@@ -228,3 +228,24 @@ test("a coordinator's results from a scheduled run say so, and the member's idle
   applyEvent(s, ev("user.message", { content: 'Chat "Quokka" idle.', source: `agent-chat-${other}` }, { timestamp: at(52) }));
   assert.deepEqual([s.turnFrom.scheduled, s.turnFrom.from], [true, other]);
 });
+
+test("a turn cut off mid-way is recorded: the session shut down, or came back in a new runtime, with its turn open; a turn that ended, an abort or a new message isn't", () => {
+  const run = (...types) => {
+    const s = newSessionState("s1");
+    for (const t of types) applyEvent(s, ev(t));
+    return s;
+  };
+  assert.ok(run("assistant.turn_start", "tool.execution_start", "session.shutdown").cutOffAt, "the app shut it down mid-turn");
+  assert.equal(run("assistant.turn_start", "assistant.turn_end", "session.shutdown").cutOffAt, null, "closed after its turn ended");
+  assert.equal(run("assistant.turn_start", "abort", "session.shutdown").cutOffAt, null, "you stopped it");
+  assert.equal(run("assistant.turn_start", "session.error", "session.shutdown").cutOffAt, null, "it failed (counted as such)");
+  const crashed = run("user.message", "assistant.turn_start", "session.resume");
+  assert.ok(crashed.cutOffAt, "a new runtime while its turn was open: the old one went away");
+  assert.equal(crashed.status, "idle");
+  applyEvent(crashed, ev("user.message", { content: "Continue from where you left off." }));
+  assert.equal(crashed.cutOffAt, null, "a new message carries on");
+  const sub = run("assistant.turn_start");
+  applyEvent(sub, ev("assistant.turn_end", {}, { agentId: "sub-1" }));
+  applyEvent(sub, ev("session.shutdown"));
+  assert.ok(sub.cutOffAt, "a sub-agent's turn ending isn't the session's");
+});

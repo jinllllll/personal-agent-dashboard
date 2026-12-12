@@ -56,7 +56,7 @@ agents you mark **always on**: Atlas then messages that agent itself, because yo
 
 | | What | Where it goes |
 | --- | --- | --- |
-| **Reads** | The Copilot app's local data, read-only: `~/.copilot/data.db` (sessions, Projects, automations) and each session's `events.jsonl` and `workspace.yaml`. Never account credentials. | Into `hub.db`, as far as the dashboard needs it |
+| **Reads** | The Copilot app's local data, read-only: `~/.copilot/data.db` (sessions, Projects, automations) and each session's `events.jsonl` and `workspace.yaml`. Never account credentials. With an always-on agent's loop check, the file you named and its folder's file times, read-only. | Into `hub.db`, as far as the dashboard needs it; from a loop's file, only each pass's times, outcome word and exit code |
 | **Keeps** | `~/.agent-hub/hub.db`: each session's state with short excerpts of its prompts and replies, your priorities, plans, diaries, reviews and nudges, Atlas's **Your day** block, your settings and your signed-in browsers (hashed). Also `hub.log`, which never holds the token, and the `token` and `signin.key` files. | Your machine only |
 | **Sends** | Messages to your sessions: the ones you send (Steer, Queue, New task, an answer, Ask Atlas, plan directions) and Atlas's scheduled jobs. Atlas, in turn, messages an always-on agent that stopped. Windows notifications. | Into the Copilot app, like a message you type |
 
@@ -218,7 +218,7 @@ keeps running.
 
 - **Marking one is yours:** **Keep it always on** on the agent's page (**Details**), in your
   signed-in browser. The agent token can't mark or unmark one. **Edit** on its card changes its
-  emoji, how Atlas wakes it and what it sends, or takes it off always-on. At most 12. Other
+  emoji, when it counts as stopped, what Atlas sends it, or takes it off always-on. At most 12. Other
   sessions, a bucket rather than one agent, can't be marked.
 - **Its card:** a cute emoji (an animal or a person; each new one gets one no other always-on agent
   has, and you can pick another), its name and status, and a speech bubble with what it's doing
@@ -226,15 +226,29 @@ keeps running.
 - **The bubble:** Atlas writes a short first-person line for each one during its curation passes,
   when the agent did something since the last line. Until it does, the bubble shows the agent's
   own latest line from today: what it's waiting on you for, what it's working on, or its latest
-  result. Under it: who wrote it, and when.
-- **When it counts as stopped:** its session isn't open in the Copilot app. An agent whose session
-  isn't loaded runs nothing until something messages it, which is what happens after the app
-  restarts. An agent waiting on you never counts, even when it's one of a Project's members or a
-  blocked automation that waits: that's under **Needs you**. Some agents run their
-  loop elsewhere, such as a Windows scheduled task that starts headless passes, and their own chat
-  stays quiet for hours between your messages, so a quiet chat doesn't count by default. **Edit** can
-  add "or it has had no turn for 30 minutes, an hour, 2 hours or 4 hours" for an agent that loops
-  in its own session. A session whose last turn failed counts too.
+  result. On a day its chat is quiet, an agent with the loop check shows how its loop's last pass
+  went. Under it: who wrote it, and when.
+- **When it counts as stopped:** its last turn failed, or its turn was cut off mid-way (the app
+  restarted or crashed while it worked), or one of the two checks you can add under **Edit** says
+  so. The card's pill says which: **Failed**, **Cut off**, **Loop stopped** or **Quiet**. A session
+  the app closed after its turn ended is idle, not stopped: the app closes an idle session by itself
+  about 10 minutes after its turn, and it opens again when something messages it. An agent waiting
+  on you never counts, even when it's one of a Project's members or a blocked automation that waits:
+  that's under **Needs you**. The two checks are off until you add them:
+  - **The loop check**, for an agent whose real work runs outside its chat, such as a Windows
+    scheduled task that starts headless passes. Give it the full path of a file its loop writes on
+    every pass, such as its `runs.jsonl`. Any change in that file's folder is a sign of life, so a
+    long pass that's still writing its own log isn't a stop. It counts as stopped after an hour of
+    working hours without one (15 to 1,440 minutes of working hours, your choice; nights and weekends
+    don't count, so a PC that slept didn't stop it), or when its last 3 passes failed. Each JSON line in the file
+    with an `outcome` (or `status`) or an `exitCode` is a pass: one that `failed`, hit an `error`
+    or a `timeout`, or exited non-zero failed. A skipped one isn't a pass: it neither fails nor ends
+    a run of failures. The hub reads the file
+    read-only, at most every 10 seconds, and keeps only each pass's times, a short outcome word and
+    its exit code: nothing else in it reaches the dashboard or Atlas. While the loop runs, the pill
+    says **Loop ran 8:25 AM** (grey once it's overdue outside working hours).
+  - **The quiet rule**, for an agent that loops in its own chat: it has had no turn for 30 minutes,
+    an hour, 2 hours or 4 hours.
 - **Waking it:** in working hours on weekdays (the hub's **Working hours** in Settings → Atlas,
   8:00 to 18:00 by default), once an always-on agent has been stopped for 5 minutes, the hub gives
   Atlas a wake job ([Atlas's schedule](#atlass-schedule)). Atlas reads the wake from the hub, sends
@@ -247,8 +261,11 @@ keeps running.
   minutes later, at most 3 a day per agent. While Atlas isn't running, the card says it's waiting
   for Atlas, and nothing piles up. Wakes are part of Atlas's schedule: clearing **Let the hub wake
   Atlas on this schedule** (Settings → Atlas) stops them too, and the card says so.
-- **How it went:** a wake **woke** the agent when its session opened again (or Atlas's message
-  arrived in it) within 10 minutes of Atlas sending it, and **didn't wake** it otherwise: Atlas
+- **How it went:** a wake **woke** the agent when Atlas's message arrived in it, it took a turn
+  again, or (with the loop check) its loop came back: a loop that had stopped showed life again, or
+  one that kept failing finished a pass after the wake without failing. That has to happen
+  within 10 minutes of Atlas sending it,
+  and **didn't wake** it otherwise: Atlas
   couldn't send it, didn't get to the job, or sent it and the agent didn't come up. An agent that
   came back before Atlas got to it came back by itself, and Atlas sends nothing. Each outcome is a
   quiet entry in the bell, never a notification, and the card says it for a few hours. Atlas's
@@ -260,7 +277,7 @@ Marks, bubbles and wakes live in `hub.db`: a mark is one of your overrides (`age
 
 | Endpoint | Who | What it does |
 | --- | --- | --- |
-| `PUT /api/agents/{key}/always-on` `{ emoji?, message?, quiet_minutes? }` | You | Marks the agent always-on (`201`), or changes it (`200`). A new mark needs the agent in view; `emoji` must be one of `alwaysOn.palette`, `message` is at most 1,000 characters (`null` for the default), and `quiet_minutes` is `null` or 30, 60, 120 or 240. |
+| `PUT /api/agents/{key}/always-on` `{ emoji?, message?, quiet_minutes?, loop_file?, loop_minutes? }` | You | Marks the agent always-on (`201`), or changes it (`200`). A new mark needs the agent in view; `emoji` must be one of `alwaysOn.palette`, `message` is at most 1,000 characters (`null` for the default), and `quiet_minutes` is `null` or 30, 60, 120 or 240. `loop_file` is the full path of a file that's there, or the path it has already, even while that can't be read (`null` or `""` ends the loop check); `loop_minutes` is 15 to 1,440 minutes of working hours (60 at first). |
 | `DELETE /api/agents/{key}/always-on` | You | Takes it off always-on, and stops a wake under way |
 | `PUT /api/curator/bubbles` `{ bubbles: [{ agent_key, text }] }` | Atlas (token) | Writes bubbles, at most 140 characters each. Keys that aren't always-on come back in `unknown_agent_keys`. |
 | `GET /api/always-on/wakes/{id}` | Both | A wake: `{ id, send, status, agent, agent_key, session_id, reason, message, created_at }`. Send the message only while `send` is `true`. |
@@ -269,10 +286,13 @@ Marks, bubbles and wakes live in `hub.db`: a mark is one of your overrides (`age
 `GET /api/state` carries `alwaysOn`: `{ palette, quietChoices, watch: { from, until, now, on }, agents }`
 (`on` is false while Atlas's schedule is off).
 Each agent there has its `key`, `name`, `emoji`, `sessionId`, `state` (`working`, `idle`, `needs`,
-`stopped`, `no-session`, `archived`, `gone` or `unknown`), `bubble` (`{ text, at, by: "atlas" |
-"hub" }`), its last `wake` (`{ at, outcome, how, reason }`) and, while stopped, `next` (`waking`,
+`stopped`, `no-session`, `archived`, `gone` or `unknown`), while stopped the `rule` that says so
+(`error`, `cutoff`, `loop` or `quiet`), its loop check as `loop` (`{ path, minutes, missing, lastAt,
+last: { startedAt, completedAt, outcome, exitCode, failed }, failedRun, stale, overdue, passesToday,
+failedToday }`, or `null`), `bubble` (`{ text, at, by: "atlas" | "hub" | "loop" }`), its last `wake`
+(`{ at, outcome, how, reason }`) and, while stopped, `next` (`waking`,
 `soon`, `due`, `retry`, `later`, `stuck`, `off` or `waiting`). The curator context lists them for Atlas
-under `always_on`, each with what it did today and `bubble_due`.
+under `always_on`, each with what it did today, its loop and `bubble_due`.
 
 ## Today: priorities, Atlas, nudges, diary
 
@@ -738,8 +758,13 @@ Returns a compact snapshot for an LLM. Fields are snake_case, and timestamps are
     "state": "working" | "idle" | "needs" | "stopped" | "no-session" | "archived" | "gone" | "unknown",
     "last_activity_at": "…" | null,
     "today": { "now_line": "…" | null, "todo": { "done": 3, "total": 5, "current": "…" } | null, "intents": ["…"], "results": ["…"] },
+    "loop": {                               // with the loop check (0.13.1): its loop outside the chat, else null
+      "missing": false, "last_activity_at": "…" | null,
+      "last_pass": { "started_at": "…", "completed_at": "…", "outcome": "completed" } | null,
+      "passes_today": 12, "failed_today": 0, "failing_in_a_row": 0
+    } | null,
     "bubble": { "text": "…", "at": "…" } | null,
-    "bubble_due": true                      // it did something today since its bubble: write a new one (PUT /api/curator/bubbles)
+    "bubble_due": true                      // it (or its loop) did something today since its bubble: write a new one (PUT /api/curator/bubbles)
   }],
   "allowed": {
     "icons": ["briefcase", "chart", "megaphone", "building", "people", "scale", "code", "bug", "sparkle", "robot", "book",
@@ -1255,7 +1280,8 @@ The `response` shape depends on `kind`:
   saved with your mark, with your message or the hub's fixed text, so nothing an agent can write
   (the curator's overlay) redirects it or adds to it. Atlas sends it queued, never as an interrupt,
   at most 3 times a day per agent and only in working hours, and says in its chat what it sent; the
-  bell records whether it woke.
+  bell records whether it woke. A loop check reads only the file you named in your signed-in browser
+  (the agent token can't set or change it) and its folder's file times.
 - **Your day stays here:** priorities, diaries, reviews and nudges live in `hub.db`. Notifications
   link to the dashboard without a credential, or to Atlas's session in the Copilot app.
 - **Read-only app data:** the hub opens the app's `data.db` and session logs read-only, and never
@@ -1272,7 +1298,7 @@ The `response` shape depends on `kind`:
 ## Develop
 
 ```powershell
-npm test        # reducer, model, prompts and scopes, Project cards, Needs you and To review (one count, read rules, answered live), auth (sign-in links, the agent token's scope, rotation, Origin/Host checks), outbox, liveness, flags, answers, review, the hub log, curator API, planner (the day's stages, the hub's fallback plan, the Backlog, D7, closing at night, meetings left out, schema backups, Looks done, the week's shipped PRs, Monday's note, the wrap-up), Atlas, asks and routine runs, PR state, todo steps, always-on agents (marks, bubbles, wakes and their outcomes), the release gate and rewrite
+npm test        # reducer, model, prompts and scopes, Project cards, Needs you and To review (one count, read rules, answered live), auth (sign-in links, the agent token's scope, rotation, Origin/Host checks), outbox, liveness, flags, answers, review, the hub log, curator API, planner (the day's stages, the hub's fallback plan, the Backlog, D7, closing at night, meetings left out, schema backups, Looks done, the week's shipped PRs, Monday's note, the wrap-up), Atlas, asks and routine runs, PR state, todo steps, always-on agents (marks, when one counts as stopped, the loop check, bubbles, wakes and their outcomes), the release gate and rewrite
 npm run check:ui  # the look and the keyboard, in a headless Edge (skipped without Edge; not part of npm test)
 ```
 
@@ -1376,11 +1402,10 @@ and `hub.db` read-only, to know what not to publish.
   them, for example one that uses a credential. **Check Atlas** tells you whether its calls to the
   hub go through.
 - **The weekly effort covers about 7 days.** Tokens and task activity for older weeks are sparse.
-- **Always-on watches the agent's session, not its loop.** The hub sees whether an always-on
-  agent's session is open in the Copilot app (and, if you choose, whether it has had turns). A loop
-  that runs outside it, such as a scheduled task that starts headless passes, isn't watched: if
-  that stops while the session stays open, the hub doesn't notice. A wake asks the agent to start
-  its loop again, which only helps when the agent knows how.
+- **The loop check sees a file, not the loop.** The hub knows an always-on agent's outside loop
+  runs only from the file you named and its folder. A loop that keeps writing there while it does
+  nothing useful looks fine, and one that writes no file can't be checked: only its chat is
+  watched. A wake asks the agent to start its loop again, which only helps when the agent knows how.
 - **Notifications are Windows only.** Elsewhere, nudges show in the bell.
 
 ## License

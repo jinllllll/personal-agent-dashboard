@@ -40,6 +40,10 @@ export function newSessionState(id) {
     lastEventAt: null,
     startedAt: null,
     shutdownAt: null,
+    // A top-level turn is under way (from its start until it ends, goes idle, completes, aborts or fails), and when one
+    // was cut off: the session shut down with its turn still open (the app restarting, say). A new turn clears it.
+    turnOpen: false,
+    cutOffAt: null,
     prompts: newPromptRecord(),
     // Messages other sessions sent here, newest last: [{ from: sessionId, at, text }].
     fromAgents: [],
@@ -407,6 +411,13 @@ export function applyEvent(s, ev) {
       break;
     case "session.resume":
       s.shutdownAt = null;
+      // A new runtime with a turn still open: the old one went away mid-turn (a crash, say). If the app carries on by
+      // itself, its next message clears this.
+      if (s.turnOpen) {
+        s.cutOffAt = ts;
+        s.turnOpen = false;
+        if (s.status === "working") setStatus("idle");
+      }
       applyContext(s, d.context);
       if (s.status === "offline") setStatus("idle");
       break;
@@ -456,6 +467,7 @@ export function applyEvent(s, ev) {
       if (!d.isAutopilotContinuation) bumpDay(s.runsByDay, dayKey(ts), "runs");
       s.error = null;
       s.shutdownAt = null;
+      s.cutOffAt = null;
       setStatus("working");
       break;
     case "assistant.turn_start":
@@ -464,6 +476,8 @@ export function applyEvent(s, ev) {
         break;
       }
       s.turns += 1;
+      s.turnOpen = true;
+      s.cutOffAt = null;
       if (typeof d.model === "string") s.model = d.model;
       if (s.status !== "working") {
         woke();
@@ -571,6 +585,7 @@ export function applyEvent(s, ev) {
       break;
     }
     case "assistant.turn_end":
+      if (root) s.turnOpen = false;
       break;
     case "assistant.usage":
       s.tokens.input += num(d.inputTokens);
@@ -589,10 +604,12 @@ export function applyEvent(s, ev) {
       }
       s.pending = {};
       s.subagents = {};
+      s.turnOpen = false;
       if (s.lastTool) s.lastTool.running = false;
       if (s.status === "working") setStatus("idle");
       break;
     case "session.autopilot_stopped":
+      s.turnOpen = false;
       if (s.status === "working") setStatus("idle");
       else changed = false;
       break;
@@ -608,13 +625,16 @@ export function applyEvent(s, ev) {
         at: ts,
       };
       if (d.success !== false) setStatus("done");
+      s.turnOpen = false;
       break;
     case "session.error":
       s.error = { message: cut(oneLine(d.message), 400), type: d.errorType ?? null, at: ts };
+      s.turnOpen = false;
       setStatus("error");
       break;
     case "abort":
       s.pending = {};
+      s.turnOpen = false;
       if (s.lastTool) s.lastTool.running = false;
       if (s.status === "working") setStatus("idle");
       break;
@@ -670,6 +690,9 @@ export function applyEvent(s, ev) {
       s.subagents = {};
       if (s.lastTool) s.lastTool.running = false;
       s.shutdownAt = ts;
+      // Shut down with its turn still open: cut off (the app restarting or closing), not a turn that ended.
+      if (s.turnOpen) s.cutOffAt = ts;
+      s.turnOpen = false;
       setStatus("offline");
       break;
     default:

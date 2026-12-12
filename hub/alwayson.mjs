@@ -4,7 +4,7 @@
 // The rules live here; the hub (server.mjs) keeps the marks, bubbles and wakes and does the sending.
 import { cut } from "./reducer.mjs";
 import { plain, ms } from "./model.mjs";
-import { localDate, timeOn, isWeekend, inQuietHours } from "./planner.mjs";
+import { localDate, timeOn, isWeekend, inQuietHours, addDays, QUIET_FROM, QUIET_UNTIL } from "./planner.mjs";
 
 /** The emoji an always-on agent can have: cute animals and people. A new one gets the first that's free. */
 export const ALWAYS_ON_EMOJI = Object.freeze([
@@ -24,8 +24,8 @@ export function pickEmoji(taken = []) {
   return (ALWAYS_ON_EMOJI.find((e) => !used.has(e.emoji)) || ALWAYS_ON_EMOJI[used.size % ALWAYS_ON_EMOJI.length]).emoji;
 }
 
-// The quiet rule's choices, in minutes: also wake an always-on agent that's open in Copilot but has had no turn for
-// that long. Off by default: an agent whose loop runs elsewhere (a scheduled task, say) is often quiet in its chat.
+// The quiet rule's choices, in minutes: also wake an always-on agent that has had no turn for that long. Off by
+// default: an agent whose loop runs elsewhere (a scheduled task, say) is often quiet in its chat.
 export const QUIET_CHOICES = Object.freeze([30, 60, 120, 240]);
 // Stopped for this long before Atlas wakes it, so an app restart or a short gap doesn't count.
 export const STOP_GRACE_MS = 5 * 60_000;
@@ -58,24 +58,125 @@ export function inWatchHours(now, s) {
 }
 
 /**
- * Where an always-on agent stands. Its session has to be open in the Copilot app: one that isn't runs nothing until
- * something messages it. With a quiet rule, an open session that has had no turn for that long counts as stopped too,
- * and so does one whose last turn failed. A session that waits on the user, or that can't be woken, never does.
+ * The minutes of watch hours (inWatchHours) from one time to another, counted back from `to` and stopping once they
+ * reach `cap`. The loop check's clock: a PC that slept through the night or the weekend didn't stop the loop.
+ */
+export function watchMinutes(from, to, s, cap = Infinity) {
+  if (!(to > from)) return 0;
+  const first = localDate(from);
+  let day = localDate(to);
+  let total = 0;
+  for (let i = 0; i < 400 && total < cap; i++) {
+    if (!isWeekend(day)) {
+      const start = Math.max(from, timeOn(day, s.work_from), timeOn(day, QUIET_UNTIL));
+      const end = Math.min(to, timeOn(day, s.work_until), timeOn(day, QUIET_FROM));
+      if (end > start) total += (end - start) / 60_000;
+    }
+    if (day <= first) break;
+    day = addDays(day, -1);
+  }
+  return total;
+}
+
+/**
+ * Where an always-on agent stands. Stopped means its last turn failed, or its turn was cut off mid-way (the app
+ * restarting or crashing), or one of your rules for it holds: its loop stopped (the loop check), or it had no turn
+ * for that long (the quiet rule). A session the app closed after its turn ended is idle, not stopped: the app closes
+ * idle sessions by itself. A session that waits on you, or can't be woken, never counts.
+ * @param {object|null} loop  the loop check's state (loopHealth), when you set one
  * @returns {{ state: string, wakeable: boolean, reason?: string, why?: string, rule?: string }}
  *   state: working, idle, needs, stopped, no-session, archived or gone
  */
-export function agentState({ sessionId, view = null, appSession = null, known = true, quietMinutes = null, now = Date.now() }) {
+export function agentState({ sessionId, view = null, appSession = null, known = true, quietMinutes = null, loop = null, now = Date.now() }) {
   if (!sessionId) return { state: "no-session", wakeable: false, why: "It has no session of its own to wake." };
   if (appSession?.archived) return { state: "archived", wakeable: false, why: "Its session is archived in the Copilot app." };
   if (!known && !view) return { state: "gone", wakeable: false, why: "The hub can't find its session." };
   if (view?.state === "needs_input") return { state: "needs", wakeable: false, why: "It waits on you." };
-  if (!view?.live) return { state: "stopped", wakeable: true, rule: "open", reason: "it wasn't open in the Copilot app" };
-  if (view.state === "working") return { state: "working", wakeable: true };
-  if (view.state === "error") return { state: "stopped", wakeable: true, rule: "error", reason: "its last turn failed" };
-  if (quietMinutes && now - ms(view.lastEventAt) >= quietMinutes * 60_000) {
+  if (view?.state === "working") return { state: "working", wakeable: true };
+  if (view?.error || view?.state === "error") return { state: "stopped", wakeable: true, rule: "error", reason: "its last turn failed" };
+  if (view?.cutOffAt) return { state: "stopped", wakeable: true, rule: "cutoff", reason: "its turn was cut off (the app restarted or crashed)" };
+  if (loop?.stale) return { state: "stopped", wakeable: true, rule: "loop", loopWhy: "stale", reason: `its loop hasn't run for ${minutesText(loop.minutes)} of working hours` };
+  if (loop?.failing) return { state: "stopped", wakeable: true, rule: "loop", loopWhy: "failing", reason: `its last ${loop.failedRun} loop passes failed` };
+  if (quietMinutes && now - ms(view?.lastEventAt) >= quietMinutes * 60_000) {
     return { state: "stopped", wakeable: true, rule: "quiet", reason: `it had no turn for ${minutesText(quietMinutes)}` };
   }
   return { state: "idle", wakeable: true };
+}
+
+// ---------- the loop check ----------
+// An agent whose real work runs outside its chat (a scheduled task that starts headless passes, say) can name a file
+// that loop writes on every pass. Any change in that file's folder is a sign of life (a pass's own log, while it
+// runs), so a long pass isn't taken for a stop. JSON lines with an outcome tell how each pass went.
+
+export const LOOP_MINUTES = 60;
+export const LOOP_FAILS = 3;
+// Outcomes that mean a pass failed, such as "failed", "error: …" or "timed out". One that was skipped (another pass
+// held the lock) didn't fail, and isn't a pass at all.
+const FAILED_PASS = /^(?:fail(?:ed|ure|s)?|error(?:ed|s)?|timeout|timed[ _-]?out|crash(?:ed)?|abort(?:ed)?)\b/i;
+const SKIPPED_PASS = /^skip/i;
+const isoOf = (v) => (typeof v === "string" && Number.isFinite(Date.parse(v)) ? new Date(Date.parse(v)).toISOString() : null);
+
+/**
+ * The passes a loop's file records, from its last lines: JSON lines with an outcome or an exit code, oldest first.
+ * Whether a pass was skipped or failed is judged on its whole outcome; only a short outcome word is kept.
+ */
+export function loopPasses(text) {
+  const out = [];
+  for (const line of String(text ?? "").split(/\r?\n/)) {
+    const t = line.trim();
+    if (!t.startsWith("{")) continue;
+    let r;
+    try {
+      r = JSON.parse(t);
+    } catch {
+      continue;
+    }
+    if (!r || typeof r !== "object") continue;
+    const raw = typeof r.outcome === "string" ? r.outcome : typeof r.status === "string" ? r.status : null;
+    const word = raw?.trim() || null;
+    const exitCode = Number.isInteger(r.exitCode) ? r.exitCode : null;
+    if (!word && exitCode === null) continue;
+    const skipped = !!word && SKIPPED_PASS.test(word);
+    out.push({
+      startedAt: isoOf(r.startedUtc ?? r.startedAt ?? r.started_at),
+      completedAt: isoOf(r.completedUtc ?? r.completedAt ?? r.completed_at),
+      // Only a short word, never free text, reaches the dashboard.
+      outcome: word && /^[\w .:-]{1,40}$/.test(word) ? word : null,
+      exitCode,
+      skipped,
+      failed: !skipped && ((!!word && FAILED_PASS.test(word)) || (exitCode !== null && exitCode !== 0)),
+    });
+  }
+  return out;
+}
+
+// A pass that was skipped (another one held the lock) isn't a pass: it neither failed nor ends a run of failures.
+const skippedPass = (p) => !!p.skipped;
+const failedPass = (p) => !!p.failed;
+
+/**
+ * How a loop is doing: when it last showed life, its last pass, how many passes in a row failed, and whether it's
+ * stale (no sign of life for `minutes` of watch hours: given the hub's settings as `hours`, else of any hours), overdue
+ * (none for `minutes` on the clock, which outside watch hours isn't a stop) or failing (the last LOOP_FAILS passes
+ * failed).
+ */
+export function loopHealth({ passes = [], signAt = 0, minutes = LOOP_MINUTES, hours = null, now = Date.now() }) {
+  const real = passes.filter((p) => !skippedPass(p));
+  let failedRun = 0;
+  for (let i = real.length - 1; i >= 0 && failedPass(real[i]); i--) failedRun += 1;
+  const today = localDate(now);
+  const todays = real.filter((p) => p.startedAt && localDate(ms(p.startedAt)) === today);
+  return {
+    minutes,
+    signAt,
+    last: real.at(-1) || null,
+    failedRun,
+    failing: failedRun >= LOOP_FAILS,
+    stale: hours ? watchMinutes(signAt, now, hours, minutes) >= minutes : now - signAt >= minutes * 60_000,
+    overdue: now - signAt >= minutes * 60_000,
+    passesToday: todays.length,
+    failedToday: todays.filter(failedPass).length,
+  };
 }
 
 /**
@@ -108,22 +209,29 @@ export function defaultWakeMessage({ description = null, reason }) {
 }
 
 /**
- * How a wake went, once it's settled: "woke" when the agent came up again (its session open, or Atlas's message
- * arrived in it; with the quiet or error rule, anything it did after the wake), else "missed" with why. null while
- * it's still under way. An agent that came back before Atlas started on the job came back by itself ("itself"):
- * Atlas then sends nothing.
+ * How a wake went, once it's settled: "woke" when the agent came up again (Atlas's message arrived in it, it took a
+ * turn after the wake, or, for the loop check, its loop came back: a stale loop showed life again, or a failing one
+ * finished a pass after the wake without failing), else "missed" with why. null while it's still under
+ * way. An agent that came back before Atlas started on the job came back by itself ("itself"): Atlas then sends
+ * nothing.
  * @param {object} w          the wake record
  * @param {object} p
  * @param {boolean} p.live    the agent's session is open now
  * @param {string|null} p.lastEventAt  its latest event
  * @param {{from, at}[]} p.received    messages its session got from other sessions (reducer fromAgents)
  * @param {object|null} p.job the wake job's outbox message to Atlas (delivered once Atlas's turn on it started)
+ * @param {object|null} p.loop the loop check's state now (loopHealth), when it has one
  */
-export function wakeOutcome(w, { live = false, lastEventAt = null, received = [], job = null, now = Date.now(), atlas = "Atlas" }) {
+export function wakeOutcome(w, { live = false, lastEventAt = null, received = [], job = null, loop = null, now = Date.now(), atlas = "Atlas" }) {
   if (w.outcome) return null;
   const got = received.some((f) => f.from === w.atlasId && ms(f.at) >= w.createdAt - 60_000);
   if (got) return { outcome: "woke", how: "message" };
-  const up = w.rule === "open" ? live : live && ms(lastEventAt) > w.createdAt;
+  // A failing loop's folder stays busy, so only a good pass that ended after the wake says it's back.
+  const loopBack = w.rule === "loop" && !!loop && !loop.missing && (w.loopWhy === "failing"
+    ? loop.failedRun === 0 && ms(loop.last?.completedAt || loop.last?.startedAt) > w.createdAt
+    : loop.signAt > w.createdAt);
+  // Wakes from 0.13.0 counted a session that opened again; since 0.13.1 it takes a turn (or its loop comes back).
+  const up = w.rule === "open" ? live : (live && ms(lastEventAt) > w.createdAt) || loopBack;
   if (up) return { outcome: "woke", how: w.reportedAt || w.deliveredAt || job?.status === "delivered" ? "atlas" : "itself" };
   if (w.sent === false) return { outcome: "missed", reason: `${atlas} couldn't send it${w.report ? `: ${w.report}` : ""}` };
   if (job && ["expired", "failed", "cancelled"].includes(job.status)) {
@@ -140,19 +248,22 @@ export function wakeOutcome(w, { live = false, lastEventAt = null, received = []
 }
 
 /**
- * The bubble: Atlas's line when it wrote one today, else the agent's own latest line today (a result, or what it set
- * out to do; what it's working on while it works), else none.
+ * The bubble: Atlas's line when it wrote one today, else the agent's own latest line today (what it waits on you
+ * for, what it's working on, or its latest result or intent), else how its loop's last pass today went, else none.
  * @param {{text, at}|null} latest  the agent's latest result or intent today (the hub finds it in its sessions)
- * @returns {{ text: string, at: string, by: "atlas"|"hub" }|null}
+ * @param {object|null} loop        the loop check's state (loopHealth), when you set one
+ * @returns {{ text: string, at: string, by: "atlas"|"hub"|"loop" }|null}
  */
-export function bubbleFor({ bubble = null, agent = null, latest = null, now = Date.now() }) {
+export function bubbleFor({ bubble = null, agent = null, latest = null, loop = null, now = Date.now() }) {
   const today = localDate(now);
   if (bubble?.text && localDate(bubble.at) === today) return { text: bubble.text, at: new Date(bubble.at).toISOString(), by: "atlas" };
-  if (!agent?.lastEventAt || localDate(ms(agent.lastEventAt)) !== today) return null;
+  const pass = loop?.last?.startedAt && localDate(ms(loop.last.startedAt)) === today ? loop.last : null;
+  const fromLoop = pass ? { text: `Its last loop pass${pass.outcome ? `: ${pass.outcome}` : ""}.`, at: pass.startedAt, by: "loop" } : null;
+  if (!agent?.lastEventAt || localDate(ms(agent.lastEventAt)) !== today) return fromLoop;
   const working = agent.status === "working" ? agent.workLine || agent.nowLine : null;
   const waiting = agent.status === "needs" ? agent.nowLine : null;
   const text = waiting || working || latest?.text || null;
-  if (!text) return null;
+  if (!text) return fromLoop;
   return { text: cut(plain(text), BUBBLE_MAX), at: !working && !waiting && latest?.at ? latest.at : agent.lastEventAt, by: "hub" };
 }
 

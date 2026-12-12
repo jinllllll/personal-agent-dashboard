@@ -80,7 +80,8 @@ export function plain(text) {
     .replace(/<\/?(?:br|p|div|span|details|summary|b|i|em|strong|sub|sup)\b[^>]*>/gi, " ")
     .replace(/\[([^\]]+)\]\((?:[^)]+)\)/g, "$1")
     .replace(/\*\*|__|`|~~/g, "")
-    .replace(/^#+\s*/gm, "")
+    // A heading's marks only: "#5352" (a PR or issue number) isn't a heading.
+    .replace(/^#{1,6}(?:[ \t]+|$)/gm, "")
     .replace(/\s+/g, " ")
     .trim();
 }

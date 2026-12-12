@@ -75,11 +75,22 @@ async function fixtureHub(home) {
     ev("session.task_complete", { summary: "Cleaned up the potoroo folder.", success: true }, -290), ev("user.message", { content: "Thanks" }, -200),
     ev("assistant.turn_start", {}, -199), ev("assistant.message", { content: "You're welcome." }, -199), ev("assistant.turn_end", {}, -199), ev("session.idle", {}, -199),
   ]);
-  // An always-on desk whose session isn't open any more.
+  // An always-on desk whose chat the app closed after its turn: its real work is a loop that writes a file per pass.
   await session(SID(10), "Kiwi review desk", [
     ev("user.message", { content: "Watch the kiwi channel for reviews" }, -90), ev("assistant.turn_start", {}, -89),
     ev("session.task_complete", { summary: "Reviewed two kiwi pull requests and posted notes.", success: true }, -80),
+    ev("assistant.turn_end", {}, -80), ev("session.shutdown", {}, -70),
   ]);
+  // An always-on agent whose last turn failed.
+  await session(SID(11), "Emu nightly build", [
+    ev("user.message", { content: "Run the emu nightly build" }, -30), ev("assistant.turn_start", {}, -29),
+    ev("session.error", { message: "The model call failed" }, -25),
+  ]);
+  const kiwiRuns = path.join(home, "kiwi-runs", "runs.jsonl");
+  fs.mkdirSync(path.dirname(kiwiRuns), { recursive: true });
+  fs.writeFileSync(kiwiRuns, [-65, -45, -25, -5].map((min) => JSON.stringify({ runId: `k${-min}`, startedUtc: at(min), completedUtc: at(min + 4), outcome: "completed", exitCode: 0 })).join("\n") + "\n");
+  // Its last pass ended a minute ago: the file and its folder say so.
+  for (const p of [kiwiRuns, path.dirname(kiwiRuns)]) fs.utimesSync(p, new Date(at(-1)), new Date(at(-1)));
   // Agents with long names, so the cards have to wrap them.
   await call("PUT", "/api/curator/overlay", {
     agents: [
@@ -88,16 +99,16 @@ async function fixtureHub(home) {
       { key: "fx-quokka", name: "Quokka index and search maintenance agent", icon: "search", color: "green", session_ids: [SID(4), SID(6), SID(9)], target_session_id: SID(4) },
       { key: "fx-bilby", name: "Bilby reporter", icon: "chart", color: "orange", session_ids: [SID(5), SID(7), SID(8)], target_session_id: SID(5) },
       { key: "fx-kiwi", name: "Kiwi review desk", icon: "search", color: "teal", session_ids: [SID(10)], target_session_id: SID(10) },
+      { key: "fx-emu", name: "Emu nightly build", icon: "rocket", color: "orange", session_ids: [SID(11)], target_session_id: SID(11) },
     ],
   });
   for (const text of ["Review the wombat exporter PR", "Prepare the numbat beta notes", "Reply to the bilby report"]) await call("POST", "/api/planner/priorities", { text });
-  // Always on (0.13): one working with Atlas's bubble, one waiting on you, and one whose session isn't open. Marks are the
-  // user's (a signed-in browser's), so the fixture sets them in the store.
-  [["fx-wombat", "🦉", SID(2)], ["fx-numbat", "🦊", SID(1)], ["fx-kiwi", "🐨", SID(10)]].forEach(([key, emoji, sid], i) => {
-    hub.store.setOverride(`agent:${key}`, { alwaysOn: { at: at(-120 + i), emoji, message: null, quietMinutes: null, sessionId: sid, name: key } });
+  // Always on (0.13): one working with Atlas's bubble, one waiting on you, one idle with its loop running and one whose
+  // last turn failed. Marks are the user's (a signed-in browser's), so the fixture sets them in the store.
+  [["fx-wombat", "🦉", SID(2)], ["fx-numbat", "🦊", SID(1)], ["fx-kiwi", "🐨", SID(10), { path: kiwiRuns, minutes: 60 }], ["fx-emu", "🐧", SID(11)]].forEach(([key, emoji, sid, loop], i) => {
+    hub.store.setOverride(`agent:${key}`, { alwaysOn: { at: at(-120 + i), emoji, message: null, quietMinutes: null, loop: loop || null, sessionId: sid, name: key } });
   });
   await call("PUT", "/api/curator/bubbles", { bubbles: [{ agent_key: "fx-wombat", text: "I'm adding tests to the wombat exporter, then I open the PR." }] });
-  hub.store.markSidecarLost(SID(10), 0);
   await fetch(`${hub.url}/api/curator/context`, { headers: { Authorization: `Bearer ${hub.token}` } });
   hub.tickAlwaysOn();
   return hub;
