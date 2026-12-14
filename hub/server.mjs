@@ -15,7 +15,7 @@ import { Planner, PlannerError, CANT_REASONS, MAX_PLAN_ITEMS, MAX_PICKS, MAX_MAR
 import {
   ALWAYS_ON_EMOJI, QUIET_CHOICES, MESSAGE_MAX, BUBBLE_MAX, MAX_ALWAYS_ON, MAX_WAKES_PER_DAY, STOP_GRACE_MS, RETRY_MS, LOOP_MINUTES,
   isAlwaysOnEmoji, emojiName, pickEmoji, inWatchHours, agentState, wakeBlock, defaultWakeMessage, wakeOutcome, bubbleFor, bubbleDue,
-  loopPasses, loopHealth,
+  loopPasses, loopHealth, scheduleLabel, wakeCovers,
 } from "./alwayson.mjs";
 import { homeView } from "./home.mjs";
 import { rotateLog, startupLines, tidyLogs } from "./hublog.mjs";
@@ -614,6 +614,8 @@ export async function startHub(options = {}) {
    */
   const aoSession = (m) => m.sessionId || null;
   const aoOpenSession = (m, agent) => m.sessionId || agent?.targetSessionId || null;
+  /** When a wake last woke an always-on agent (its createdAt), or 0. */
+  const wokeAt = (key) => Number((store.getSetting("always_on_woke") || {})[key]) || 0;
 
   // The loop check reads the file you named, read-only, at most every 10 seconds: its folder's newest change (the sign
   // of life) and the last 32 KB of it (its passes, as JSON lines). Only times, a short outcome word and an exit code
@@ -676,6 +678,11 @@ export async function startHub(options = {}) {
       appSession: sessionId ? app.sessions.get(sessionId) ?? null : null,
       known: !!sessionId && (store.sessions.has(sessionId) || app.sessions.has(sessionId)),
       quietMinutes: m.quietMinutes ?? null,
+      // Its own schedules count unless you turned that off (paused ones never do), and not for what a wake already
+      // woke it for.
+      schedules: agent?.schedules || [],
+      scheduleCheck: m.scheduleCheck !== false,
+      scheduleSince: wokeAt(m.key),
       loop: aoLoop(m, now),
       now,
     });
@@ -702,12 +709,18 @@ export async function startHub(options = {}) {
     log(`[agent-hub] always-on ${w.key}: wake ${w.id.slice(0, 8)} ${w.outcome}${w.how ? ` (${w.how})` : ""}`);
   }
 
-  /** Settles the wakes under way: woke, or didn't (with why). Returns the ones it settled. */
+  /** Settles the wakes under way: woke, or didn't (with why), or called off. Returns the ones it settled. */
   function settleWakes(now) {
     const list = wakeList();
     const settled = [];
     let changed = false;
     const marks = new Map(alwaysOnMarks().map((m) => [m.key, m]));
+    let model = null;
+    // The schedule a schedule wake named, as the model lists it now (paused ones too); null when this read hasn't it.
+    const scheduleOf = (w) => {
+      model ??= current().model;
+      return (model.schedule || []).find((s) => s.id === w.scheduleId) ?? null;
+    };
     for (const w of list) {
       if (w.outcome) continue;
       const job = w.messageId ? store.getMessage(w.messageId) : null;
@@ -723,6 +736,7 @@ export async function startHub(options = {}) {
         received: rec?.state?.fromAgents || [],
         job,
         loop: loop && !loop.missing ? loop : null,
+        schedule: w.rule === "schedule" ? scheduleOf(w) : null,
         now,
         atlas: orchestratorName(),
       });
@@ -731,7 +745,21 @@ export async function startHub(options = {}) {
       settled.push(w);
     }
     if (settled.length || changed) saveWakes(list);
-    for (const w of settled) announceWake(w, list);
+    // When a wake last reached each agent, kept apart from the wakes (which go after a week): what its schedules did
+    // before then was its to see to. A wake that went out to nobody (it came back by itself first) covers nothing.
+    const woke = settled.filter(wakeCovers);
+    if (woke.length) {
+      const at = { ...(store.getSetting("always_on_woke") || {}) };
+      for (const w of woke) at[w.key] = Math.max(Number(at[w.key]) || 0, w.createdAt);
+      store.setSetting("always_on_woke", at);
+    }
+    // A wake called off (you paused its schedule) puts nothing in the bell, and Atlas doesn't get its job if it hadn't.
+    for (const w of settled) {
+      if (w.outcome === "cancelled") {
+        if (w.messageId) store.cancel(w.messageId);
+        log(`[agent-hub] always-on ${w.key}: wake ${w.id.slice(0, 8)} called off (${w.missReason})`);
+      } else announceWake(w, list);
+    }
     return settled.map((w) => ({ id: w.id, key: w.key, outcome: w.outcome, how: w.how, reason: w.missReason }));
   }
 
@@ -747,6 +775,8 @@ export async function startHub(options = {}) {
       sessionId: aoSession(m),
       rule: st.rule,
       loopWhy: st.loopWhy ?? null,
+      scheduleWhy: st.scheduleWhy ?? null,
+      scheduleId: st.scheduleId ?? null,
       reason: st.reason,
       message: m.message || defaultWakeMessage({ description: agent?.overrides?.description ?? null, reason: st.reason }),
       createdAt: now,
@@ -778,7 +808,11 @@ export async function startHub(options = {}) {
     const list = wakeList();
     const open = list.filter((w) => w.key === key && !w.outcome);
     if (!open.length) return;
-    for (const w of open) Object.assign(w, { outcome: "cancelled", outcomeAt: clock() });
+    for (const w of open) {
+      Object.assign(w, { outcome: "cancelled", outcomeAt: clock() });
+      // Atlas doesn't get the job if it hadn't yet.
+      if (w.messageId) store.cancel(w.messageId);
+    }
     saveWakes(list);
   }
 
@@ -894,6 +928,14 @@ export async function startHub(options = {}) {
         rule: st.rule ?? null,
         why: st.why ?? null,
         reason: st.reason ?? null,
+        // The schedule rule: whether it's on, and its own schedules (paused ones aren't its schedules any more).
+        scheduleCheck: m.scheduleCheck !== false,
+        scheduleWhy: st.scheduleWhy ?? null,
+        scheduleId: st.scheduleId ?? null,
+        schedules: (agent?.schedules || []).filter((s) => !s.paused).map((s) => ({
+          id: s.id, name: scheduleLabel(s), text: s.text, nextRunAt: s.nextRunAt, lastRunAt: s.lastRunAt, overdue: !!s.overdue,
+          failing: !!s.failing, blocked: s.blocked ?? null, latestRun: s.latestRun ? { status: s.latestRun.status, at: s.latestRun.at, completedAt: s.latestRun.completedAt ?? null } : null,
+        })),
         stoppedSince: st.state === "stopped" && since ? new Date(since).toISOString() : null,
         lastActivityAt: agent?.lastEventAt ?? null,
         // The loop check: its file, when it last showed life, its last pass, and how many in a row failed.
@@ -2624,6 +2666,11 @@ export async function startHub(options = {}) {
           delete bubbles[key];
           store.setSetting("always_on_bubbles", bubbles);
         }
+        const woke = { ...(store.getSetting("always_on_woke") || {}) };
+        if (key in woke) {
+          delete woke[key];
+          store.setSetting("always_on_woke", woke);
+        }
         touchModel();
         log(`[agent-hub] always-on off: ${key}`);
         return sendJson(res, 200, { ok: true, key });
@@ -2643,6 +2690,12 @@ export async function startHub(options = {}) {
       if ("quiet_minutes" in body) {
         if (body.quiet_minutes !== null && !QUIET_CHOICES.includes(body.quiet_minutes)) fail(`quiet_minutes must be null or one of ${QUIET_CHOICES.join(", ")}`);
         quietMinutes = body.quiet_minutes;
+      }
+      // The schedule rule is on unless you turn it off.
+      let scheduleCheck = prev?.scheduleCheck !== false;
+      if ("schedule_check" in body) {
+        if (typeof body.schedule_check !== "boolean") fail("schedule_check must be true or false");
+        scheduleCheck = body.schedule_check;
       }
       // The loop check (0.13.1): a file its loop writes on every pass, and how long without a sign of life is a stop.
       let loop = prev?.loop ?? null;
@@ -2676,6 +2729,7 @@ export async function startHub(options = {}) {
         emoji,
         message,
         quietMinutes,
+        scheduleCheck,
         loop,
         // The session it's watched and woken in is the one it had when you marked it; take it off and mark it again
         // to follow a new one.

@@ -1155,8 +1155,10 @@
   };
   // How it stopped, in the pill: its last turn failed, the app cut its turn off, it went quiet, or its loop stopped.
   const AO_STOP = { error: ["red", "Failed"], cutoff: ["yellow", "Cut off"], quiet: ["yellow", "Quiet"], loop: ["yellow", "Loop stopped"] };
+  // Or its own schedule: overdue, or its last run failed.
+  const aoStopWord = (x) => (x.rule === "schedule" ? (x.scheduleWhy === "failed" ? ["red", "Run failed"] : ["yellow", "Schedule late"]) : AO_STOP[x.rule]);
   function aoWord(x) {
-    if (x.state === "stopped") return x.next?.state === "waking" ? ["blue", "Waking"] : AO_STOP[x.rule] || AO_STATE.stopped;
+    if (x.state === "stopped") return x.next?.state === "waking" ? ["blue", "Waking"] : aoStopWord(x) || AO_STATE.stopped;
     // An idle chat with a loop that runs: the loop is what's on. Grey once it's overdue outside working hours, which
     // isn't a stop (a PC asleep at night, say).
     if (x.state === "idle" && x.loop?.lastAt && !x.loop.missing) return [x.loop.overdue ? "grey" : "green", `Loop ran ${timeLabel(x.loop.lastAt)}`];
@@ -1191,11 +1193,21 @@
       case "loop":
         if (l?.failedRun >= 3 && !l.stale) return `Its last ${l.failedRun} loop passes failed.`;
         return l?.lastAt ? `Its loop hasn't run since ${timeLabel(l.lastAt)}.` : "Its loop hasn't run.";
+      case "schedule": {
+        const s = (x.schedules || []).find((y) => y.id === x.scheduleId);
+        if (!s) return x.reason ? `${x.reason[0].toUpperCase()}${x.reason.slice(1)}.` : "Its schedule stopped.";
+        if (x.scheduleWhy === "failed") {
+          const ran = s.latestRun?.completedAt || s.latestRun?.at;
+          return `The last run of "${s.name}" failed${ran ? ` at ${timeLabel(ran)}` : ""}.`;
+        }
+        return `"${s.name}" didn't run${s.nextRunAt ? ` at ${timeLabel(s.nextRunAt)}` : ""} as scheduled.`;
+      }
       default: return "It stopped.";
     }
   }
-  // Under the bubble: why it stopped and what happens next, else how its last wake went (for a few hours), else how
-  // its loop's last pass went.
+  // Under the bubble: why it stopped and what happens next; else a red alert (its loop file can't be read, or a wake
+  // didn't wake it, for a few hours); else a schedule of its own that failed or is late (with a recent wake that woke
+  // it); else that wake; else how its loop's last pass went; else when its schedule runs next.
   function aoWakeLine(x) {
     const name = atlasName();
     if (x.state === "stopped") {
@@ -1203,20 +1215,32 @@
       return infoLine(`${aoStopText(x)} ${aoNextText(x)}`.trim(), { ic: stuck ? "alert" : "clock", tone: stuck || x.rule === "error" ? "red" : "yellow", cls: "aon-wake" });
     }
     const w = x.wake;
-    if (w?.outcome && Date.now() - ms(w.outcomeAt) < RECENT_WAKE_MS) {
-      if (w.outcome === "missed") return infoLine(`Didn't wake at ${clockOnly(w.outcomeAt)}: ${w.reason}.`, { ic: "alert", tone: "red", cls: "aon-wake" });
-      if (w.outcome === "woke") {
-        return infoLine(w.how === "itself" ? `Back by itself at ${clockOnly(w.outcomeAt)}.` : `${name} woke it at ${clockOnly(w.outcomeAt)}.`, { ic: "check", tone: "green", cls: "aon-wake" });
-      }
-    }
+    const recent = w?.outcome && Date.now() - ms(w.outcomeAt) < RECENT_WAKE_MS ? w : null;
+    const wokeText = recent?.outcome === "woke" ? (recent.how === "itself" ? `Back by itself at ${clockOnly(recent.outcomeAt)}.` : `${name} woke it at ${clockOnly(recent.outcomeAt)}.`) : "";
+    // Its own schedules, only while it's idle or working: otherwise its pill and `why` say what matters (no session to
+    // wake, the kill switch…). One whose last run failed or that's late (a stop a wake already covered, or with the
+    // schedule rule off) comes first: it stays so until its next run.
+    const active = x.state === "idle" || x.state === "working";
+    const own = active ? x.schedules || [] : [];
+    const bad = own.find((y) => y.failing) || own.find((y) => y.overdue && y.nextRunAt);
     const l = x.loop;
+    // Red first: a loop check that can't read its file, and a wake that didn't wake it, say something needs a look.
     if (l?.missing) return infoLine("Can't read its loop file. Check the path under Edit.", { ic: "alert", tone: "red", cls: "aon-wake" });
+    if (recent?.outcome === "missed") return infoLine(`Didn't wake at ${clockOnly(recent.outcomeAt)}: ${recent.reason}.`, { ic: "alert", tone: "red", cls: "aon-wake" });
+    if (bad) {
+      const ran = bad.latestRun?.completedAt || bad.latestRun?.at;
+      const text = bad.failing ? `"${bad.name}": its last run failed${ran ? ` at ${timeLabel(ran)}` : ""}.` : `"${bad.name}" was due at ${timeLabel(bad.nextRunAt)}.`;
+      return infoLine(`${text} ${wokeText}`.trim(), { ic: bad.failing ? "alert" : "clock", tone: "yellow", cls: "aon-wake" });
+    }
+    if (wokeText) return infoLine(wokeText, { ic: "check", tone: "green", cls: "aon-wake" });
     if (l?.last) {
       const failed = l.failedRun > 0;
       const when = l.last.startedAt ? ` at ${timeLabel(l.last.startedAt)}` : "";
       return infoLine(`Last loop pass${when}${l.last.outcome ? `: ${l.last.outcome}` : ""}.${failed ? ` ${plural(l.failedRun, "failed pass", "failed passes")} in a row.` : ""}`,
         { ic: failed ? "alert" : "repeat", tone: failed ? "red" : "green", cls: "aon-wake" });
     }
+    const s = own.filter((y) => y.nextRunAt).sort((a, b) => ms(a.nextRunAt) - ms(b.nextRunAt))[0];
+    if (s) return infoLine(`"${s.name}" runs next at ${timeLabel(s.nextRunAt)}.`, { ic: "repeat", tone: "green", cls: "aon-wake" });
     // "Needs you" is its pill already; the rest (no session, archived…) says why it can't be woken.
     return x.why && x.state !== "needs" ? infoLine(x.why, { ic: "help", tone: "grey", cls: "aon-wake" }) : null;
   }
@@ -1307,6 +1331,9 @@
       A.quietChoices.map((m) => h("option", { value: String(m), selected: x.quietMinutes === m }, `After ${minutesWord(m)} without a turn`)));
     const loopFile = h("input", { class: "input", value: x.loop?.path || "", placeholder: "Optional: the full path of a file its loop writes on every pass", spellcheck: "false" });
     const loopMinutes = h("input", { class: "input", type: "number", min: "15", max: "1440", step: "5", value: String(x.loop?.minutes || 60) });
+    // The schedule rule, for an agent with schedules of its own and a session to wake: on unless you turn it off.
+    const scheds = x.sessionId ? x.schedules || [] : [];
+    const watchSchedule = scheds.length ? h("input", { type: "checkbox", checked: x.scheduleCheck !== false }) : null;
     const message = h("textarea", { class: "input", rows: "4", value: x.message || "", placeholder: x.defaultMessage, maxlength: "1000" });
     const save = async (btn) => {
       const body = {
@@ -1316,6 +1343,7 @@
         loop_file: loopFile.value.trim() || null,
         loop_minutes: Number(loopMinutes.value) || null,
       };
+      if (watchSchedule) body.schedule_check = watchSchedule.checked;
       if (await act(btn, () => api("PUT", `/api/agents/${enc(x.key)}/always-on`, body), "Saved")) close();
     };
     const remove = async (btn) => {
@@ -1329,6 +1357,9 @@
         h("div", { class: "ffield" }, h("span", { class: "flabel" }, "Avatar"), grid),
         h("p", { class: "muted small" }, `${atlasName()} wakes it when it stops: its last turn failed, or the app cut its turn off (a restart or a crash). `
           + "A session the app closed after its turn ended is just idle."),
+        watchSchedule ? h("label", { class: "check" }, watchSchedule, h("span", {},
+          `Watch its ${scheds.length === 1 ? "schedule" : "schedules"} (${scheds.map((s) => `"${s.name}"`).join(", ")}): `
+          + `stopped when ${scheds.length === 1 ? "it's" : "one is"} overdue or its last run failed. A paused schedule never counts.`)) : null,
         h("label", { class: "ffield" }, h("span", { class: "flabel" }, "Also when it's quiet"), quiet),
         h("div", { class: "form two" },
           h("label", { class: "ffield" }, h("span", { class: "flabel" }, "Loop check: its loop's file"), loopFile),

@@ -2023,7 +2023,7 @@ test("the loop check: a file its loop writes on every pass; no sign of life in i
       const sent = (await hub.tickAlwaysOn()).sent;
       const wake = (await request(port, { path: `/api/always-on/wakes/${sent.id}`, headers: bearer })).json;
       assert.equal(wake.reason, "its loop hasn't run for an hour of working hours");
-      assert.match(wake.message, /If a loop or schedule of yours stopped, start it again\./);
+      assert.match(wake.message, /If a loop of yours stopped by itself, start it again, but never resume or recreate a schedule or loop the user paused or removed/);
       // The loop comes back before Atlas got to the job: back by itself, and Atlas sends nothing.
       fs.writeFileSync(path.join(loopDir, "r1157.jsonl"), "{}\n");
       touch(path.join(loopDir, "r1157.jsonl"), nov(24, 11, 57));
@@ -2064,6 +2064,90 @@ test("the loop check: a file its loop writes on every pass; no sign of life in i
       assert.equal((await put({ loop_file: null })).status, 200);
       assert.equal((await desk()).loop, null);
     }, { appDbPath: file, clock: () => clock.now, loopReadTtlMs: 0 });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the schedule rule: an agent's own schedule overdue, or its latest run failed, is a stop, on by default; a paused one never counts and calls its wake off", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-ao-sched-"));
+  const file = fakeAppDb(dir, {
+    sessions: [{ id: DESK, title: "Wombat PR desk", session_type: "project", updated_at: minutesAgo(30), is_running: 0 }],
+    projects: [DESK],
+    automations: [{ id: "sa-kiwi", session_id: DESK, prompt: "Check the PRs.", name: "Kiwi check every 20 min", interval: "minutes", every_minutes: 20,
+      next_run_at: minutesAgo(30), last_run_at: minutesAgo(50) }],
+    automationRuns: [{ id: "sa-kiwi", run: { status: "succeeded", startedAt: minutesAgo(50), completedAt: minutesAgo(48) } }],
+  });
+  const clock = { now: nov(24, 10, 0) };
+  try {
+    await withHub(async ({ hub, port, bearer, browser, state }) => {
+      const key = `project:${DESK}`;
+      const reread = () => request(port, { method: "PUT", path: "/api/settings", headers: browser, body: {} });
+      const put = (body, headers = browser) => request(port, { method: "PUT", path: aoPath(key), headers, body });
+      const desk = async () => (await state()).alwaysOn.agents.find((a) => a.key === key);
+      assert.equal((await put({})).status, 201);
+      let d = await desk();
+      assert.deepEqual([d.state, d.rule, d.scheduleWhy, d.reason, d.scheduleCheck],
+        ["stopped", "schedule", "overdue", "its schedule (every 20 min) is overdue", true], "on by default");
+      assert.deepEqual(d.schedules.map((s) => [s.name, s.text, s.overdue]), [["Kiwi check every 20 min", "Every 20 min", true]]);
+      assert.equal((await put({ schedule_check: false }, bearer)).status, 403, "yours to change");
+      assert.equal((await put({ schedule_check: "no" })).status, 400);
+      assert.equal((await put({ schedule_check: false })).status, 200);
+      assert.equal((await desk()).state, "idle", "turned off");
+      assert.equal((await put({ schedule_check: true })).status, 200);
+
+      // Stopped for 5 minutes in working hours: Atlas wakes it, and the wake says which schedule by its timing (its name
+      // is the agent's to set, so it stays out of what Atlas sends).
+      await request(port, { method: "PUT", path: "/api/settings", headers: browser, body: { planner_session_id: ATLAS_AO } });
+      await ingest(port, bearer, ATLAS_AO, [e("session.start", {})], "0.5.0");
+      await hub.tickAlwaysOn();
+      clock.now = nov(24, 10, 6);
+      const sent = (await hub.tickAlwaysOn()).sent;
+      assert.ok(sent, "woken");
+      const wake = (await request(port, { path: `/api/always-on/wakes/${sent.id}`, headers: bearer })).json;
+      assert.equal(wake.reason, "its schedule (every 20 min) is overdue");
+      assert.doesNotMatch(wake.message, /Kiwi check/);
+      assert.match(wake.message, /never resume or recreate a schedule or loop the user paused or removed/);
+      // You pause the schedule before Atlas got to it: it isn't stopped any more, and the wake is called off.
+      appWrites(file, "UPDATE session_automations SET paused_at = ? WHERE id = 'sa-kiwi'", minutesAgo(0));
+      await reread();
+      clock.now = nov(24, 10, 7);
+      assert.deepEqual((await hub.tickAlwaysOn()).settled.map((w) => [w.id, w.outcome]), [[sent.id, "cancelled"]]);
+      const off = (await request(port, { path: `/api/always-on/wakes/${sent.id}`, headers: bearer })).json;
+      assert.deepEqual([off.send, off.status], [false, "cancelled"], "Atlas sends nothing");
+      const outbox = await request(port, { method: "POST", path: `/api/outbox/${ATLAS_AO}?wait=0`, headers: bearer, body: {} });
+      assert.deepEqual(outbox.json.messages, [], "and doesn't even get the job");
+      d = await desk();
+      assert.deepEqual([d.state, d.schedules], ["idle", []], "a paused schedule never counts");
+      assert.deepEqual((await state()).planner.nudges.recent.filter((n) => n.kind.startsWith("always-on")), [], "nothing in the bell");
+
+      // Running again, and its latest run failed: stopped, with that reason.
+      appWrites(file, "UPDATE session_automations SET paused_at = NULL, next_run_at = ? WHERE id = 'sa-kiwi'", new Date(Date.now() + 15 * 60_000).toISOString());
+      appWrites(file, "UPDATE session_automation_runs SET run_json = ? WHERE automation_id = 'sa-kiwi'",
+        JSON.stringify({ status: "failed", startedAt: new Date(nov(24, 10, 5)).toISOString(), error: "The model call failed" }));
+      await reread();
+      d = await desk();
+      assert.deepEqual([d.state, d.rule, d.scheduleWhy, d.reason], ["stopped", "schedule", "failed", "the last run of its schedule (every 20 min) failed"]);
+
+      // Atlas wakes it for that failed run. Once its message arrived and the agent took its turn, the same run (still
+      // the latest until the next) doesn't count again, so it isn't woken all day for one failure.
+      const atClock = (ev) => ({ ...ev, timestamp: new Date(clock.now).toISOString() });
+      await hub.tickAlwaysOn();
+      clock.now = nov(24, 10, 13);
+      const again = (await hub.tickAlwaysOn()).sent;
+      assert.ok(again, "Atlas is free: the called-off job went nowhere");
+      clock.now = nov(24, 10, 14);
+      await ingest(port, bearer, DESK, [atClock(e("user.message", { content: "Wake up.", source: `agent-${ATLAS_AO}` })),
+        atClock(e("assistant.turn_start", {})), atClock(e("assistant.turn_end", {})), atClock(e("session.idle", {}))]);
+      clock.now = nov(24, 10, 15);
+      assert.deepEqual((await hub.tickAlwaysOn()).settled.map((w) => [w.id, w.outcome, w.how]), [[again.id, "woke", "message"]]);
+      d = await desk();
+      assert.deepEqual([d.state, d.schedules[0].failing], ["idle", true], "the same failed run doesn't count again");
+      appWrites(file, "UPDATE session_automation_runs SET run_json = ? WHERE automation_id = 'sa-kiwi'",
+        JSON.stringify({ status: "failed", startedAt: new Date(nov(24, 10, 20)).toISOString(), error: "The model call failed" }));
+      await reread();
+      assert.equal((await desk()).scheduleWhy, "failed", "its next run failed too: that's a new stop");
+    }, { appDbPath: file, clock: () => clock.now });
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

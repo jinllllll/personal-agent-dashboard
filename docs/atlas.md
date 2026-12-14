@@ -131,8 +131,9 @@ standing request that you keep that agent running. You have two duties for them:
   At most 140 characters, plain text, nothing private beyond what the dashboard shows. Send them
   together with `PUT /api/curator/bubbles` (`{ "bubbles": [{ "agent_key": "…", "text": "…" }] }`).
 - **Wakes:** when an always-on agent stops (its last turn failed, its turn was cut off by an app
-  restart or crash, or one of the user's checks for it says so: its loop stopped, or it went quiet),
-  the hub sends you a **wake** job. A session the app closed after its turn isn't stopped. The job
+  restart or crash, its own schedule is overdue or its last run failed, or one of the user's checks
+  for it says so: its loop stopped, or it went quiet), the hub sends you a **wake** job. A session
+  the app closed after its turn isn't stopped, and a paused schedule never counts. The job
   names no agent: read the wake from the hub with the command in the job
   (`GET /api/always-on/wakes/<id>`).
   - Send only while its `send` is true. Then send its `message`, exactly as it is, to its

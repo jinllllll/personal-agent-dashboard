@@ -80,12 +80,17 @@ export function realData({ copilotHome, hubHome }) {
   for (const file of [path.join(copilotHome, "data.db"), path.join(hubHome, "hub.db")]) {
     if (!fs.existsSync(file)) throw new Error(`the gate needs ${file} to check against`);
     const db = new DatabaseSync(file, { readOnly: true });
+    // Node 22 can collect a statement nobody holds while its rows are still read ("statement has been finalized"),
+    // so each one is held until the database closes.
+    const held = [];
     try {
       // sqlite_* tables are SQLite's own bookkeeping (table names and counters), not data.
       for (const { name: table } of db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'").all()) {
         // The hub writes its nudges from fixed templates; the names in them are titles elsewhere too.
         const ownText = table === "planner_nudges";
-        for (const row of db.prepare(`SELECT * FROM "${table.replaceAll('"', '""')}"`).iterate()) {
+        const rows = db.prepare(`SELECT * FROM "${table.replaceAll('"', '""')}"`);
+        held.push(rows);
+        for (const row of rows.iterate()) {
           for (const [col, v] of Object.entries(row)) {
             if (typeof v !== "string") continue;
             text(v);
@@ -103,6 +108,7 @@ export function realData({ copilotHome, hubHome }) {
       }
     } finally {
       db.close();
+      held.length = 0;
     }
   }
   const names = new Set([...caps].filter((w) => (lowerCount.get(w.toLowerCase()) || 0) < 3));

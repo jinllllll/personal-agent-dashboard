@@ -3,7 +3,7 @@
 // made in their signed-in browser, is their standing request for that; every wake shows on the hub and in Atlas's chat.
 // The rules live here; the hub (server.mjs) keeps the marks, bubbles and wakes and does the sending.
 import { cut } from "./reducer.mjs";
-import { plain, ms } from "./model.mjs";
+import { plain, ms, OVERDUE_MS } from "./model.mjs";
 import { localDate, timeOn, isWeekend, inQuietHours, addDays, QUIET_FROM, QUIET_UNTIL } from "./planner.mjs";
 
 /** The emoji an always-on agent can have: cute animals and people. A new one gets the first that's free. */
@@ -80,14 +80,17 @@ export function watchMinutes(from, to, s, cap = Infinity) {
 
 /**
  * Where an always-on agent stands. Stopped means its last turn failed, or its turn was cut off mid-way (the app
- * restarting or crashing), or one of your rules for it holds: its loop stopped (the loop check), or it had no turn
- * for that long (the quiet rule). A session the app closed after its turn ended is idle, not stopped: the app closes
- * idle sessions by itself. A session that waits on you, or can't be woken, never counts.
+ * restarting or crashing), or its own schedule says so (overdue, or its latest run failed; on unless you turn it off),
+ * or one of your rules for it holds: its loop stopped (the loop check), or it had no turn for that long (the quiet
+ * rule). A session the app closed after its turn ended is idle, not stopped: the app closes idle sessions by itself.
+ * A paused schedule never counts. A session that waits on you, or can't be woken, never counts.
+ * @param {object[]} schedules  its own schedules, as the model lists them (paused ones are skipped)
+ * @param {number} scheduleSince  when a wake last woke it (scheduleStop)
  * @param {object|null} loop  the loop check's state (loopHealth), when you set one
  * @returns {{ state: string, wakeable: boolean, reason?: string, why?: string, rule?: string }}
  *   state: working, idle, needs, stopped, no-session, archived or gone
  */
-export function agentState({ sessionId, view = null, appSession = null, known = true, quietMinutes = null, loop = null, now = Date.now() }) {
+export function agentState({ sessionId, view = null, appSession = null, known = true, quietMinutes = null, schedules = [], scheduleCheck = true, scheduleSince = 0, loop = null, now = Date.now() }) {
   if (!sessionId) return { state: "no-session", wakeable: false, why: "It has no session of its own to wake." };
   if (appSession?.archived) return { state: "archived", wakeable: false, why: "Its session is archived in the Copilot app." };
   if (!known && !view) return { state: "gone", wakeable: false, why: "The hub can't find its session." };
@@ -95,6 +98,8 @@ export function agentState({ sessionId, view = null, appSession = null, known = 
   if (view?.state === "working") return { state: "working", wakeable: true };
   if (view?.error || view?.state === "error") return { state: "stopped", wakeable: true, rule: "error", reason: "its last turn failed" };
   if (view?.cutOffAt) return { state: "stopped", wakeable: true, rule: "cutoff", reason: "its turn was cut off (the app restarted or crashed)" };
+  const sched = scheduleCheck ? scheduleStop(schedules, scheduleSince) : null;
+  if (sched) return { state: "stopped", wakeable: true, rule: "schedule", scheduleWhy: sched.why, scheduleId: sched.id, reason: sched.reason };
   if (loop?.stale) return { state: "stopped", wakeable: true, rule: "loop", loopWhy: "stale", reason: `its loop hasn't run for ${minutesText(loop.minutes)} of working hours` };
   if (loop?.failing) return { state: "stopped", wakeable: true, rule: "loop", loopWhy: "failing", reason: `its last ${loop.failedRun} loop passes failed` };
   if (quietMinutes && now - ms(view?.lastEventAt) >= quietMinutes * 60_000) {
@@ -102,6 +107,42 @@ export function agentState({ sessionId, view = null, appSession = null, known = 
   }
   return { state: "idle", wakeable: true };
 }
+
+// ---------- the schedule rule ----------
+// An agent with schedules of its own (session automations in its chat, or a Project member's) has stopped when one of
+// them is overdue (the model's word: more than 5 minutes past its next run, never when paused) or its latest run
+// failed. A paused schedule never counts, and one blocked on the user (trust, a permission) waits on them instead.
+
+/** A schedule's name as the dashboard shows it: one short line, nothing that reads as more than a name. */
+export const scheduleLabel = (s) => cut(plain(s?.name || s?.text || "").replace(/["\u201c\u201d]/g, "'"), 60) || "its schedule";
+
+// What a wake says about a schedule: its timing as the hub writes it from the app's fields ("every 20 min"), never its
+// name or its session's title, which an agent can set; Atlas sends the wake as the user's request.
+const timingOf = (s) => {
+  const t = String(s?.text || "").trim();
+  return /^[\w :,.*/-]{1,40}$/.test(t) ? `${t[0].toLowerCase()}${t.slice(1)}` : null;
+};
+
+/**
+ * The first of an agent's own schedules that says it stopped, with why and a reason the hub wrote, else null.
+ * @param {number} since  when a wake last reached the agent (wakeCovers). A miss or a failure that began before then
+ *   (it became overdue, 5 minutes after its due time; or its run ended failed) was the agent's to see to: the failed run
+ *   stays the latest until the next and a stuck schedule stays overdue, so they'd otherwise have it woken all day for
+ *   the same thing. One that began after counts again.
+ */
+export function scheduleStop(schedules = [], since = 0) {
+  const counts = (on, at) => on && !(since && at && at <= since);
+  for (const s of schedules || []) {
+    if (!s?.id || s.paused || s.blocked) continue;
+    const which = timingOf(s) ? `its schedule (${timingOf(s)})` : "one of its schedules";
+    if (counts(s.overdue, s.nextRunAt ? ms(s.nextRunAt) + OVERDUE_MS : 0)) return { id: s.id, why: "overdue", reason: `${which} is overdue` };
+    if (counts(s.failing, ms(s.latestRun?.completedAt || s.latestRun?.at))) return { id: s.id, why: "failed", reason: `the last run of ${which} failed` };
+  }
+  return null;
+}
+
+/** Whether a settled wake reached the agent: Atlas's message arrived, or Atlas reported sending it. */
+export const wakeCovers = (w) => w?.outcome === "woke" && (w.how === "message" || w.sent === true);
 
 // ---------- the loop check ----------
 // An agent whose real work runs outside its chat (a scheduled task that starts headless passes, say) can name a file
@@ -203,7 +244,8 @@ export function defaultWakeMessage({ description = null, reason }) {
   return [
     `You're one of the user's always-on agents on Agent Hub, and you had stopped (${reason}).`,
     job ? `Your job, as the dashboard describes it: "${job}".` : null,
-    "Please carry on with it. If a loop or schedule of yours stopped, start it again.",
+    "Please carry on with it. If a loop of yours stopped by itself, start it again,",
+    "but never resume or recreate a schedule or loop the user paused or removed.",
     "Then reply with one line on what you're doing today.",
   ].filter(Boolean).join(" ");
 }
@@ -211,9 +253,10 @@ export function defaultWakeMessage({ description = null, reason }) {
 /**
  * How a wake went, once it's settled: "woke" when the agent came up again (Atlas's message arrived in it, it took a
  * turn after the wake, or, for the loop check, its loop came back: a stale loop showed life again, or a failing one
- * finished a pass after the wake without failing), else "missed" with why. null while it's still under
- * way. An agent that came back before Atlas started on the job came back by itself ("itself"): Atlas then sends
- * nothing.
+ * finished a pass after the wake without failing; for its schedule, the schedule ran again, or, when its last run
+ * had failed, a run after the wake didn't), else "missed" with why, or "cancelled" when the user paused the schedule
+ * it named before Atlas sent it. null while it's still under way. An agent that came back before Atlas started on the
+ * job came back by itself ("itself"): Atlas then sends nothing.
  * @param {object} w          the wake record
  * @param {object} p
  * @param {boolean} p.live    the agent's session is open now
@@ -221,17 +264,26 @@ export function defaultWakeMessage({ description = null, reason }) {
  * @param {{from, at}[]} p.received    messages its session got from other sessions (reducer fromAgents)
  * @param {object|null} p.job the wake job's outbox message to Atlas (delivered once Atlas's turn on it started)
  * @param {object|null} p.loop the loop check's state now (loopHealth), when it has one
+ * @param {object|null} p.schedule the schedule a schedule wake named, as the model lists it now (paused ones too), or
+ *   null when this read doesn't have it: that alone settles nothing
  */
-export function wakeOutcome(w, { live = false, lastEventAt = null, received = [], job = null, loop = null, now = Date.now(), atlas = "Atlas" }) {
+export function wakeOutcome(w, { live = false, lastEventAt = null, received = [], job = null, loop = null, schedule = null, now = Date.now(), atlas = "Atlas" }) {
   if (w.outcome) return null;
   const got = received.some((f) => f.from === w.atlasId && ms(f.at) >= w.createdAt - 60_000);
   if (got) return { outcome: "woke", how: "message" };
+  // A paused schedule never counts: once the user pauses the one the wake named, it's called off, unless Atlas already
+  // sent it. Only a read that has it paused says so: one that misses it (the app's data half-read) settles nothing.
+  if (w.rule === "schedule" && schedule?.paused && !w.reportedAt) return { outcome: "cancelled", reason: "the user paused its schedule" };
   // A failing loop's folder stays busy, so only a good pass that ended after the wake says it's back.
   const loopBack = w.rule === "loop" && !!loop && !loop.missing && (w.loopWhy === "failing"
     ? loop.failedRun === 0 && ms(loop.last?.completedAt || loop.last?.startedAt) > w.createdAt
     : loop.signAt > w.createdAt);
+  // Its schedule runs in its chat, so a turn alone (a run that failed again, say) doesn't say it's back.
+  const scheduleBack = w.rule === "schedule" && !!schedule && !schedule.paused && (w.scheduleWhy === "failed"
+    ? !schedule.failing && ms(schedule.latestRun?.completedAt || schedule.latestRun?.at) > w.createdAt
+    : !schedule.overdue && ms(schedule.lastRunAt || schedule.latestRun?.at) > w.createdAt);
   // Wakes from 0.13.0 counted a session that opened again; since 0.13.1 it takes a turn (or its loop comes back).
-  const up = w.rule === "open" ? live : (live && ms(lastEventAt) > w.createdAt) || loopBack;
+  const up = w.rule === "open" ? live : w.rule === "schedule" ? scheduleBack : (live && ms(lastEventAt) > w.createdAt) || loopBack;
   if (up) return { outcome: "woke", how: w.reportedAt || w.deliveredAt || job?.status === "delivered" ? "atlas" : "itself" };
   if (w.sent === false) return { outcome: "missed", reason: `${atlas} couldn't send it${w.report ? `: ${w.report}` : ""}` };
   if (job && ["expired", "failed", "cancelled"].includes(job.status)) {

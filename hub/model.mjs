@@ -58,7 +58,7 @@ export function runHealth(run) {
     : failing ? (run.sessionId ? "Open its last run in Copilot to see what went wrong." : "Check it in the app's Automations view.")
     : null;
   return {
-    latestRun: { status: run.status ?? null, at: run.at ?? null, error, trigger: run.trigger ?? null, sessionId: run.sessionId ?? null, blockedActions: run.blockedActions || 0 },
+    latestRun: { status: run.status ?? null, at: run.at ?? null, completedAt: run.completedAt ?? null, error, trigger: run.trigger ?? null, sessionId: run.sessionId ?? null, blockedActions: run.blockedActions || 0 },
     failing,
     blocked,
     next,

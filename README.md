@@ -229,12 +229,24 @@ keeps running.
   result. On a day its chat is quiet, an agent with the loop check shows how its loop's last pass
   went. Under it: who wrote it, and when.
 - **When it counts as stopped:** its last turn failed, or its turn was cut off mid-way (the app
-  restarted or crashed while it worked), or one of the two checks you can add under **Edit** says
-  so. The card's pill says which: **Failed**, **Cut off**, **Loop stopped** or **Quiet**. A session
+  restarted or crashed while it worked), or its own schedule says so, or one of the two checks you
+  can add under **Edit** does. The card's pill says which: **Failed**, **Cut off**, **Schedule late**,
+  **Run failed**, **Loop stopped** or **Quiet**. A session
   the app closed after its turn ended is idle, not stopped: the app closes an idle session by itself
   about 10 minutes after its turn, and it opens again when something messages it. An agent waiting
   on you never counts, even when it's one of a Project's members or a blocked automation that waits:
-  that's under **Needs you**. The two checks are off until you add them:
+  that's under **Needs you**.
+  - **Its schedule**, on for every agent with schedules of its own (session automations that run in
+    its chat, or in a member's for a Project): one of them is overdue (more than 5 minutes past its
+    next run) or its latest run failed. The card names the schedule; the wake says which by its
+    timing ("every 20 min"), since the name is the agent's to set. A paused schedule never
+    counts: pause it and the agent is idle, and a wake under way is called off unless Atlas already
+    sent it. Once a wake has woken the agent (its message arrived, or Atlas sent it and the agent
+    came back), a failure or miss that began before that wake was made doesn't count again; the
+    card still says that run failed, or was due, until the next run. **Edit** can turn
+    this off; between runs, the card says when its schedule runs next.
+
+  The two checks are off until you add them:
   - **The loop check**, for an agent whose real work runs outside its chat, such as a Windows
     scheduled task that starts headless passes. Give it the full path of a file its loop writes on
     every pass, such as its `runs.jsonl`. Any change in that file's folder is a sign of life, so a
@@ -255,7 +267,8 @@ keeps running.
   the agent its message with the app's `send_session_message`, queued and never as an interrupt,
   reports back, and says in its chat what it sent. The message is yours if you wrote one, else the
   hub's fixed text (quoting the agent's description only when you wrote that description yourself):
-  it asks the agent to carry on, start its loop again if it stopped, and say in one line what it's
+  it asks the agent to carry on, start a loop of its own again if it stopped by itself (but never
+  resume or recreate a schedule or loop you paused or removed), and say in one line what it's
   doing today. The wake goes to the session the agent had when you marked it; to follow a new one,
   take it off always-on and mark it again. One wake at a time, the next try at least 30
   minutes later, at most 3 a day per agent. While Atlas isn't running, the card says it's waiting
@@ -263,7 +276,9 @@ keeps running.
   Atlas on this schedule** (Settings → Atlas) stops them too, and the card says so.
 - **How it went:** a wake **woke** the agent when Atlas's message arrived in it, it took a turn
   again, or (with the loop check) its loop came back: a loop that had stopped showed life again, or
-  one that kept failing finished a pass after the wake without failing. That has to happen
+  one that kept failing finished a pass after the wake without failing. For its schedule, the
+  schedule ran again, or, after a failed run, its next run didn't fail; its runs are its turns, so
+  a turn alone doesn't count there. That has to happen
   within 10 minutes of Atlas sending it,
   and **didn't wake** it otherwise: Atlas
   couldn't send it, didn't get to the job, or sent it and the agent didn't come up. An agent that
@@ -277,7 +292,7 @@ Marks, bubbles and wakes live in `hub.db`: a mark is one of your overrides (`age
 
 | Endpoint | Who | What it does |
 | --- | --- | --- |
-| `PUT /api/agents/{key}/always-on` `{ emoji?, message?, quiet_minutes?, loop_file?, loop_minutes? }` | You | Marks the agent always-on (`201`), or changes it (`200`). A new mark needs the agent in view; `emoji` must be one of `alwaysOn.palette`, `message` is at most 1,000 characters (`null` for the default), and `quiet_minutes` is `null` or 30, 60, 120 or 240. `loop_file` is the full path of a file that's there, or the path it has already, even while that can't be read (`null` or `""` ends the loop check); `loop_minutes` is 15 to 1,440 minutes of working hours (60 at first). |
+| `PUT /api/agents/{key}/always-on` `{ emoji?, message?, quiet_minutes?, schedule_check?, loop_file?, loop_minutes? }` | You | Marks the agent always-on (`201`), or changes it (`200`). A new mark needs the agent in view; `emoji` must be one of `alwaysOn.palette`, `message` is at most 1,000 characters (`null` for the default), and `quiet_minutes` is `null` or 30, 60, 120 or 240. `schedule_check` is `true` (at first) or `false`. `loop_file` is the full path of a file that's there, or the path it has already, even while that can't be read (`null` or `""` ends the loop check); `loop_minutes` is 15 to 1,440 minutes of working hours (60 at first). |
 | `DELETE /api/agents/{key}/always-on` | You | Takes it off always-on, and stops a wake under way |
 | `PUT /api/curator/bubbles` `{ bubbles: [{ agent_key, text }] }` | Atlas (token) | Writes bubbles, at most 140 characters each. Keys that aren't always-on come back in `unknown_agent_keys`. |
 | `GET /api/always-on/wakes/{id}` | Both | A wake: `{ id, send, status, agent, agent_key, session_id, reason, message, created_at }`. Send the message only while `send` is `true`. |
@@ -287,7 +302,10 @@ Marks, bubbles and wakes live in `hub.db`: a mark is one of your overrides (`age
 (`on` is false while Atlas's schedule is off).
 Each agent there has its `key`, `name`, `emoji`, `sessionId`, `state` (`working`, `idle`, `needs`,
 `stopped`, `no-session`, `archived`, `gone` or `unknown`), while stopped the `rule` that says so
-(`error`, `cutoff`, `loop` or `quiet`), its loop check as `loop` (`{ path, minutes, missing, lastAt,
+(`error`, `cutoff`, `schedule`, `loop` or `quiet`; for `schedule`, `scheduleWhy` is `overdue` or
+`failed` and `scheduleId` names it), `scheduleCheck`, its own `schedules` (`{ id, name, text,
+nextRunAt, lastRunAt, overdue, failing, blocked, latestRun: { status, at, completedAt } }`, paused ones left
+out), its loop check as `loop` (`{ path, minutes, missing, lastAt,
 last: { startedAt, completedAt, outcome, exitCode, failed }, failedRun, stale, overdue, passesToday,
 failedToday }`, or `null`), `bubble` (`{ text, at, by: "atlas" | "hub" | "loop" }`), its last `wake`
 (`{ at, outcome, how, reason }`) and, while stopped, `next` (`waking`,
@@ -1298,7 +1316,7 @@ The `response` shape depends on `kind`:
 ## Develop
 
 ```powershell
-npm test        # reducer, model, prompts and scopes, Project cards, Needs you and To review (one count, read rules, answered live), auth (sign-in links, the agent token's scope, rotation, Origin/Host checks), outbox, liveness, flags, answers, review, the hub log, curator API, planner (the day's stages, the hub's fallback plan, the Backlog, D7, closing at night, meetings left out, schema backups, Looks done, the week's shipped PRs, Monday's note, the wrap-up), Atlas, asks and routine runs, PR state, todo steps, always-on agents (marks, when one counts as stopped, the loop check, bubbles, wakes and their outcomes), the release gate and rewrite
+npm test        # reducer, model, prompts and scopes, Project cards, Needs you and To review (one count, read rules, answered live), auth (sign-in links, the agent token's scope, rotation, Origin/Host checks), outbox, liveness, flags, answers, review, the hub log, curator API, planner (the day's stages, the hub's fallback plan, the Backlog, D7, closing at night, meetings left out, schema backups, Looks done, the week's shipped PRs, Monday's note, the wrap-up), Atlas, asks and routine runs, PR state, todo steps, always-on agents (marks, when one counts as stopped, its schedule, the loop check, bubbles, wakes and their outcomes), the release gate and rewrite
 npm run check:ui  # the look and the keyboard, in a headless Edge (skipped without Edge; not part of npm test)
 ```
 
