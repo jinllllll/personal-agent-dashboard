@@ -18,6 +18,7 @@ import {
   loopPasses, loopHealth, scheduleLabel, wakeCovers,
 } from "./alwayson.mjs";
 import { homeView } from "./home.mjs";
+import { createUpdater, UPDATE_EVERY_MS } from "./updater.mjs";
 import { rotateLog, startupLines, tidyLogs } from "./hublog.mjs";
 import { windowsToast } from "./notify.mjs";
 import { AgentToken, scopeOf, isSidecarTraffic, signInCode, readSignInCode, sha256, SESSION_IDLE_MS } from "./auth.mjs";
@@ -1238,6 +1239,8 @@ export async function startHub(options = {}) {
         appDb: { ok: app.ok, error: app.error, at: app.at },
         user: app.account,
         killSwitch: fs.existsSync(path.join(home, "disabled")),
+        // The self-update (updater.mjs): null for a hub that doesn't update itself (tests, other hubs).
+        update: options.selfUpdate ? { ...(store.getSetting("self_update") || {}) } : null,
         ...launchInfo(),
       },
       settings: settingsView(),
@@ -3117,6 +3120,57 @@ export async function startHub(options = {}) {
   setImmediate(guard("tail", tailTick));
 
   let closed = false;
+  // ---------- self-update (updater.mjs) ----------
+  // Only the hub `main()` starts gets one (never tests or other hubs): every 15 minutes in working hours, unless
+  // Settings turns it off, it updates itself from the team's main once the tests pass there, then restarts once.
+  const updater = options.selfUpdate
+    ? createUpdater({
+      root: options.selfUpdate.root,
+      getState: () => store.getSetting("self_update") || {},
+      setState: (patch) => store.setSetting("self_update", { ...(store.getSetting("self_update") || {}), ...patch }),
+      ...(options.selfUpdate.runTests ? { runTests: options.selfUpdate.runTests } : {}),
+    })
+    : null;
+  let updateRunning = false;
+  let lastUpdateCheck = 0;
+  let lastSkip = null;
+  async function tickUpdate({ force = false } = {}) {
+    if (!updater || updateRunning || closed) return null;
+    const s = planner.settings();
+    if (s.auto_update === false) return null;
+    if (!force && (!inWatchHours(clock(), s) || Date.now() - lastUpdateCheck < UPDATE_EVERY_MS)) return null;
+    lastUpdateCheck = Date.now();
+    updateRunning = true;
+    try {
+      const r = await updater.check();
+      const n = r.commits?.length || 0;
+      const list = `${(r.commits || []).slice(0, 5).map((c) => `${c.subject} (${c.author})`).join("; ")}${n > 5 ? `; and ${n - 5} more` : ""}`;
+      if (r.status === "updated") {
+        planner.recordNudge({
+          key: `update:${r.to}`, kind: "update", day: planner.today(), title: "Agent Hub updated from the team's main",
+          body: `${n} new commit${n === 1 ? "" : "s"}, with the tests passing: ${list}. The hub restarts to load ${n === 1 ? "it" : "them"}.`, link: "#/settings",
+        }, true);
+        log(`[agent-hub] self-update: ${r.from.slice(0, 7)} -> ${r.to.slice(0, 7)} (${n} commit${n === 1 ? "" : "s"}); restarting`);
+        options.selfUpdate.restart?.();
+      } else if (r.status === "failed") {
+        planner.recordNudge({
+          key: `update-failed:${r.to}`, kind: "update-failed", day: planner.today(), title: "An update to Agent Hub didn't pass its tests",
+          body: `${r.failing.length ? `Failing: ${r.failing.slice(0, 3).join("; ")}.` : "The test run failed."} The hub stays as it is, and tries again once the team's main moves. New there: ${list}.`,
+          link: "#/settings",
+        }, true);
+        log(`[agent-hub] self-update: ${r.to.slice(0, 7)} failed its tests: ${r.failing.join("; ") || "(none named)"}`);
+      } else if (r.status === "skipped" && r.reason !== lastSkip) log(`[agent-hub] self-update skipped: ${r.reason}`);
+      lastSkip = r.status === "skipped" ? r.reason : null;
+      return r;
+    } catch (err) {
+      log(`[agent-hub] self-update failed: ${err?.message || err}`);
+      return { status: "error", error: String(err?.message || err) };
+    } finally {
+      updateRunning = false;
+    }
+  }
+  if (updater) timers.push(setInterval(() => tickUpdate().catch(() => {}), 60_000));
+
   async function close() {
     if (closed) return;
     closed = true;
@@ -3143,7 +3197,7 @@ export async function startHub(options = {}) {
       return agentToken.current;
     },
     signInUrl: (opts) => `http://127.0.0.1:${port}/login?code=${signInCode(home, opts)}`,
-    url: `http://127.0.0.1:${port}`, store, server, close, state: () => current().payload, scanPrompts: scanAllPrompts, planner, tickPlanner, tickNudges, tickAtlas, tickAutomations, noteAtlasLive, tickNeedsToast, tickAlwaysOn,
+    url: `http://127.0.0.1:${port}`, store, server, close, state: () => current().payload, scanPrompts: scanAllPrompts, planner, tickPlanner, tickNudges, tickAtlas, tickAutomations, noteAtlasLive, tickNeedsToast, tickAlwaysOn, tickUpdate,
   };
 }
 
@@ -3177,8 +3231,17 @@ async function main() {
     } catch {}
   }
   let hub;
+  // The hub updates itself from the team's main (updater.mjs); once it has, it closes, and a sidecar starts the new
+  // one. AGENT_HUB_NO_SELF_UPDATE turns that off for this run; Settings turns it off for good.
+  const shutdown = () => {
+    hub.close().finally(() => process.exit(0));
+  };
+  const selfUpdate = process.env.AGENT_HUB_NO_SELF_UPDATE ? null : {
+    root: path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."),
+    restart: () => setTimeout(shutdown, 2000),
+  };
   try {
-    hub = await startHub({ notify: process.platform === "win32" ? windowsToast : null });
+    hub = await startHub({ notify: process.platform === "win32" ? windowsToast : null, selfUpdate });
   } catch (err) {
     if (err?.code === "EADDRINUSE") {
       console.error(`Port ${process.env.AGENT_HUB_PORT || DEFAULT_PORT} is in use. Is the hub already running? Set AGENT_HUB_PORT to use another port.`);
@@ -3197,9 +3260,6 @@ async function main() {
   if (disabled) console.log(`Kill switch is ON (${path.join(home, "disabled")}): sidecars stay inert. Run \`npm run enable\` to turn it off.`);
   console.log("Press Ctrl+C to stop.");
   if (!toTerminal) setInterval(() => rotateLog(path.join(home, "hub.log")), 10 * 60_000).unref();
-  const shutdown = () => {
-    hub.close().finally(() => process.exit(0));
-  };
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);
 }

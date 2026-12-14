@@ -1,10 +1,11 @@
 // The rewrite that makes the public copy: the same every time, so a commit always maps to the same copy and the
 // copy's main only ever fast-forwards.
 //
-// Each commit keeps its tree, parents, dates and message, except that:
-//   - author and committer become the copy's identity for their email ("identities"; anyone else stops the rewrite);
+// Each commit of yours keeps its tree, parents, dates and message, except that:
+//   - author and committer become the copy's identity for their email ("identities");
 //   - the "textMap" replacements apply to every text file and to the message;
 //   - the "exclude" paths are left out (and a folder they leave empty goes too).
+// Someone else's commits aren't copied as such: a release that includes them becomes one snapshot commit (rewrite).
 import { textOf } from "./gate.mjs";
 import { fail, short } from "./lib.mjs";
 
@@ -89,25 +90,65 @@ export function createRewriter({ git, identities, textMap = [], exclude = [] }) 
     return treeMemo.get(key);
   }
 
-  /** Copies `rev` and its history; returns the copy of `rev` and every { from, to } pair, oldest first. */
-  function rewrite(rev) {
+  /**
+   * Copies `rev` and its history; returns the copy's tip and every { from, to } pair, oldest first.
+   *
+   * A commit is copied as itself when it's by one of your identities and all its parents were copied. Someone else's
+   * commit (a teammate's, a bot's, a merge made on the team's host) isn't: it waits, and so does everything built on it,
+   * until a release (a commit in `anchors`, the version tags). That release is copied as one snapshot commit: its tree
+   * and message under your identity, on the copy of the last commit before it that was copied. So others' work reaches
+   * the copy without their names or emails, the copy depends only on the source and its tags, and it only grows. The
+   * tip is the copy of `rev`, or of the last commit before it that was copied.
+   */
+  function rewrite(rev, { anchors = new Set() } = {}) {
     const from = git.text(["rev-parse", "--verify", `${rev}^{commit}`]);
     const mapped = new Map();
+    const firstParent = new Map();
     const commits = [];
+    const nearestCopied = (sha) => {
+      let at = sha;
+      while (at && !mapped.has(at)) at = firstParent.get(at);
+      return at || null;
+    };
     for (const sha of git.text(["rev-list", "--reverse", "--topo-order", from]).split("\n").filter(Boolean)) {
       const { header, message } = readCommit(sha);
-      const lines = header.map((line) => {
-        if (line.startsWith("tree ")) return `tree ${mapTree(line.slice(5))}`;
-        if (line.startsWith("parent ")) return `parent ${mapped.get(line.slice(7)) ?? fail(`the parent of ${short(sha)} wasn't copied first`)}`;
-        if (/^(author|committer) /.test(line)) return mapIdentity(line, sha);
-        return line;
-      });
+      const parents = header.filter((l) => l.startsWith("parent ")).map((l) => l.slice(7));
+      firstParent.set(sha, parents[0] || null);
+      const yours = header.filter((l) => /^(author|committer) /.test(l)).every((l) => identities.has((/<([^<>]*)> -?\d+ [+-]\d{4}$/.exec(l)?.[1] || "").toLowerCase()));
+      let lines;
+      let snapshot;
+      if (yours && parents.every((p) => mapped.has(p))) {
+        lines = header.map((line) => {
+          if (line.startsWith("tree ")) return `tree ${mapTree(line.slice(5))}`;
+          if (line.startsWith("parent ")) return `parent ${mapped.get(line.slice(7))}`;
+          if (/^(author|committer) /.test(line)) return mapIdentity(line, sha);
+          return line;
+        });
+      } else if (anchors.has(sha)) {
+        if (!yours) fail(`version tag on commit ${short(sha)}, which isn't by one of your identities: a release is yours`);
+        const base = nearestCopied(parents[0]);
+        snapshot = base ? mapped.get(base) : null;
+        lines = [];
+        let parentDone = false;
+        for (const line of header) {
+          if (line.startsWith("parent ")) {
+            if (!parentDone && snapshot) lines.push(`parent ${snapshot}`);
+            parentDone = true;
+          } else if (line.startsWith("tree ")) lines.push(`tree ${mapTree(line.slice(5))}`);
+          else if (/^(author|committer) /.test(line)) lines.push(mapIdentity(line, sha));
+          else lines.push(line);
+        }
+      } else continue;
       const to = git.text(["hash-object", "-t", "commit", "-w", "--stdin"], { input: Buffer.from(`${lines.join("\n")}\n\n${mapText(message)}`, "utf8") });
       mapped.set(sha, to);
-      commits.push({ from: sha, to });
+      commits.push(snapshot === undefined ? { from: sha, to } : { from: sha, to, snapshot });
     }
-    if (!commits.length) fail("the source has no commits");
-    return { tip: mapped.get(from), commits };
+    const at = nearestCopied(from);
+    if (!at) fail("the source has no commits that can be copied");
+    // What waits for the next release: commits on the first-parent line after the copied tip.
+    let waiting = 0;
+    for (let s = from; s && s !== at; s = firstParent.get(s)) waiting += 1;
+    return { tip: mapped.get(at), commits, waiting };
   }
 
   const files = (commit) => new Map(git(["ls-tree", "-r", "-z", "--full-tree", commit]).toString("utf8")
@@ -119,21 +160,37 @@ export function createRewriter({ git, identities, textMap = [], exclude = [] }) 
   /** Reads every copy back and compares it with its source, independently of how it was built. */
   function verify(commits) {
     const mapped = new Map(commits.map((c) => [c.from, c.to]));
+    const copies = new Set(commits.map((c) => c.to));
     const checked = new Set();
-    for (const { from, to } of commits) {
+    for (const c of commits) {
+      const { from, to } = c;
       const bad = (what) => fail(`check failed: copy ${short(to)} of ${short(from)} ${what}`);
       const a = readCommit(from);
       const b = readCommit(to);
-      if (a.header.length !== b.header.length) bad("has different header lines");
-      a.header.forEach((line, i) => {
+      // A snapshot (a release with others' work in it) has one parent, another copy, where its source has its own.
+      const snap = "snapshot" in c;
+      if (snap && c.snapshot !== null && !copies.has(c.snapshot)) bad("sits on a commit that isn't part of the copy");
+      const want = [];
+      let parentDone = false;
+      for (const line of a.header) {
+        if (!line.startsWith("parent ")) want.push(line);
+        else if (!snap) want.push(`parent ${mapped.get(line.slice(7))}`);
+        else {
+          if (!parentDone && c.snapshot) want.push(`parent ${c.snapshot}`);
+          parentDone = true;
+        }
+      }
+      if (want.length !== b.header.length) bad("has different header lines");
+      want.forEach((line, i) => {
         const got = b.header[i];
         if (line.startsWith("tree ")) {
           if (!got.startsWith("tree ")) bad("has no tree where its source has one");
         } else if (line.startsWith("parent ")) {
-          if (got !== `parent ${mapped.get(line.slice(7))}`) bad("has the wrong parent");
+          if (got !== line) bad("has the wrong parent");
         } else if (/^(author|committer) /.test(line)) {
           const [, kind, email, when] = /^(\w+) .* <([^<>]*)> (-?\d+ [+-]\d{4})$/.exec(line);
-          if (got !== `${kind} ${identities.get(email.toLowerCase())} ${when}`) bad(`has the wrong ${kind} or date`);
+          const who = identities.get(email.toLowerCase());
+          if (!who || got !== `${kind} ${who} ${when}`) bad(`has the wrong ${kind} or date`);
         } else if (got !== line) bad(`changed its ${line.split(" ")[0]} line`);
       });
       if (b.message !== mapText(a.message)) bad("has a message other than the mapped source message");

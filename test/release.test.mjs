@@ -6,6 +6,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { compilePatterns, findHits, pushedDocs, realData, secretValues } from "../tools/release/gate.mjs";
 import { baseEnv, gitAt, Stop } from "../tools/release/lib.mjs";
+import { acquireLock, lockFile, lockHolder } from "../tools/release/lock.mjs";
 import { preflight, release } from "../tools/release/release.mjs";
 import { createRewriter } from "../tools/release/rewrite.mjs";
 
@@ -122,8 +123,24 @@ test("the rewrite leaves the excluded paths out, maps text and identities, and g
     assert.equal(plain.commits[0].to, commits[0].to, "a commit without the excluded file keeps its copy, so the public main still fast-forwards");
     assert.throws(() => excluding.verify(plain.commits), /still has \.github\/dependabot\.yml/);
 
-    commit(git, dir, { "hub/b.txt": "beta\n" }, "Bump a dependency", { name: "Rollout Bot", email: "bot@example.org" });
-    assert.throws(() => createRewriter({ ...settings, exclude: [] }).rewrite("HEAD"), /Rollout Bot <bot@example\.org>, who isn't one of your identities/);
+    // Someone else's commit waits, with everything after it, until a release: that's one commit under your name.
+    const bot = commit(git, dir, { "hub/b.txt": "beta\n" }, "Bump a dependency", { name: "Rollout Bot", email: "bot@example.org" });
+    commit(git, dir, { "hub/c.txt": "gamma\n" }, "Use the new dependency");
+    const held = createRewriter({ ...settings, exclude: [".github/dependabot.yml"] }).rewrite("HEAD");
+    assert.deepEqual([held.tip, held.waiting], [tip, 2], "nothing new is copied before a release");
+    const released = commit(git, dir, { VERSION: "1.1.0\n" }, "Release 1.1.0");
+    const rw = createRewriter({ ...settings, exclude: [".github/dependabot.yml"] });
+    const out = rw.rewrite("HEAD", { anchors: new Set([released]) });
+    assert.equal(rw.verify(out.commits), 4);
+    assert.deepEqual([out.commits.at(-1).from, out.commits.at(-1).snapshot, out.tip, out.waiting], [released, tip, out.commits.at(-1).to, 0]);
+    assert.equal(git.text(["log", "-1", "--format=%an <%ae>|%P|%s", out.tip]), `${PUBLIC_ME}|${tip}|Release 1.1.0`, "one commit, under your name, on the last copy");
+    assert.deepEqual(tree(out.tip), [".github/workflows/ci.yml", "README.md", "VERSION", "hub/a.txt", "hub/b.txt", "hub/c.txt"], "with everyone's work in it");
+    assert.doesNotMatch(git.text(["log", "--format=%an %ae %cn %ce", out.tip]), /Rollout Bot|bot@example\.org/, "and nobody else's name or email in its history");
+    // After a release, your commits are copied as themselves again, on the release's copy.
+    const next = commit(git, dir, { "hub/d.txt": "delta\n" }, "Next thing");
+    const later = createRewriter({ ...settings, exclude: [".github/dependabot.yml"] }).rewrite("HEAD", { anchors: new Set([released]) });
+    assert.deepEqual([later.commits.at(-1).from, git.text(["rev-parse", `${later.tip}^`])], [next, out.tip]);
+    assert.throws(() => createRewriter({ ...settings, exclude: [] }).rewrite(bot, { anchors: new Set([bot]) }), /isn't by one of your identities: a release is yours/);
   });
 });
 
@@ -204,5 +221,92 @@ test("a release checks the copy with its own commit before pushing anything, and
     assert.equal(git.text(["cat-file", "-t", "refs/tags/v1.1.0"]), "commit", "a lightweight tag");
     assert.match(fs.readFileSync(path.join(work, "package.json"), "utf8"), /"version": "1\.1\.0"/);
     for (const name of ["origin", "bic"]) assert.equal(remote(name), `${r.commit}\trefs/heads/main\n${r.commit}\trefs/tags/v1.1.0`);
+  });
+});
+
+const TEAMMATE = { name: "Quokka Teammate", email: "quokka@example.org" };
+/** A teammate's clone of the team's main (bic), to merge things there the way the team's host would. */
+function teammate(dir, bare) {
+  const team = path.join(dir, "team");
+  gitAt({ cwd: dir, env: as(TEAMMATE) })(["clone", "--quiet", bare.bic, team]);
+  const tg = gitAt({ cwd: team, env: as(TEAMMATE) });
+  for (const [k, v] of [["user.name", TEAMMATE.name], ["user.email", TEAMMATE.email], ["commit.gpgsign", "false"], ["core.autocrlf", "false"]]) tg(["config", k, v]);
+  const merge = (files, message) => {
+    tg(["pull", "--quiet", "--ff-only", "origin", "main"]);
+    const sha = commit(tg, team, files, message);
+    tg(["push", "--quiet", "origin", "main"]);
+    return sha;
+  };
+  return { merge };
+}
+const teamPriv = () => ({ remotes: ["bic", "origin"], main: "bic", identities: new Map([[ME.email, PUBLIC_ME]]), github: { repo: "wombat/hub" } });
+
+test("with a team's main, a release builds on what the team merged there, and stops on rewritten history or a stray commit", () => {
+  withTemp((dir) => {
+    const { work, git, bare } = releasable(dir);
+    const priv = teamPriv();
+    const check = (opts = {}) => preflight({ root: work, version: "1.1.0", priv, ...opts });
+    git(["update-ref", "refs/tags/v1.0.0", "HEAD"]);
+    for (const r of ["bic", "origin"]) git(["push", "--quiet", r, "v1.0.0"]);
+    const { merge } = teammate(dir, bare);
+    const theirs = merge({ "notes.md": "from the team\n" }, "Add notes");
+
+    // A dry run says it would build on it, and leaves main where it is; a release fast-forwards main to it, and their
+    // commit is fine: it's on the team's main.
+    const head = git.text(["rev-parse", "HEAD"]);
+    check({ dryRun: true });
+    assert.equal(git.text(["rev-parse", "HEAD"]), head);
+    const pf = check();
+    assert.deepEqual([pf.head, pf.team.map((t) => t[1])], [theirs, [`${TEAMMATE.name} <${TEAMMATE.email}>`]]);
+
+    // The backup is the team's main's: a commit there the tool didn't make stops the release.
+    const og = gitAt({ gitDir: bare.origin, env: as(TEAMMATE) });
+    const before = og.text(["rev-parse", "main"]);
+    og(["update-ref", "refs/heads/main", og.text(["commit-tree", `${before}^{tree}`, "-p", before, "-m", "Stray"])]);
+    assert.throws(() => check(), /origin's main has commits that this repo doesn't[^]*It's a backup of bic's main/);
+    og(["update-ref", "refs/heads/main", before]);
+
+    // Main moved on both sides: rebuild on the team's main first.
+    commit(git, work, { "mine.md": "mine\n" }, "Mine");
+    merge({ "notes.md": "more\n" }, "More notes");
+    assert.throws(() => check(), /bic's main moved while you worked[^]*More notes[^]*Rebuild main on it/);
+    git(["reset", "--quiet", "--hard", "HEAD~1"]);
+
+    // Someone else's commit that didn't come through the team's main still stops it.
+    check();
+    commit(git, work, { "drive-by.md": "hi\n" }, "Drive-by fix", { name: "Numbat Visitor", email: "numbat@example.org" });
+    assert.throws(() => check(), /isn't by one of your identities in private\.json or on bic's main[^]*Numbat Visitor <numbat@example\.org> Drive-by fix/);
+    git(["reset", "--quiet", "--hard", "HEAD~1"]);
+
+    // The team's main without the last release: its history was rewritten.
+    const bg = gitAt({ gitDir: bare.bic, env: as(TEAMMATE) });
+    bg(["update-ref", "refs/heads/main", bg.text(["commit-tree", `${theirs}^{tree}`, "-m", "Start over"])]);
+    assert.throws(() => check(), /bic's main doesn't have v1\.0\.0 any more: its history was rewritten/);
+  });
+});
+
+test("a release waits for the hub's self-update, and with others' work in it, a gate stop holds back only the public copy", () => {
+  withTemp((dir) => {
+    const { work, git, bare } = releasable(dir);
+    const priv = teamPriv();
+    const remote = (name) => gitAt({ cwd: dir }).text(["ls-remote", bare[name], "refs/heads/main", "refs/tags/v1.1.0"]);
+    const quiet = { root: work, version: "1.1.0", priv, log: () => {}, tests: () => {} };
+    const lock = acquireLock(lockFile(work), "self-update");
+    assert.throws(() => release({ ...quiet, sync: () => ({ kind: "none" }) }), /self-update \(pid \d+\) is moving main right now/);
+    lock.release();
+
+    teammate(dir, bare).merge({ "notes.md": "from the team\n" }, "Add notes");
+    const synced = [];
+    const gateStop = (opts) => {
+      synced.push(opts.dryRun ? "dry run" : "push");
+      const err = new Stop("not pushing; the copy would contain:\n  an email address: notes.md");
+      err.gate = true;
+      throw err;
+    };
+    const r = release({ ...quiet, sync: gateStop });
+    assert.deepEqual([r.copy, synced], [null, ["dry run"]]);
+    assert.match(r.blocked, /an email address: notes\.md/);
+    for (const name of ["bic", "origin"]) assert.equal(remote(name), `${r.commit}\trefs/heads/main\n${r.commit}\trefs/tags/v1.1.0`, `${name} has the release`);
+    assert.equal(lockHolder(lockFile(work)), null, "and the lock is free again");
   });
 });

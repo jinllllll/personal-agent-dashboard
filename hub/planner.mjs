@@ -40,6 +40,8 @@ export const DEFAULT_SETTINGS = Object.freeze({
   curate_every: 30,
   // Meetings whose title contains any of these, in any case, never show in your day (none by default).
   leave_out_meetings: Object.freeze([]),
+  // The hub updates itself from the team's main (its checkout's upstream) once the tests pass on it (updater.mjs).
+  auto_update: true,
 });
 // Nudges never fire at night, not even one that was missed while the hub was down.
 export const QUIET_FROM = "21:00";
@@ -190,7 +192,7 @@ export function validateSettings(patch, current) {
     if (!Number.isInteger(patch.weekly_day) || patch.weekly_day < 0 || patch.weekly_day > 6) bad("weekly_day must be 0 (Sunday) to 6 (Saturday)");
     next.weekly_day = patch.weekly_day;
   }
-  for (const k of ["notifications", "atlas_triggers"]) {
+  for (const k of ["notifications", "atlas_triggers", "auto_update"]) {
     if (!(k in patch)) continue;
     if (typeof patch[k] !== "boolean") bad(`${k} must be true or false`);
     next[k] = patch[k];

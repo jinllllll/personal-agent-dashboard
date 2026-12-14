@@ -62,6 +62,7 @@ export function loadPrivate(file = PRIVATE_FILE) {
   }
   const need = (ok, what) => ok || fail(`${file}: ${what}`);
   need(Array.isArray(p.remotes) && p.remotes.length && p.remotes.every((r) => typeof r === "string" && r), '"remotes" lists your git remotes, like ["origin"]');
+  need(p.main === undefined || p.main === null || (typeof p.main === "string" && p.remotes.includes(p.main)), '"main" names the remote whose main is the team\'s (one of "remotes")');
   need(typeof p.github?.login === "string" && /^[\w-]+\/[\w.-]+$/.test(p.github?.repo || ""), '"github" has your "login" and the copy\'s "repo" (owner/name)');
   need(p.identities && typeof p.identities === "object" && Object.keys(p.identities).length, '"identities" maps your commit emails to the copy\'s "Name <email>"');
   for (const v of Object.values(p.identities)) need(/^[^<>]+ <[^<>\s]+@[^<>\s]+>$/.test(v), `"${v}" isn't "Name <email>"`);
@@ -75,7 +76,9 @@ export function loadPrivate(file = PRIVATE_FILE) {
   }
   return {
     file,
-    remotes: p.remotes,
+    // The team's main comes first: it's where releases land, and the other remotes are backups of it.
+    remotes: p.main ? [p.main, ...p.remotes.filter((r) => r !== p.main)] : p.remotes,
+    main: p.main || null,
     source: p.source || null,
     github: { login: p.github.login, repo: p.github.repo, url: `https://github.com/${p.github.repo}` },
     identities: new Map(Object.entries(p.identities).map(([k, v]) => [k.toLowerCase(), v])),

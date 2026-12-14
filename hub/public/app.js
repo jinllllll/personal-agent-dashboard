@@ -2589,7 +2589,24 @@
           row("Live sidecars", h("span", { id: "live-sidecars" }, beat.data ? String(beat.data.liveSidecars) : "…")),
           row("Auto-start", S.hub.autostart ? "On: a sidecar restarts the hub when it's down" : "Off (run npm run install-extension to turn it on)"),
           row("Kill switch", S.hub.killSwitch ? "On: sidecars are inert (npm run enable)" : "Off (npm run disable turns it on)"),
-          row("Copilot app data", S.hub.appDb?.ok ? "Readable (read-only)" : `Unavailable${S.hub.appDb?.error ? `: ${cut(S.hub.appDb.error, 80)}` : ""}`))));
+          row("Updates", hubUpdateLine()),
+          row("Copilot app data", S.hub.appDb?.ok ? "Readable (read-only)" : `Unavailable${S.hub.appDb?.error ? `: ${cut(S.hub.appDb.error, 80)}` : ""}`)),
+        S.hub.update ? h("label", { class: "check" }, h("input", {
+          type: "checkbox",
+          checked: S.planner?.settings?.auto_update !== false,
+          onchange: (e) => {
+            const on = e.currentTarget.checked;
+            act(e.currentTarget, () => api("PUT", "/api/planner/settings", { auto_update: on }), on ? "The hub updates itself again" : "The hub won't update itself");
+          },
+        }), h("span", {}, "Update from the team's main once its tests pass here (every 15 minutes in working hours, fast-forward only, then a restart)")) : null));
+  }
+  // How the hub's self-update stands: its last update, or the commit whose tests failed.
+  function hubUpdateLine() {
+    const u = S.hub.update;
+    if (!u) return "Off: this hub doesn't update itself";
+    if (S.planner?.settings?.auto_update === false) return "Off (turn it on below)";
+    if (u.failed) return `On. The team's main at ${String(u.failed).slice(0, 7)} failed its tests here, so the hub stays as it is until main moves`;
+    return u.updatedAt ? `On. Last updated ${timeLabel(u.updatedAt)}, to ${String(u.to || "").slice(0, 7)}` : "On, from the team's main (main's upstream)";
   }
 
   // Who can use the hub: the browsers you signed in, and the agent token the sidecars and Atlas read.
@@ -2782,7 +2799,7 @@
   // ---------- page: today (priorities, diary, nudges) ----------
 
   const CANT = [["blocked", "Blocked"], ["someone_else", "Needs someone else"], ["no_time", "No time"]];
-  const NUDGE_ICON = { plan: ["sun", "orange"], checkin: ["clock", "blue"], wrapup: ["moon", "indigo"], weekly: ["calendar", "green"], need: ["help", "purple"], "needs-you": ["help", "purple"], atlas: ["sparkle", "orange"], automations: ["repeat", "orange"], "always-on": ["play", "green"], "always-on-missed": ["alert", "red"] };
+  const NUDGE_ICON = { plan: ["sun", "orange"], checkin: ["clock", "blue"], wrapup: ["moon", "indigo"], weekly: ["calendar", "green"], need: ["help", "purple"], "needs-you": ["help", "purple"], atlas: ["sparkle", "orange"], automations: ["repeat", "orange"], "always-on": ["play", "green"], "always-on-missed": ["alert", "red"], update: ["refresh", "green"], "update-failed": ["alert", "red"] };
   const PRIO_ORDER = { open: 0, done: 1, blocked: 2, pushed: 3, dropped: 4 };
   const LINK_STATUS = { review: "has a result for you", queued: "queued", done: "done", idle: "idle" };
   const WEEKDAY_NAMES = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];

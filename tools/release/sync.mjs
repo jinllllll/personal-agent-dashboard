@@ -17,7 +17,8 @@
 // Each run works in a new temp repo, so no checkout is touched:
 //   1. Fetch main and the tags from the source, and GitHub's main to compare with.
 //   2. Rewrite every commit the same way every time (rewrite.mjs), so a commit always maps to the same copy and
-//      GitHub's main only ever fast-forwards.
+//      GitHub's main only ever fast-forwards. Someone else's commits (a teammate's on the team's main) reach the copy
+//      only with a release, as that release's one commit under your identity: no name or email of theirs is published.
 //   3. Check the rewrite (each copy differs from its source by exactly that), then run the public-copy gate (gate.mjs)
 //      over everything a push sends. Any hit stops the run before the push.
 //   4. Push main to GitHub as a fast-forward with gh's github.com login, then confirm GitHub's head. GitHub's main with
@@ -148,21 +149,34 @@ export function syncGitHub(options, priv, { log = (m) => console.log(`[sync] ${m
     const head = refs.get("refs/heads/main") ?? null;
     if (head) git([...GITHUB_GIT, "fetch", "--quiet", "--no-tags", `${ghUrl}.git`, "+refs/heads/main:refs/github/main"], { env: githubEnv });
     const rewriter = createRewriter({ git, identities: priv.identities, textMap: priv.textMap, exclude: priv.exclude });
-    const { tip, commits } = rewriter.rewrite(from);
+    // Releases (version tags) are where someone else's work joins the copy, as one commit.
+    const anchors = new Set();
+    for (const name of git.text(["for-each-ref", "--format=%(refname:strip=2)", "refs/source-tags/"]).split("\n").filter(Boolean)) {
+      const r = TAG_RE.test(name) ? git.run(["rev-parse", "--verify", "--quiet", `refs/source-tags/${name}^{commit}`], { ok: [0, 1] }) : null;
+      if (r?.status === 0) anchors.add(r.stdout.toString("utf8").trim());
+    }
+    const { tip, commits, waiting } = rewriter.rewrite(from, { anchors });
     git(["update-ref", "refs/heads/main", tip]);
     rewriter.verify(commits);
-    log(`Checked ${commits.length} commits: each differs from its source only by the identity, the text map${priv.exclude.length ? ` and the ${priv.exclude.length === 1 ? "path that stays" : `${priv.exclude.length} paths that stay`} out` : ""}`);
+    log(`Checked ${commits.length} commits: each differs from its source only by the identity, the text map${priv.exclude.length ? ` and the ${priv.exclude.length === 1 ? "path that stays" : `${priv.exclude.length} paths that stay`} out` : ""}`
+      + `${commits.some((c) => "snapshot" in c) ? `, or is a release with others' work in it as one commit under your name (${commits.filter((c) => "snapshot" in c).length})` : ""}`);
+    if (waiting) log(`${waiting} commit${waiting === 1 ? "" : "s"} after the copy's tip wait for the next release: there's someone else's work among them, and the copy gets that with a release`);
 
     const started = Date.now();
     const docs = pushedDocs(git, tip);
     const real = realData(homes);
     const secrets = secretValues({ hubHome: homes.hubHome, hosts: priv.tokenHosts, env: process.env });
     const hits = findHits(docs, { real, secrets, forbidden: priv.forbidden, allowedTerms: priv.allowedTerms, allowedWords: priv.allowedWords, publishedDocs: head ? pushedDocs(git, head) : null });
-    if (hits.length) fail(`not pushing; the copy would contain:\n${hitLines(hits).join("\n")}`);
+    if (hits.length) {
+      // A gate stop, so the release tool can tell it from other failures.
+      const err = new Stop(`not pushing; the copy would contain:\n${hitLines(hits).join("\n")}`);
+      err.gate = true;
+      throw err;
+    }
     log(`Gate passed in ${((Date.now() - started) / 1000).toFixed(1)}s: ${docs.length} objects, against ${secrets.length} secrets, `
       + `${priv.forbidden.length} patterns of yours and the generic ones, ${real.ids.size} real ids, ${real.titles.size} real titles and names, `
       + `and ${real.names.size} proper names${head ? ` (new ones only, compared with GitHub's ${short(head)})` : ""}`);
-    log(`${commits.length} commits: source ${from} -> copy ${tip}`);
+    log(`${commits.length} commits: source ${from} -> copy ${tip}${waiting ? ` (the copy of the last release)` : ""}`);
 
     const tags = copiedTags(commits);
     const adding = newTags(tags, refs);

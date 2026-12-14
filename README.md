@@ -704,6 +704,23 @@ The hub comes back by itself whenever any Copilot session with the sidecar is ru
 The dashboard shows a red **Hub offline** banner while it can't reach the hub, and recovers by
 itself.
 
+### Self-update
+
+The hub keeps itself up to date with the team's main: the upstream of the `main` it runs from
+(`git branch --set-upstream-to=<remote>/main main`).
+
+- **When:** every 15 minutes in working hours (**Working hours** in Settings → Atlas), unless you
+  clear **Update from the team's main** in Settings → Hub. `AGENT_HUB_NO_SELF_UPDATE=1` turns it
+  off for one run.
+- **How:** it fetches the team's main. When that has new commits `main` can fast-forward to, it
+  runs the tests on them in a separate worktree first. Only when they pass does `main` fast-forward,
+  and then the hub restarts once (it closes, and a sidecar starts the new one within a minute).
+- **Never:** from anything but `main`, by anything but a fast-forward (everything on the team's main
+  was approved by its code owner), over uncommitted changes, when `main` has commits of its own, or
+  while the release tool holds the lock they share (`.git/agent-hub.lock`).
+- **The bell** says what changed (each commit and its author), or which test failed. A failed run
+  leaves the hub as it is and isn't tried again until the team's main moves.
+
 ## Answering from the dashboard
 
 Questions (`ask_user`), plain forms and plan approvals can be answered from the review queue. The
@@ -1316,7 +1333,7 @@ The `response` shape depends on `kind`:
 ## Develop
 
 ```powershell
-npm test        # reducer, model, prompts and scopes, Project cards, Needs you and To review (one count, read rules, answered live), auth (sign-in links, the agent token's scope, rotation, Origin/Host checks), outbox, liveness, flags, answers, review, the hub log, curator API, planner (the day's stages, the hub's fallback plan, the Backlog, D7, closing at night, meetings left out, schema backups, Looks done, the week's shipped PRs, Monday's note, the wrap-up), Atlas, asks and routine runs, PR state, todo steps, always-on agents (marks, when one counts as stopped, its schedule, the loop check, bubbles, wakes and their outcomes), the release gate and rewrite
+npm test        # reducer, model, prompts and scopes, Project cards, Needs you and To review (one count, read rules, answered live), auth (sign-in links, the agent token's scope, rotation, Origin/Host checks), outbox, liveness, flags, answers, review, the hub log, curator API, planner (the day's stages, the hub's fallback plan, the Backlog, D7, closing at night, meetings left out, schema backups, Looks done, the week's shipped PRs, Monday's note, the wrap-up), Atlas, asks and routine runs, PR state, todo steps, always-on agents (marks, when one counts as stopped, its schedule, the loop check, bubbles, wakes and their outcomes), the release gate and rewrite (the team's main, others' work as one commit), the self-update
 npm run check:ui  # the look and the keyboard, in a headless Edge (skipped without Edge; not part of npm test)
 ```
 
@@ -1341,27 +1358,47 @@ if Edge isn't in its usual place.
 | `hub/store.mjs` | SQLite state, activity, outbox, reviews, settings, overrides and signed-in browsers; the schema version and pre-update backups |
 | `hub/appdb.mjs` | Read-only enrichment from the app's `data.db` |
 | `hub/tail.mjs` | Incremental `events.jsonl` reader |
+| `hub/updater.mjs` | The hub's self-update from the team's main |
 | `hub/public/` | The dashboard: plain HTML, CSS and JavaScript, no build step |
-| `tools/release/` | The release tool and its public-copy gate |
+| `tools/release/` | The release tool, its public-copy gate, and the lock it shares with the self-update |
 | `tools/check-ui.mjs` | `npm run check:ui`: the look and keyboard checks in a headless Edge |
 
 ### Releasing
+
+Contributions follow [CONTRIBUTING.md](CONTRIBUTING.md): pull requests to the team's main, each
+approved by its code owner.
 
 ```powershell
 npm run release -- 0.11.0 --dry-run     # every check, nothing committed or pushed
 npm run release -- 0.11.0               # tests, bumps, tags, pushes to your remotes, syncs the public copy
 ```
 
-`npm run release` starts from a clean `main`. It stops when a remote's `main` has a commit this
-repo doesn't (the other repos are one-way copies of this one), when a commit since the last
-release isn't by one of your identities, when the tests fail, or when the public-copy gate finds
-anything: a token or key, an email address, a user-profile path, one of your real session ids,
-titles or names, or one of your own patterns. Then it bumps `package.json` and `hub/config.mjs`,
-commits `Release <version>` and adds a lightweight tag, and checks the copy again with that commit
-(if anything fails, it takes both back). Only then does it push both to each remote without forcing,
-and run `node tools/release/sync.mjs`. That rewrites the history for the public copy the same way
-every time (your public identity, your text replacements, and the paths you keep out), checks the
-result, gates it again and fast-forwards the copy on GitHub with the tag.
+`npm run release` starts from a clean `main`, and takes the lock the hub's self-update also takes.
+The team's main (`"main"` in `private.json`) is where releases build and land first; your other
+remotes are backups of it.
+
+- **It builds on the team's main.** Commits merged there since you last pulled are fast-forwarded
+  into `main` (a dry run only says so), and others' commits on it are fine: they came through its
+  reviews.
+- **It stops** when:
+  - the team's main no longer has the last release (its history was rewritten);
+  - `main` and the team's main both moved (rebuild on it first);
+  - a backup has a commit this repo doesn't;
+  - a commit that isn't on the team's main isn't by one of your identities;
+  - the tests fail;
+  - the public-copy gate finds anything: a token or key, an email address, a user-profile path,
+    one of your real session ids, titles or names, or one of your own patterns.
+- **The release commit:** it bumps `package.json` and `hub/config.mjs`, commits
+  `Release <version>`, adds a lightweight tag, and checks the copy again with that commit. If
+  anything fails, it takes both back.
+- **The push:** only then does it push both to each remote, the team's main first, without forcing.
+- **The public copy:** it runs `node tools/release/sync.mjs`, which rewrites the history for the
+  public copy the same way every time (your public identity, your text replacements, and the paths
+  you keep out), checks the result, gates it again and fast-forwards the copy on GitHub with the tag.
+- **Others' work:** others' commits aren't copied as such. A release that includes them becomes one
+  commit under your identity, so no teammate's name or email reaches the public history. If the
+  gate stops something in such a release, the release still goes to your remotes, and the public
+  copy waits; the result says why.
 
 Everything that names you, your hosts or your repos lives in `tools/release/private.json`, which
 git ignores; start from `tools/release/private.example.json`. The gate reads your Copilot app data
