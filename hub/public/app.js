@@ -1164,7 +1164,9 @@
               rerender();
             },
           }, h("option", { value: "all", selected: ui.agent === "all" }, "All agents"), ctx.others.map((a) => h("option", { value: a.key, selected: ui.agent === a.key }, a.name)))),
-        h("button", { class: "btn primary", "data-key": "new-task", onclick: () => openNewTask(ui.agent === "all" ? null : ui.agent) }, icon("plus"), "New task")),
+        // In a mid-width panel only its icon shows (style.css), so its name is set here.
+        h("button", { class: "btn primary new-task", "data-key": "new-task", "aria-label": "New task", title: "New task", onclick: () => openNewTask(ui.agent === "all" ? null : ui.agent) },
+          icon("plus"), h("span", { class: "new-task-text" }, "New task"))),
       headTools(true));
   }
 
@@ -1883,7 +1885,7 @@
     }
     if (t.kind === "scheduled") {
       return box(switcher, taskHead(t, `Starts ${timeLabel(t.startsAt)}`, pill("grey", "Queued")),
-        h("p", { class: "muted" }, `${t.oneLiner}. This run hasn't started yet; it shows up as working when it does.`));
+        h("p", { class: "muted" }, `${t.oneLiner ? `${t.oneLiner}. ` : ""}This run hasn't started yet; it shows up as working when it does.`));
     }
     if (t.kind === "request") {
       return box(switcher, taskHead(t, `Requested ${agoText(t.createdAt)}`, pill("grey", "Queued")),

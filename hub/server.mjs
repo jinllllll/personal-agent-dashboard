@@ -21,6 +21,7 @@ import { homeView } from "./home.mjs";
 import { createUpdater, UPDATE_EVERY_MS } from "./updater.mjs";
 import { rotateLog, startupLines, tidyLogs } from "./hublog.mjs";
 import { windowsToast } from "./notify.mjs";
+import { createStreams } from "./sse.mjs";
 import { AgentToken, scopeOf, isSidecarTraffic, signInCode, readSignInCode, sha256, SESSION_IDLE_MS } from "./auth.mjs";
 
 const PUBLIC_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), "public");
@@ -407,8 +408,9 @@ export async function startHub(options = {}) {
 
   const allowedHosts = new Set();
   const allowedOrigins = new Set();
-  // Open event streams, each with the credential it opened with.
-  const sseClients = new Map();
+  // Open event streams, each with the credential it opened with; a stream that stops reading gets the latest state
+  // once it drains, instead of every state it missed (sse.mjs).
+  const streams = createStreams({ latest: () => modelCache.json });
   const viewCache = new Map();
   const pendingViews = new Set();
   let modelDirty = true;
@@ -1332,14 +1334,14 @@ export async function startHub(options = {}) {
 
   function emit(event, json) {
     closeRevokedStreams();
-    for (const res of sseClients.keys()) res.write(`event: ${event}\ndata: ${json}\n\n`);
+    streams.send(event, json);
   }
 
   /** Ends the streams of browsers signed out since, and of a rotated token once its hour is over. */
   function closeRevokedStreams() {
-    for (const [res, auth] of sseClients) {
+    for (const [res, auth] of streams.entries()) {
       if (stillValid(auth)) continue;
-      sseClients.delete(res);
+      streams.remove(res);
       res.end();
     }
   }
@@ -1777,8 +1779,7 @@ export async function startHub(options = {}) {
     res.write("retry: 3000\n\n");
     res.write(`event: state\ndata: ${current().json}\n\n`);
     res.write(`event: tick\ndata: ${JSON.stringify(tickPayload())}\n\n`);
-    sseClients.set(res, auth);
-    res.on("close", () => sseClients.delete(res));
+    streams.add(res, auth);
   }
 
   // ---------- planner (daily priorities, diary, weekly review) ----------
@@ -3101,7 +3102,7 @@ export async function startHub(options = {}) {
       noteAtlasLive();
       // A token rotated by `npm run rotate-token` takes over here, if no caller brought it up first.
       agentToken.load();
-      if (sseClients.size) emit("tick", JSON.stringify(tickPayload()));
+      if (streams.size) emit("tick", JSON.stringify(tickPayload()));
     }), options.tickIntervalMs ?? 15_000),
   ];
   const nudgeEvery = options.nudgeIntervalMs ?? NUDGE_INTERVAL_MS;
@@ -3220,8 +3221,8 @@ export async function startHub(options = {}) {
     scanStopped = true;
     for (const t of timers) clearInterval(t);
     clearTimeout(matchTimer);
-    for (const res of sseClients.keys()) res.end();
-    sseClients.clear();
+    for (const [res] of streams.entries()) res.end();
+    streams.clear();
     await new Promise((resolve) => {
       server.close(() => resolve());
       server.closeAllConnections?.();
@@ -3241,6 +3242,8 @@ export async function startHub(options = {}) {
     },
     signInUrl: (opts) => `http://127.0.0.1:${port}/login?code=${signInCode(home, opts)}`,
     url: `http://127.0.0.1:${port}`, store, server, close, state: () => current().payload, scanPrompts: scanAllPrompts, planner, tickPlanner, tickNudges, tickAtlas, tickAutomations, noteAtlasLive, tickNeedsToast, tickAlwaysOn, tickUpdate,
+    // What the hub holds, unsent, for each open event stream.
+    streams: () => streams.backlog(),
   };
 }
 

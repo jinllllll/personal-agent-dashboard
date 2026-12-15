@@ -114,7 +114,9 @@ the hub wake Atlas on this schedule** there stops the scheduled jobs altogether.
     (the last 7 days), **Flagged** and **All** (everything active within the cutoff, plus flags). It
     filters the pipeline and the agents below. Then **N more need you** when something waits on you
     off the board (outside the scope, or an always-on agent's), which opens the review queue; the
-    agent filter; and **+ New task**, which gives a task to an agent or lets Atlas decide. Ask and
+    agent filter, as wide as the agent it shows; and **+ New task**, which gives a task to an agent
+    or lets Atlas decide. Between 981 and 1,400 px wide (Copilot's canvas is about 1,213 px), New
+    task shows only its **+** and the filter takes less room, so the toolbar stays one row. Ask and
     the bell keep the right end, and **Updated 10:42** shows there only when the page is out of date.
   - **Always on:** one compact card per [always-on agent](#always-on-agents), with no heading: its
     emoji, its name, a status dot (filled while it works, a ring while it's idle) and one line, its
@@ -185,7 +187,8 @@ the hub wake Atlas on this schedule** there stops the scheduled jobs altogether.
     out. When the number of overdue automations changes and stays changed for two minutes, a quiet
     entry goes to the bell (no notification).
   - Then the runs due in the next 24 hours, later runs, and manual, paused or archived ones. Atlas's
-    wake-up says whether its last run woke Atlas.
+    wake-up says whether its last run woke Atlas. Cadences are in words; one too unusual to say
+    reads **Custom schedule**, with its cron in the tooltip and its next run beside it.
 - **Usage** shows tokens per agent per day for the last 7 days.
 - **Weekly review** (`#/week`, or `#/week/<monday>` for an earlier week; **Week** in the rail) leads
   with **What shipped**: the PRs your agents' sessions opened that were merged this week, and the
@@ -466,7 +469,11 @@ flowchart LR
   sidecars until they're gone.
 - **The hub** (`hub/server.mjs`) is a dependency-free Node server. It keeps state in SQLite
   (`node:sqlite`), builds the agent and task model (`hub/model.mjs`), streams it to the browser
-  over Server-Sent Events, and serves the dashboard.
+  over Server-Sent Events, and serves the dashboard. From 0.14.1, a page that stops reading the
+  stream (a hidden or frozen tab) isn't sent every state it misses: the hub skips them, sends the
+  latest one when the page reads again, and cuts off a page more than 8 MB behind, which then
+  reconnects (`hub/sse.mjs`). Before, each missed state (about 0.4 MB, several a minute) waited in
+  the hub's memory, which ran out after a few hours to a day.
 - **The app's data** fills in what sidecars don't see. The hub reads it read-only from
   `~/.copilot/data.db`: Projects and their child sessions, session automations, workflows and their
   runs, child handoffs, PRs, modes and titles. It also replays each session's `events.jsonl`, and
@@ -503,7 +510,9 @@ yet. Tasks sit in one column, checked in this order:
    **Not opened**. Done tasks stay for 7 days.
 5. **Queued:** scheduled runs due in the next 24 hours from unpaused automations and enabled
    workflows, plus dashboard requests waiting for their session. Overdue schedules aren't queued;
-   they show under **Schedule**.
+   they show under **Schedule**. A scheduled run's line is its schedule in words ("Weekdays, every
+   15 min from 8:00 AM to 5:45 PM"); one too unusual to say (a day of the month, a month, uneven
+   minutes) has no line, only when it starts.
 
 An agent is visible if it's flagged, has anything in Needs you, Working, To review or Queued, or has
 had activity within the cutoff (`item_cutoff_days`, default 3). You can hide an agent, but it comes
@@ -1373,6 +1382,7 @@ if Edge isn't in its usual place.
 | --- | --- |
 | `extension/extension.mjs` | The sidecar, a single self-contained file |
 | `hub/server.mjs` | HTTP API, SSE, session views, answers, the curator API, the planner API and Atlas's schedule |
+| `hub/sse.mjs` | The open streams to the dashboard: a page that stops reading gets the latest state when it reads again, not every state it missed |
 | `hub/auth.mjs` | Who may call what: route scopes, sign-in links and the agent token |
 | `hub/planner.mjs` | Priorities, leftovers and the Backlog, the day's stages, the hub's fallback plan, Atlas's plan revisions and directions, the diary, the weekly review, nudges and the schedule's timing |
 | `hub/notify.mjs` | Windows notifications through PowerShell |

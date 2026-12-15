@@ -1220,7 +1220,15 @@ a.ref-chip:hover { border-color: var(--muted); }
 .tbar .head-r { margin-left: auto; }
 .tbar .seg.scope button { white-space: nowrap; }
 .tbar-l .btn.primary { height: 34px; }
-.tbar-l .chip-select { max-width: 150px; }
+/* The agent filter is as wide as the agent it shows, up to a point (a longer name is cut). */
+.tbar-l .chip-select { max-width: 150px; field-sizing: content; }
+/* 0.14.1: in a mid-width panel (Copilot's canvas is about 1,213 px wide) the toolbar stays one row: New task shows only
+   its icon (its name stays "New task") and the agent filter takes less room. */
+@media (min-width: 981px) and (max-width: 1400px) {
+  .tbar-l .new-task { width: 34px; padding: 0; }
+  .tbar-l .new-task-text { display: none; }
+  .tbar-l .chip-select { max-width: 120px; }
+}
 @media (max-width: 640px) {
   .tbar .seg.scope button { padding: 0 8px; gap: 4px; }
 }

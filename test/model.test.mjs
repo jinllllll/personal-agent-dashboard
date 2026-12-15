@@ -165,10 +165,23 @@ test("schedules read as words, cron included; an app workflow's cron wins over i
   assert.equal(cronText("0 9 * * *"), "Daily at 9:00 AM");
   assert.equal(cronText("30 * * * *"), "Every hour at :30");
   assert.equal(cronText("*/20 * * * 1-5"), "Weekdays, every 20 min");
-  assert.equal(cronText("0 9 1 * *"), "Cron 0 9 1 * *", "a day of the month stays as cron");
-  assert.equal(cronText("0 9 * *"), "Cron 0 9 * *");
+  assert.equal(cronText("*/15 8-17 * * 1-5"), "Weekdays, every 15 min from 8:00 AM to 5:45 PM");
+  assert.equal(cronText("0,30 9 * * *"), "Every 30 min from 9:00 AM to 9:30 AM");
+  assert.equal(cronText("* 8-9 * * 1-5"), "Weekdays, every minute from 8:00 AM to 9:59 AM");
+  assert.deepEqual(["0 10,16 15-17 12 *", "0 9 1 * *", "*/7 * * * *", "*/15 8-11,14-17 * * 1-5", "0,10 9 * * *", "0 9 * *"].map(cronText),
+    [null, null, null, null, null, null], "days of the month, months, uneven steps and gaps are too unusual to say");
   assert.equal(scheduleText({ interval: "manual", cron: "0 8 * * 1-5" }), "Weekdays at 8:00 AM");
+  assert.equal(scheduleText({ interval: "manual", cron: "0 10,16 15-17 12 *" }), "Custom schedule");
   assert.equal(scheduleText({ interval: "manual" }), "Manual runs only");
+  const app = emptyAppInfo();
+  app.automations.push(
+    { id: "q-words", sessionId: "s-q1", name: "wombat check", interval: "cron", cron: "*/15 8-17 * * 1-5", nextRunAt: at(10), paused: false },
+    { id: "q-odd", sessionId: "s-q2", name: "echidna check", interval: "cron", cron: "0 10,16 15-17 12 *", nextRunAt: at(20), paused: false },
+  );
+  const queued = buildModel({ views: [], app, now: NOW }).tasks.filter((t) => t.kind === "scheduled").sort((a, b) => a.startsAt.localeCompare(b.startsAt));
+  assert.deepEqual(queued.map((t) => [t.title, t.oneLiner, t.startsAt]),
+    [["wombat check", "Weekdays, every 15 min from 8:00 AM to 5:45 PM", at(10)], ["echidna check", null, at(20)]],
+    "a queued run whose schedule is too unusual to say shows just when it starts");
 });
 
 test("Atlas's wake-up automation is plumbing: one Schedule row, and its runs are in no agent, card, queue, usage, diary or weekly review", () => {

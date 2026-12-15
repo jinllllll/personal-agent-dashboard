@@ -262,6 +262,57 @@ test("the state push leaves out the session list; GET /api/sessions has it, and 
   }, { tickIntervalMs: 30 });
 });
 
+test("a browser that stops reading isn't sent every state it misses: the hub holds about one, and the latest comes when it reads again", async () => {
+  await withHub(async ({ hub, port, bearer }) => {
+    // A state big enough that a few of them fill the sockets' buffers.
+    for (let i = 0; i < 300; i += 1) {
+      await ingest(port, bearer, `burrow-${i}`, [e("user.message", { content: `Survey wombat burrow ${i}: ${"count the tunnels and chambers, ".repeat(6)}` })]);
+    }
+    const stateText = async () => (await request(port, { path: "/api/state", headers: bearer })).text;
+    const size = (await stateText()).length;
+    // A stream whose reader stops at once, like a hidden or frozen tab.
+    let res = null;
+    const req = http.request({ host: "127.0.0.1", port, path: "/api/stream", headers: { Host: `127.0.0.1:${port}`, ...bearer } }, (r) => {
+      res = r;
+      r.pause();
+    });
+    req.on("error", () => {});
+    req.end();
+    while (!res) await new Promise((r) => setTimeout(r, 20));
+    // Forty new states.
+    for (let i = 0; i < 40; i += 1) {
+      await ingest(port, bearer, `burrow-${i}`, [e("assistant.intent", { intent: `Counting chamber ${i}` })]);
+      await stateText();
+    }
+    const [held] = hub.streams();
+    assert.ok(held.missed, "it missed states");
+    assert.ok(held.bytes < 3 * size, `it holds about one state, not forty (${held.bytes} bytes held; a state is ${size})`);
+
+    // Reading again, it catches up to the latest state.
+    const latest = await stateText();
+    const caughtUp = await new Promise((resolve) => {
+      let buf = "";
+      const timer = setTimeout(() => resolve(false), 15_000);
+      res.setEncoding("utf8");
+      res.on("data", (chunk) => {
+        buf += chunk;
+        let cut;
+        while ((cut = buf.indexOf("\n\n")) >= 0) {
+          const block = buf.slice(0, cut);
+          buf = buf.slice(cut + 2);
+          if (block.startsWith("event: state\n") && block.slice("event: state\ndata: ".length) === latest) {
+            clearTimeout(timer);
+            resolve(true);
+          }
+        }
+      });
+      res.resume();
+    });
+    req.destroy();
+    assert.ok(caughtUp, "the stream got the latest state once it read again");
+  });
+});
+
 test("a second hub on the same port fails before it opens its database", async () => {
   await withHub(async ({ port, browser }) => {
     const other = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-test-"));

@@ -209,10 +209,13 @@ function clock(hour, minute) {
   return `${((h + 11) % 12) + 1}:${m} ${h < 12 ? "AM" : "PM"}`;
 }
 
+const CUSTOM_SCHEDULE = "Custom schedule";
+
 /** Human description of an automation or workflow schedule (times are the app's local time). */
 export function scheduleText(s) {
-  // The app keeps a workflow's cron next to an interval of "manual", so the cron wins.
-  if (s?.cron) return cronText(s.cron);
+  // The app keeps a workflow's cron next to an interval of "manual", so the cron wins. One too unusual to say in
+  // words is a custom schedule: its next run says when (the Schedule page keeps the cron in a tooltip).
+  if (s?.cron) return cronText(s.cron) ?? CUSTOM_SCHEDULE;
   switch (s?.interval) {
     case "minutes":
       return s.everyMinutes === 60 ? "Every hour" : `Every ${s.everyMinutes ?? "?"} min`;
@@ -223,7 +226,7 @@ export function scheduleText(s) {
     case "weekly":
       return `${DAY_NAMES[s.day] ?? "Weekly"} at ${clock(s.hour, s.minute)}`;
     case "cron":
-      return s.cron ? `Cron ${s.cron}` : "Cron schedule";
+      return CUSTOM_SCHEDULE;
     case "once":
       return "Once";
     case "manual":
@@ -253,17 +256,17 @@ function cronField(field, min, max) {
 
 /**
  * A five-field cron expression in words, for the usual shapes: set times on some days, every few hours between two
- * times, every hour, every few minutes. Anything else (days of the month, months) stays as the expression.
+ * times, every hour, every few minutes (all day, or between two times). Anything else (days of the month, months, odd
+ * steps) is null: too unusual to say in a few words.
  */
 export function cronText(expr) {
   const raw = String(expr ?? "").trim().replace(/\s+/g, " ");
-  const fallback = `Cron ${raw}`;
   const f = raw.split(" ");
-  if (f.length !== 5 || f[2] !== "*" || f[3] !== "*") return fallback;
+  if (f.length !== 5 || f[2] !== "*" || f[3] !== "*") return null;
   const dows = cronField(f[4].toLowerCase().replace(/sun|mon|tue|wed|thu|fri|sat/g, (d) => String(DOW.indexOf(d))), 0, 7);
   const minutes = cronField(f[0], 0, 59);
   const hours = cronField(f[1], 0, 23);
-  if (!dows || !minutes || !hours) return fallback;
+  if (!dows || !minutes || !hours) return null;
   const days = [...new Set(dows.map((d) => d % 7))].sort((a, b) => a - b).join(",");
   const on = days === "0,1,2,3,4,5,6" ? null : days === "1,2,3,4,5" ? "Weekdays" : days === "0,6" ? "Weekends"
     : listText(days.split(",").map((d) => DAY_NAMES[d]));
@@ -276,11 +279,15 @@ export function cronText(expr) {
     if (hours.every((h, i) => !i || h - hours[i - 1] === step)) {
       return lead(`Every ${step === 1 ? "hour" : `${step} hours`} from ${clock(hours[0], m)} to ${clock(hours.at(-1), m)}`);
     }
-    return fallback;
+    return null;
   }
-  const every = /^\*\/(\d+)$/.exec(f[0]);
-  if (every && f[1] === "*") return lead(`Every ${every[1]} min`);
-  return fallback;
+  // Every few minutes: evenly spaced all through the hour, in every hour or in a run of hours.
+  const step = minutes[1] - minutes[0];
+  if (60 % step || minutes.length !== 60 / step || minutes.some((m, i) => i && m - minutes[i - 1] !== step)) return null;
+  const every = `Every ${step === 1 ? "minute" : `${step} min`}`;
+  if (f[1] === "*") return lead(every);
+  if (hours.some((h, i) => i && h - hours[i - 1] !== 1)) return null;
+  return lead(`${every} from ${clock(hours[0], minutes[0])} to ${clock(hours.at(-1), minutes.at(-1))}`);
 }
 
 /**
@@ -753,7 +760,8 @@ export function buildModel({ views: allViews, app, overlay = null, overrides = {
         sessionId: s.sessionId,
         role: "scheduled",
         title: s.name,
-        oneLiner: s.text,
+        // Its schedule in words; one too unusual to say has no line, and the card's "Starts" says when.
+        oneLiner: s.text === CUSTOM_SCHEDULE ? null : s.text,
         column: "queued",
         startsAt: s.nextRunAt,
         lastEventAt: null,

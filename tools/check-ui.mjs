@@ -8,7 +8,8 @@
 //     first, three cards each, in the page's one scroll area;
 //   - cards never cut agent names, text is at least 12 px, pills reach 4.5:1, and every control has a name.
 // Team's always-on agents are pinned, never on the pipeline or in its filter; the one waiting on you shows its question
-// on its card with a way to answer, and still counts in Needs you and "N more need you".
+// on its card with a way to answer, and still counts in Needs you and "N more need you". Team's toolbar is one row at
+// 1,213 px (Copilot's canvas), 1280 and 1440, with New task still named.
 // Then the palette, a dialog and the bell must take focus, keep Tab inside and give focus back, and "Skip to content"
 // must lead to the page. Screenshots go to tools/check-ui-shots/ (git-ignored). Without Edge it says so and passes.
 import { spawn } from "node:child_process";
@@ -352,6 +353,30 @@ async function main() {
       fs.writeFileSync(path.join(SHOTS, `team-cards-${w}x${hgt}.png`), Buffer.from(data, "base64"));
       await evaluate("[...document.querySelectorAll('.seg.view button')].find((b) => b.textContent.trim() === 'Roster').click(), true");
       await sleep(300);
+    }
+
+    // 0.14.1: Team's toolbar is one row from Copilot's canvas (about 1,213 px wide) up, and New task keeps its name.
+    for (const [w, hgt] of [[1213, 800], [1280, 720], [1440, 900]]) {
+      await size(w, hgt);
+      await go("#/team");
+      const bar = await evaluate(() => {
+        const items = [...document.querySelectorAll(".tbar-l > *, .tbar .head-r")].filter((el) => el.getClientRects().length);
+        const mid = (el) => {
+          const r = el.getBoundingClientRect();
+          return r.top + r.height / 2;
+        };
+        const nt = document.querySelector('[data-key="new-task"]');
+        return {
+          off: items.filter((el) => Math.abs(mid(el) - mid(items[0])) > 4).map((el) => el.className || el.tagName.toLowerCase()),
+          name: nt?.getAttribute("aria-label") || nt?.textContent.trim() || "",
+        };
+      });
+      if (bar.off.length) fail(`team toolbar at ${w}×${hgt}`, `not one row: ${bar.off.join(", ")} sits on another row`);
+      if (bar.name !== "New task") fail(`team toolbar at ${w}×${hgt}`, `New task is named “${bar.name}”`);
+      if (w === 1213) {
+        const { data } = await send("Page.captureScreenshot", { format: "png" });
+        fs.writeFileSync(path.join(SHOTS, `team-${w}x${hgt}.png`), Buffer.from(data, "base64"));
+      }
     }
 
     // Always on (0.14): pinned at the top, never on the board, and left out of the agent filter. The one that waits on
