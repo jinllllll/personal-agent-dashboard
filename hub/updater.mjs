@@ -63,8 +63,9 @@ export async function nodeTests(dir) {
  * @param {string} root            the checkout the hub runs from
  * @param {() => object} getState  what it remembers ({ failed: <sha> }); setState merges into it
  * @param {(dir: string) => Promise<{ ok, failing }>} runTests
+ * @param {() => string|null} beforeMove  asked under the lock just before main moves: a reason not to, or null
  */
-export function createUpdater({ root, getState = () => ({}), setState = () => {}, runTests = nodeTests }) {
+export function createUpdater({ root, getState = () => ({}), setState = () => {}, runTests = nodeTests, beforeMove = () => null }) {
   const git = (args, ok = [0]) => {
     const r = spawnSync("git", args, { cwd: root, encoding: "utf8", env: env(), windowsHide: true });
     if (!ok.includes(r.status)) throw new Error(`git ${args[0]} failed: ${(r.stderr || r.error?.message || "").trim().slice(0, 300)}`);
@@ -75,13 +76,37 @@ export function createUpdater({ root, getState = () => ({}), setState = () => {}
   const dirty = () => !!text(["status", "--porcelain", "--untracked-files=no"]);
   const skip = (reason) => ({ status: "skipped", reason });
   const file = () => lockFile(root);
+  // Where main was when the hub started. Once main moves some other way (a release, a pull by hand), the hub runs
+  // older code than its checkout has: check() says "moved", and the hub restarts once before anything else. Without
+  // git (not on the PATH) there's nothing to update, and the hub still starts.
+  let startHead = null;
+  try {
+    startHead = git(["rev-parse", "--verify", "--quiet", "HEAD"], [0, 1, 128]).stdout.trim() || null;
+  } catch {}
 
   /**
-   * One check. Resolves { status, ... }: "current", "updated" { from, to, commits }, "failed" { to, commits, failing },
-   * "failed-before" { to } (this commit already failed its tests) or "skipped" { reason }.
+   * One check. Resolves { status, ... }: "current", "updated" { from, to, commits }, "moved" { from, to } (main is on
+   * the team's line, but not where the hub started), "failed" { to, commits, failing }, "failed-before" { to } (this
+   * commit already failed its tests) or "skipped" { reason }.
    */
   async function check() {
-    if (git(["rev-parse", "--is-inside-work-tree"], [0, 128]).status !== 0) return skip("the hub doesn't run from a git checkout");
+    // Only a checkout of its own: a copy of the hub inside another repo (one that isn't a clone) leaves that repo alone.
+    let top;
+    try {
+      const r = git(["rev-parse", "--show-toplevel"], [0, 128]);
+      top = r.status === 0 ? r.stdout.trim() : null;
+    } catch (err) {
+      return skip(`git isn't available here (${err.message})`);
+    }
+    const real = (p) => {
+      try {
+        return fs.realpathSync.native(p);
+      } catch {
+        return path.resolve(p);
+      }
+    };
+    const same = (a, b) => (process.platform === "win32" ? real(a).toLowerCase() === real(b).toLowerCase() : real(a) === real(b));
+    if (!top || !same(top, root)) return skip("the hub doesn't run from a git checkout of its own");
     const branch = text(["symbolic-ref", "--quiet", "--short", "HEAD"], [0, 1]);
     if (branch !== "main") return skip(`the checkout is on ${branch || "a detached HEAD"}, not main`);
     const up = git(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "main@{upstream}"], [0, 128]);
@@ -94,47 +119,82 @@ export function createUpdater({ root, getState = () => ({}), setState = () => {}
     if (held) return skip(`${held.what} is moving main`);
     const fetched = await runAsync("git", ["fetch", "--quiet", "--no-tags", remote, branchName], { cwd: root, timeoutMs: FETCH_TIMEOUT_MS });
     if (fetched.code !== 0) return skip(`couldn't fetch ${upstream}: ${fetched.out.trim().slice(0, 200)}`);
+    // The fetch takes a while: a release may have started meanwhile.
+    const heldNow = lockHolder(file());
+    if (heldNow) return skip(`${heldNow.what} is moving main`);
     const to = text(["rev-parse", "--verify", `refs/remotes/${upstream}^{commit}`]);
     const from = text(["rev-parse", "HEAD"]);
+    // A commit that failed its tests, passed them or couldn't land here, and that main has anyway now (released, or
+    // pulled by hand), is forgotten.
+    const s = getState();
+    const has = (sha) => !!sha && git(["merge-base", "--is-ancestor", sha, from], [0, 1, 128]).status === 0;
+    const forget = Object.fromEntries([["failed", s.failed], ["passed", s.passed], ["blocked", s.blocked?.to]].filter(([, sha]) => has(sha)).map(([k]) => [k, null]));
+    if (Object.keys(forget).length) setState(forget);
+    // Main moved under the running hub, and it's on the team's line (no commits of its own, such as a release still
+    // under way): load that first, whatever the team's main has since.
+    if (startHead && from !== startHead && isAncestor(from, to) && !dirty()) return { status: "moved", from: startHead, to: from };
     if (isAncestor(to, from)) return { status: "current", head: from };
     if (!isAncestor(from, to)) return skip(`main has commits ${upstream} doesn't, so it can't fast-forward`);
     if (dirty()) return skip("main has changes that aren't committed");
     if (getState().failed === to) return { status: "failed-before", to };
+    // An update that can't land: said once in the bell (kept by commit) and in Settings, and its tests aren't run again.
+    const blockedBy = (reason) => {
+      setState({ blocked: { to, reason } });
+      return { status: "skipped", reason, blocked: to };
+    };
+    // Files that aren't committed where the team's main adds files: the fast-forward would refuse to overwrite them.
+    const key = (p) => (process.platform === "win32" ? p.toLowerCase() : p);
+    const untracked = new Set(git(["ls-files", "-z", "--others", "--exclude-standard"]).stdout.split("\0").filter(Boolean).map(key));
+    const inTheWay = git(["diff", "-z", "--no-renames", "--name-only", "--diff-filter=A", from, to]).stdout.split("\0").filter((p) => p && untracked.has(key(p)));
+    if (inTheWay.length) return blockedBy(`files that aren't committed are where it adds files: ${inTheWay.slice(0, 3).join(", ")}${inTheWay.length > 3 ? ` and ${inTheWay.length - 3} more` : ""}`);
+    if (getState().blocked) setState({ blocked: null });
     const commits = text(["log", "--format=%h%x09%an%x09%s", `${from}..${to}`]).split("\n").filter(Boolean).map((l) => {
       const [sha, author, subject] = l.split("\t");
       return { sha, author, subject };
     });
 
-    // Its tests, on the new commits, in a worktree of their own: nothing the hub runs from changes yet.
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-update-"));
-    let result;
-    try {
-      git(["worktree", "add", "--quiet", "--detach", dir, to]);
-      result = await runTests(dir);
-    } catch (err) {
-      result = { ok: false, failing: [], out: String(err?.message || err) };
-    } finally {
-      git(["worktree", "remove", "--force", dir], [0, 128]);
-      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
-      git(["worktree", "prune"], [0, 128]);
+    // Its tests, on the new commits, in a worktree of their own: nothing the hub runs from changes yet. A commit
+    // whose tests already passed here (it couldn't land then) isn't tested again.
+    let result = getState().passed === to ? { ok: true, failing: [] } : null;
+    if (!result) {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-update-"));
+      try {
+        git(["worktree", "add", "--quiet", "--detach", dir, to]);
+        result = await runTests(dir);
+      } catch (err) {
+        result = { ok: false, failing: [], out: String(err?.message || err) };
+      } finally {
+        git(["worktree", "remove", "--force", dir], [0, 128]);
+        fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+        git(["worktree", "prune"], [0, 128]);
+      }
     }
     if (!result.ok) {
       setState({ failed: to });
       return { status: "failed", from, to, commits, failing: result.failing || [] };
     }
+    setState({ passed: to });
 
     const lock = acquireLock(file(), "the hub's self-update");
     if (!lock) return skip("the release tool is moving main");
     try {
-      // Nothing moved while the tests ran.
+      // Nothing moved while the tests ran, and the hub can still restart onto it (that may have changed meanwhile).
       if (text(["rev-parse", "HEAD"]) !== from || text(["symbolic-ref", "--quiet", "--short", "HEAD"], [0, 1]) !== "main" || dirty()) {
         return skip("main changed while the tests ran");
       }
-      git(["merge", "--ff-only", "--quiet", to]);
+      const waits = beforeMove();
+      if (waits) return skip(`the hub can't restart itself now: ${waits}`);
+      try {
+        git(["merge", "--ff-only", "--quiet", to]);
+      } catch (err) {
+        return blockedBy(`git couldn't fast-forward main: ${String(err?.message || err).slice(0, 200)}`);
+      }
     } finally {
       lock.release();
     }
-    setState({ failed: null, updatedAt: new Date().toISOString(), to });
+    // The hub restarts onto it now: that's where it starts from as far as "moved" goes.
+    startHead = to;
+    setState({ failed: null, passed: null, blocked: null, updatedAt: new Date().toISOString(), to });
     return { status: "updated", from, to, commits };
   }
 

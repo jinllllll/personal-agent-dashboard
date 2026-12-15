@@ -108,25 +108,36 @@ the hub wake Atlas on this schedule** there stops the scheduled jobs altogether.
   [always-on agents](#always-on-agents) are pinned at the top.
 - **Today** (the start page, `#/`) is your day: what matters, who's on it, and how it went. See
   [Today](#today-priorities-atlas-nudges-diary) below. Your always-on agents are pinned at the top.
-- **Your AI team** (`#/team`) has three parts, under your always-on agents (pinned at the top):
-  - A **scope** control: **Today** (agents you prompted today, the default), **This week** (in the
-    last 7 days), **Flagged** and **All** (everything active within the cutoff, plus flags). It
-    applies to the agent row, the pipeline and the counts, which say when they're a share of the
-    total ("To review 9 today · 20 in all"). Anything that needs you but falls outside the scope
-    shows as a link, such as **1 more needs you**, that opens the review queue.
-  - Your agents: by default a **roster** of small white cards, one for every agent in scope, each
-    with its icon, its whole name, a status pill (Working, Needs you, To review or Idle) and one
-    line on what it's doing now. **Big cards** (the toggle on the right, remembered) shows larger
-    cards with its tasks today. For a working agent, the line is its active task's title (the
-    curator's title when there is one); hover it to see the latest raw message. Always-on agents
-    are pinned above instead, so they aren't repeated here.
-  - The **task pipeline**, with columns **Queued, Working, To review, Needs you and Done**. A Project
-    is one card that sums up its coordinator and sub-sessions. **Needs you** counts requests, like
-    every other page. A result that left To review unopened shows **Not opened** under Done. You can
-    filter the pipeline by agent. **+ New task** gives a task to an agent, or lets Atlas decide.
-    Each card gives its agent a line of its own, never cut. In a narrow window or the app's side
-    panel (under 1,050 px for the pipeline), the columns stack by urgency (**Needs you, To review,
-    Working, Queued, Done**), three cards each with **Show N more**, in the page's one scroll area.
+- **Team** (`#/team`) is the task pipeline, with your always-on agents pinned above it and your other
+  agents below. It has no title: one slim toolbar holds the rest.
+  - **The toolbar:** the **scope**: **Today** (agents you prompted today, the default), **This week**
+    (the last 7 days), **Flagged** and **All** (everything active within the cutoff, plus flags). It
+    filters the pipeline and the agents below. Then **N more need you** when something waits on you
+    off the board (outside the scope, or an always-on agent's), which opens the review queue; the
+    agent filter; and **+ New task**, which gives a task to an agent or lets Atlas decide. Ask and
+    the bell keep the right end, and **Updated 10:42** shows there only when the page is out of date.
+  - **Always on:** one compact card per [always-on agent](#always-on-agents), with no heading: its
+    emoji, its name, a status dot (filled while it works, a ring while it's idle) and one line, its
+    speech bubble. Hover the line for all of it, or click it to open it, with who wrote it and when
+    and when Atlas wakes it. A question or plan for you takes the bubble's place, with a **Needs
+    you** pill and the pipeline's buttons to answer it; a result shows **To review** and **Review**;
+    a stop shows its pill and says why. A small icon shows its loop or schedule, and its tooltip
+    says when Atlas wakes it. **Details** and the pencil (Edit) sit in the card's corner; the rest of
+    the card opens it in Copilot. Always-on agents stay out of the pipeline, its agent filter and the
+    agents below, but what they wait on you for still counts in Needs you and To review everywhere.
+  - **The task pipeline**, the page's body, with columns **Queued, Working, To review, Needs you and
+    Done**, each with its count. A Project is one card that sums up its coordinator and
+    sub-sessions. **Needs you** counts requests, like every other page. A result that left To review
+    unopened shows **Not opened** under Done. Each card shows its title and one line (hover the card
+    for both whole), its progress when it keeps a todo list, and one meta line: its agent (the name
+    wraps, never cut), when, and **Details**. In a narrow window or the app's side panel (under
+    1,050 px for the pipeline), the columns stack by urgency (**Needs you, To review, Working,
+    Queued, Done**), three cards each with **Show N more**, in the page's one scroll area.
+  - **Agents**, at the bottom: by default a **roster** of small white cards, one for every agent in
+    scope, each with its icon, its whole name, a status pill (Working, Needs you, To review or Idle)
+    and one line on what it's doing now. **Big cards** (the toggle beside the label, remembered)
+    shows larger cards with its tasks today. For a working agent, the line is its active task's title
+    (the curator's title when there is one); hover it to see the latest raw message.
   - **Progress** is a todo list's steps, in words: "3 of 5 steps", with a bar beside it, only for a
     task that keeps a todo list. Nothing else shows a percentage.
 - **Flags:** the flag button on a big agent card, a pipeline card, the agent page or a review item
@@ -212,7 +223,7 @@ the hub wake Atlas on this schedule** there stops the scheduled jobs altogether.
 ## Always-on agents
 
 Some agents should simply keep running, like one that watches a support channel for pull requests.
-Mark one **always on** and it's pinned at the top of **Today**, **Your AI team** and the one-page
+Mark one **always on** and it's pinned at the top of **Today**, **Team** and the one-page
 home, whatever the scope, whether it's hidden, and however quiet it's been. Atlas makes sure it
 keeps running.
 
@@ -715,11 +726,21 @@ The hub keeps itself up to date with the team's main: the upstream of the `main`
 - **How:** it fetches the team's main. When that has new commits `main` can fast-forward to, it
   runs the tests on them in a separate worktree first. Only when they pass does `main` fast-forward,
   and then the hub restarts once (it closes, and a sidecar starts the new one within a minute).
+  When `main` moved some other way after the hub started (a release, or a pull by hand) and has no
+  commits the team's main doesn't, the hub restarts once first, so it never runs older code than its
+  checkout has.
+- **Only when it can restart:** a sidecar must be able to start it again: the install's
+  `launch.json` names a Node and this checkout's hub that are there, the kill switch is off, and
+  some session's sidecar is live. It asks before it starts and again right before `main` moves;
+  otherwise it waits, and moves nothing; Settings → Hub says why. A hub you started by hand
+  without the extension doesn't update itself.
 - **Never:** from anything but `main`, by anything but a fast-forward (everything on the team's main
   was approved by its code owner), over uncommitted changes, when `main` has commits of its own, or
   while the release tool holds the lock they share (`.git/agent-hub.lock`).
 - **The bell** says what changed (each commit and its author), or which test failed. A failed run
-  leaves the hub as it is and isn't tried again until the team's main moves.
+  leaves the hub as it is and isn't tried again until the team's main moves. An update that passed
+  its tests but can't land (say, files that aren't committed are where it adds files) is said once,
+  in the bell and Settings → Hub, and lands when that's sorted out, without running its tests again.
 
 ## Answering from the dashboard
 
@@ -1342,7 +1363,9 @@ notifications, fake agents) and a headless Microsoft Edge with a temporary profi
 DevTools protocol with Node's built-ins. At 1440, 1280×720, 760 and 560 px wide it checks every page
 for sideways scrolling, text under 12 px, text and pills under 4.5:1, controls without a name, and
 agent names cut on cards; that Team's pipeline shows its five columns whole at 1280×720 and stacks
-them, Needs you first, at 760 and 560 px; and that **Skip to content**, Ask Atlas, a dialog and the
+them, Needs you first, at 760 and 560 px; that Team keeps always-on agents off the pipeline and its
+filter while the one waiting on you shows its question on its pinned card and still counts in Needs
+you; and that **Skip to content**, Ask Atlas, a dialog and the
 bell keep and return focus. Screenshots go to `tools/check-ui-shots/` (git-ignored). Set `EDGE_PATH`
 if Edge isn't in its usual place.
 
@@ -1379,26 +1402,34 @@ remotes are backups of it.
 
 - **It builds on the team's main.** Commits merged there since you last pulled are fast-forwarded
   into `main` (a dry run only says so), and others' commits on it are fine: they came through its
-  reviews.
+  reviews. If the release then stops before it pushes anything, `main` goes back to where it was.
 - **It stops** when:
   - the team's main no longer has the last release (its history was rewritten);
   - `main` and the team's main both moved (rebuild on it first);
   - a backup has a commit this repo doesn't;
   - a commit that isn't on the team's main isn't by one of your identities;
   - the tests fail;
-  - the public-copy gate finds anything: a token or key, an email address, a user-profile path,
-    one of your real session ids, titles or names, or one of your own patterns.
+  - GitHub has a release tag this repo doesn't (`git fetch --tags` first: the copy builds on every
+    release GitHub has);
+  - the public-copy gate finds anything in a copy that's all yours: a token or key, an email
+    address, a user-profile path, one of your real session ids, titles or names, or one of your own
+    patterns.
 - **The release commit:** it bumps `package.json` and `hub/config.mjs`, commits
   `Release <version>`, adds a lightweight tag, and checks the copy again with that commit. If
   anything fails, it takes both back.
 - **The push:** only then does it push both to each remote, the team's main first, without forcing.
+  If the team's main refuses it (it moved meanwhile), nothing has left your repo: the release is
+  taken back, and the next try builds on the team's new commits.
 - **The public copy:** it runs `node tools/release/sync.mjs`, which rewrites the history for the
   public copy the same way every time (your public identity, your text replacements, and the paths
   you keep out), checks the result, gates it again and fast-forwards the copy on GitHub with the tag.
 - **Others' work:** others' commits aren't copied as such. A release that includes them becomes one
   commit under your identity, so no teammate's name or email reaches the public history. If the
-  gate stops something in such a release, the release still goes to your remotes, and the public
-  copy waits; the result says why.
+  gate stops a copy with others' work in it that GitHub doesn't have yet, the release still goes to
+  your remotes, and the public copy waits; the result says why. The next release that passes the
+  gate carries that work: a stopped release never holds back the ones after it. A dry run checks
+  the copy as if `main` were released then (`sync.mjs --dry-run --as-release`), so it sees others'
+  work too.
 
 Everything that names you, your hosts or your repos lives in `tools/release/private.json`, which
 git ignores; start from `tools/release/private.example.json`. The gate reads your Copilot app data

@@ -303,7 +303,6 @@ kbd { font: 12px var(--font); padding: 2px 6px; border-radius: 6px; background: 
 
 /* ---------- overview ---------- */
 .overview { display: flex; flex-direction: column; gap: 16px; }
-.scopebar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
 .seg.scope { padding-left: 3px; }
 .seg.scope button { display: inline-flex; align-items: center; gap: 6px; padding: 0 12px; }
 .seg.scope button .ic { width: 13px; height: 13px; }
@@ -360,14 +359,15 @@ kbd { font: 12px var(--font); padding: 2px 6px; border-radius: 6px; background: 
   border: 1px solid var(--line); cursor: pointer; display: flex; flex-direction: column; gap: 7px; outline-offset: 1px;
 }
 .tcard:hover { box-shadow: var(--shadow); border-color: var(--line-2); }
-.tc-title { font-weight: 600; font-size: 13px; line-height: 1.3; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; word-break: break-word; }
-.tc-line { font-size: 12px; color: var(--muted); line-height: 1.35; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; word-break: break-word; }
-.tc-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; color: var(--muted); }
-.tc-right { flex: none; white-space: nowrap; }
+/* 0.14: a card's title and line show one line each (the card's tooltip has both whole), then one short meta line. */
+.tc-title { font-weight: 600; font-size: 13px; line-height: 1.3; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tc-title.whole { white-space: normal; overflow-wrap: anywhere; }
+.tc-line { font-size: 12px; color: var(--muted); line-height: 1.35; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tc-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; font-size: 12px; color: var(--muted); }
+.tc-when { flex: none; white-space: nowrap; }
+.tc-when b { color: var(--text); }
 .details-link { color: var(--muted); font-size: 12px; font-weight: 500; text-decoration: none; }
 .details-link:hover { color: var(--text); text-decoration: underline; }
-.tc-right .details-link { margin-left: 8px; }
-.tc-right b { color: var(--text); }
 .tc-done { background: color-mix(in srgb, var(--card) 70%, var(--card-2)); box-shadow: none; }
 .tc-done .tc-title { color: var(--muted); font-weight: 500; }
 .done-at { display: inline-flex; align-items: center; gap: 4px; color: var(--muted); }
@@ -1101,11 +1101,15 @@ a.ref-chip:hover { border-color: var(--muted); }
 .rcard-line { font-size: 12px; color: var(--muted); line-height: 1.35; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
 .rcard-line.t-red, .acard-now.t-red { color: var(--red-text); }
 .rcard-line .ic { width: 13px; height: 13px; vertical-align: -2px; margin-right: 4px; }
-/* UX-5: a card gives its agent a line of its own, whole: names wrap, never cut. */
-.tc-agent { display: flex; align-items: flex-start; gap: 6px; font-size: 12px; color: var(--text-2); min-width: 0; }
+/* UX-5: a card's agent is whole: its name wraps, never cut. In the meta line it takes a line of its own when it must;
+   Details stays at the right end. */
+.tc-agent { display: flex; align-items: flex-start; gap: 6px; font-size: 12px; color: var(--text-2); min-width: 0; max-width: 100%; }
 .tc-agent .av { margin-top: 1px; }
 .tc-agent-name { min-width: 0; overflow-wrap: anywhere; line-height: 1.4; }
 .tc-meta .details-link { flex: none; }
+/* When and Details stay together: beside the agent when there's room, else on a line of their own. */
+.tc-end { flex: 1 0 auto; display: flex; align-items: center; gap: 8px; }
+.tc-end .details-link { margin-left: auto; }
 .acard-name { white-space: normal; overflow-wrap: anywhere; }
 /* D10: the desktop pipeline keeps its order; under 1,050 px of panel the lanes stack by urgency (Needs you, To review,
    Working, Queued, Done), three cards each plus "Show N more", in the page's one scroll area. */
@@ -1200,3 +1204,81 @@ a.ref-chip:hover { border-color: var(--muted); }
 }
 .ao-make { align-self: flex-start; margin: -6px 0 16px; }
 .home .aon-strip { margin-bottom: 2px; }
+
+/* ---------- 0.14: Team, one slim toolbar and the pipeline as the page ---------- */
+/* For screen readers only: Team's heading and its sections' names. */
+.sr-only {
+  position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden;
+  clip-path: inset(50%); white-space: nowrap; border: 0;
+}
+/* The toolbar: the scope, what else needs you, the agent filter and New task on the left; Ask and the bell keep the
+   right end. In a narrow panel the left side wraps. */
+.head.tbar { align-items: flex-start; flex-wrap: wrap; row-gap: 8px; margin-bottom: 14px; }
+/* Its left side never squeezes the scope's tabs: when even they don't fit beside Ask and the bell, those two move
+   under it, at the right. */
+.tbar-l { flex: 1 1 0; min-height: 44px; display: flex; align-items: center; align-content: center; flex-wrap: wrap; gap: 8px 10px; }
+.tbar .head-r { margin-left: auto; }
+.tbar .seg.scope button { white-space: nowrap; }
+.tbar-l .btn.primary { height: 34px; }
+.tbar-l .chip-select { max-width: 150px; }
+@media (max-width: 640px) {
+  .tbar .seg.scope button { padding: 0 8px; gap: 4px; }
+}
+/* Always on: one compact row of cards, with no heading. */
+.aon-pin-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr)); gap: 10px; align-items: start; }
+.aon-pin {
+  position: relative; display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 6px 10px;
+  padding: 10px 12px; min-width: 0; background: var(--card); border: 1px solid var(--line); border-radius: var(--r-md); box-shadow: var(--shadow-sm);
+}
+.aon-pin:hover { border-color: var(--line-2); box-shadow: var(--shadow); }
+.aon-pin > .aon-emoji { grid-row: 1 / span 2; align-self: start; width: 38px; height: 38px; font-size: 21px; }
+.aon-pin > .aon-top { grid-column: 2; grid-row: 1; justify-content: flex-start; align-items: center; flex-wrap: wrap; gap: 4px 8px; }
+.aon-pin .aon-name { padding-top: 0; }
+.aon-pin > .aon-tools { grid-column: 3; grid-row: 1; }
+.aon-pin > .aon-line { grid-column: 2 / 4; grid-row: 2; }
+.aon-pin > .aon-more, .aon-pin > .tc-actions { grid-column: 2 / 4; }
+/* Its status: a dot while all is well (working: filled, with a halo; idle: a ring, so they differ in shape too), a
+   pill when something waits on you or it stopped. */
+.aon-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--tc); }
+.aon-dot.on { box-shadow: 0 0 0 3px var(--tb); }
+.aon-dot.t-grey { background: transparent; box-shadow: inset 0 0 0 1.5px var(--tt); }
+.aon-tools { position: relative; z-index: 2; display: flex; align-items: center; gap: 6px; align-self: start; }
+.aon-ic { display: inline-grid; place-items: center; width: 22px; height: 22px; color: var(--tt, var(--tc)); }
+.aon-ic .ic { width: 15px; height: 15px; }
+.aon-pin .aon-edit {
+  width: 26px; height: 26px; margin: 0; border: 0; border-radius: 8px; background: transparent; color: var(--muted);
+  display: inline-grid; place-items: center; cursor: pointer;
+}
+.aon-pin .aon-edit:hover { background: var(--card-2); color: var(--text); }
+.aon-pin .aon-edit .ic { width: 14px; height: 14px; }
+/* The line: its speech bubble on one line (all of it on hover; a click opens it). A question for you tints it purple;
+   a stop or an alert is a plain line in its tone. */
+.aon-line {
+  position: relative; z-index: 2; display: flex; align-items: flex-start; gap: 6px; min-width: 0; width: 100%;
+  padding: 5px 10px; border-radius: 12px; border: 1px solid var(--line-2); background: var(--card-2);
+  font-size: 12.5px; line-height: 1.4; color: var(--text); text-align: left; cursor: pointer;
+}
+.aon-line::before {
+  content: ""; position: absolute; left: -5px; top: 10px; width: 8px; height: 8px; background: inherit;
+  border-left: 1px solid; border-bottom: 1px solid; border-color: inherit; transform: rotate(45deg);
+}
+.aon-line:not(.aon-alert):hover { border-color: var(--grey); }
+.aon-line-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.aon-line[aria-expanded="true"] .aon-line-text { white-space: normal; overflow-wrap: anywhere; }
+.aon-line.quiet { color: var(--muted); }
+.aon-line.waits { background: var(--purple-bg); border-color: color-mix(in srgb, var(--purple) 35%, transparent); }
+.aon-line.aon-alert { padding: 1px 0; border-color: transparent; background: transparent; color: var(--tt); font-size: 12px; }
+.aon-line.aon-alert::before { display: none; }
+.aon-line.aon-alert > .ic { width: 14px; height: 14px; margin-top: 1px; }
+.aon-more { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.aon-more .aon-bubble { padding: 6px 10px; font-size: 12.5px; }
+.aon-by { font-size: 12px; color: var(--muted); }
+.aon-res { font-size: 12.5px; color: var(--text-2); overflow-wrap: anywhere; }
+.aon-pin > .tc-actions { position: relative; z-index: 2; margin-top: 0; }
+.aon-pin > .tc-actions .btn { flex: none; }
+/* The pipeline is the page: no title above it, so a tighter frame. */
+.panel.pipeline { padding: 14px; }
+/* The other agents, at the bottom under a small label, with the Roster | Big cards toggle. */
+.team-agents { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.team-agents-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.sec-label { margin: 0; font-size: 13px; font-weight: 600; color: var(--text-2); }

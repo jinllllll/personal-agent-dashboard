@@ -531,6 +531,8 @@
     teamView: localStorage.getItem("agenthub.teamView") === "cards" ? "cards" : "roster",
     // D10: the stacked pipeline's lanes opened past their first three cards.
     openLanes: new Set(),
+    // Team's pinned always-on cards whose line is opened to the whole bubble and the rest.
+    aoOpen: new Set(),
     rtab: "all", // review tab
     picked: new Map(), // agent key -> selected task id
     expanded: new Set(),
@@ -729,6 +731,8 @@
       el.textContent = f.text;
       el.title = f.title;
       el.classList.toggle("stale", f.stale);
+      // Team's toolbar shows it only when it's stale.
+      if (el.dataset.quiet) el.hidden = !f.stale;
     }
     const live = document.getElementById("live-sidecars");
     if (live && beat.data) live.textContent = String(beat.data.liveSidecars);
@@ -1080,33 +1084,88 @@
       case "schedule": return [[home, sep, h("span", {}, "Schedule")], "Schedule"];
       case "usage": return [[home, sep, h("span", {}, "Usage")], "Usage"];
       case "settings": return [[home, sep, h("span", {}, "Settings")], "Settings"];
-      default: return [[home, sep, h("span", {}, `Team · ${plural(visible, "agent")}`)], "Your AI team"];
+      default: return [[home, sep, h("span", {}, `Team · ${plural(visible, "agent")}`)], "Team"];
     }
   }
 
   function header() {
+    // Team has one slim toolbar instead (teamHeader).
+    if (ui.route.page === "overview") return teamHeader();
     const [crumbs, title] = titles();
+    return h("header", { class: "head" },
+      h("div", { class: "head-l" }, h("div", { class: "crumbs" }, crumbs), h("h1", { class: "title" }, title)),
+      headTools());
+  }
+
+  /** A header's right end: the "Updated" stamp, Ask Atlas and the bell. `quiet` shows the stamp only when it's stale. */
+  function headTools(quiet = false) {
     const { needs, review } = S.model.counts;
     // The bell's dot means only what waits on you. Results to review and nudges are listed inside, quietly.
     const label = needs ? needsText(needs) : "Nothing needs you";
     const f = freshness();
     const askName = `Ask ${orchName()} anything (${IS_MAC ? "⌘K" : "Ctrl+K"})`;
-    return h("header", { class: "head" },
-      h("div", { class: "head-l" }, h("div", { class: "crumbs" }, crumbs), h("h1", { class: "title" }, title)),
-      h("div", { class: "head-r" },
-        h("span", { class: `fresh${f.stale ? " stale" : ""}`, id: "fresh", title: f.title }, f.text),
-        // A11Y-5: named even when the panel is too narrow for its words.
-        h("button", { class: "ask", "data-key": "ask", "aria-label": askName, title: askName, "aria-keyshortcuts": IS_MAC ? "Meta+K" : "Control+K", "aria-haspopup": "dialog", onclick: () => openPalette() },
-          icon("sparkle", "spark"), h("span", { class: "ask-text", "aria-hidden": "true" }, `Ask ${orchName()} anything…`), h("kbd", { "aria-hidden": "true" }, IS_MAC ? "⌘K" : "Ctrl K")),
-        h("button", {
-          class: "icon-btn bell",
-          "data-key": "bell",
-          title: `${label} · ${review} to review`,
-          "aria-label": `${label}. ${review} to review.`,
-          "aria-haspopup": "dialog",
-          "aria-expanded": bell.close ? "true" : "false",
-          onclick: toggleBell,
-        }, icon("bell"), needs ? h("i", { class: "bell-dot" }) : null)));
+    return h("div", { class: "head-r" },
+      h("span", { class: `fresh${f.stale ? " stale" : ""}`, id: "fresh", title: f.title, "data-quiet": quiet ? "1" : null, hidden: quiet && !f.stale }, f.text),
+      // A11Y-5: named even when the panel is too narrow for its words.
+      h("button", { class: "ask", "data-key": "ask", "aria-label": askName, title: askName, "aria-keyshortcuts": IS_MAC ? "Meta+K" : "Control+K", "aria-haspopup": "dialog", onclick: () => openPalette() },
+        icon("sparkle", "spark"), h("span", { class: "ask-text", "aria-hidden": "true" }, `Ask ${orchName()} anything…`), h("kbd", { "aria-hidden": "true" }, IS_MAC ? "⌘K" : "Ctrl K")),
+      h("button", {
+        class: "icon-btn bell",
+        "data-key": "bell",
+        title: `${label} · ${review} to review`,
+        "aria-label": `${label}. ${review} to review.`,
+        "aria-haspopup": "dialog",
+        "aria-expanded": bell.close ? "true" : "false",
+        onclick: toggleBell,
+      }, icon("bell"), needs ? h("i", { class: "bell-dot" }) : null));
+  }
+
+  // ---------- Team's toolbar (0.14) ----------
+  // One slim row instead of a title: the scope (it filters the pipeline and the agents below), what else needs you,
+  // the agent filter and New task; then Ask and the bell.
+
+  /** What Team shows now: its scope, the always-on agents (pinned, so left out of the rest) and what else needs you. */
+  function teamCtx() {
+    const sc = scopeNow();
+    const scope = SCOPES.find((x) => x.id === ui.scope) || SCOPES[0];
+    const aoKeys = new Set(AO().agents.map((x) => x.key));
+    const agents = S.model.agents.filter((a) => sc.agents.has(a.key));
+    const others = agents.filter((a) => !aoKeys.has(a.key));
+    if (ui.agent !== "all" && !others.some((a) => a.key === ui.agent)) ui.agent = "all";
+    // "N more need you" counts what waits on you off the board: outside the scope (the hub's count), and an always-on
+    // agent's, which its pinned card shows instead.
+    const pinned = new Set(S.model.tasks.filter((t) => sc.tasks.has(t.id) && aoKeys.has(t.agentKey)).map((t) => t.id));
+    const moreNeeds = sc.moreNeeds + S.model.review.items.filter((i) => isBlocking(i) && pinned.has(i.cardId)).length;
+    return { sc, scope, aoKeys, agents, others, moreNeeds };
+  }
+
+  function teamHeader() {
+    const ctx = teamCtx();
+    const n = (id) => S.model.scopes?.[id]?.agents?.length ?? 0;
+    return h("header", { class: "head tbar" },
+      h("h1", { class: "sr-only" }, "Team"),
+      h("div", { class: "tbar-l" },
+        h("div", { class: "seg scope", role: "group", "aria-label": "Scope" }, SCOPES.map((x) => h("button", {
+          class: ui.scope === x.id ? "on" : null,
+          "aria-pressed": ui.scope === x.id ? "true" : "false",
+          title: `Agents ${x.sub}`,
+          onclick: () => setScope(x.id),
+        }, x.id === "flagged" ? icon("flag") : null, x.label, h("span", { class: "seg-n" }, n(x.id))))),
+        // Needs-you items stay one click away even when the board leaves them out.
+        ctx.moreNeeds ? h("a", { class: "more-needs", href: "#/review", title: "Open the review queue" }, h("i", { class: "pdot t-purple" }),
+          `${ctx.moreNeeds} more need${ctx.moreNeeds === 1 ? "s" : ""} you`, icon("forward")) : null,
+        h("label", { class: "chip" }, icon("people"),
+          h("select", {
+            class: "chip-select",
+            "aria-label": "Filter by agent",
+            onchange: (e) => {
+              ui.agent = e.target.value;
+              e.target.blur();
+              rerender();
+            },
+          }, h("option", { value: "all", selected: ui.agent === "all" }, "All agents"), ctx.others.map((a) => h("option", { value: a.key, selected: ui.agent === a.key }, a.name)))),
+        h("button", { class: "btn primary", "data-key": "new-task", onclick: () => openNewTask(ui.agent === "all" ? null : ui.agent) }, icon("plus"), "New task")),
+      headTools(true));
   }
 
   function banners() {
@@ -1209,10 +1268,16 @@
   // didn't wake it, for a few hours); else a schedule of its own that failed or is late (with a recent wake that woke
   // it); else that wake; else how its loop's last pass went; else when its schedule runs next.
   function aoWakeLine(x) {
+    const w = aoWakeInfo(x);
+    return w ? infoLine(w.text, { ic: w.ic, tone: w.tone, cls: "aon-wake" }) : null;
+  }
+  /** aoWakeLine's words, icon and tone: `{ text, ic, tone }`, or null. */
+  function aoWakeInfo(x) {
     const name = atlasName();
+    const line = (text, ic, tone) => ({ text, ic, tone });
     if (x.state === "stopped") {
       const stuck = x.next?.state === "stuck";
-      return infoLine(`${aoStopText(x)} ${aoNextText(x)}`.trim(), { ic: stuck ? "alert" : "clock", tone: stuck || x.rule === "error" ? "red" : "yellow", cls: "aon-wake" });
+      return line(`${aoStopText(x)} ${aoNextText(x)}`.trim(), stuck ? "alert" : "clock", stuck || x.rule === "error" ? "red" : "yellow");
     }
     const w = x.wake;
     const recent = w?.outcome && Date.now() - ms(w.outcomeAt) < RECENT_WAKE_MS ? w : null;
@@ -1225,24 +1290,31 @@
     const bad = own.find((y) => y.failing) || own.find((y) => y.overdue && y.nextRunAt);
     const l = x.loop;
     // Red first: a loop check that can't read its file, and a wake that didn't wake it, say something needs a look.
-    if (l?.missing) return infoLine("Can't read its loop file. Check the path under Edit.", { ic: "alert", tone: "red", cls: "aon-wake" });
-    if (recent?.outcome === "missed") return infoLine(`Didn't wake at ${clockOnly(recent.outcomeAt)}: ${recent.reason}.`, { ic: "alert", tone: "red", cls: "aon-wake" });
+    if (l?.missing) return line("Can't read its loop file. Check the path under Edit.", "alert", "red");
+    if (recent?.outcome === "missed") return line(`Didn't wake at ${clockOnly(recent.outcomeAt)}: ${recent.reason}.`, "alert", "red");
     if (bad) {
       const ran = bad.latestRun?.completedAt || bad.latestRun?.at;
       const text = bad.failing ? `"${bad.name}": its last run failed${ran ? ` at ${timeLabel(ran)}` : ""}.` : `"${bad.name}" was due at ${timeLabel(bad.nextRunAt)}.`;
-      return infoLine(`${text} ${wokeText}`.trim(), { ic: bad.failing ? "alert" : "clock", tone: "yellow", cls: "aon-wake" });
+      return line(`${text} ${wokeText}`.trim(), bad.failing ? "alert" : "clock", "yellow");
     }
-    if (wokeText) return infoLine(wokeText, { ic: "check", tone: "green", cls: "aon-wake" });
+    if (wokeText) return line(wokeText, "check", "green");
     if (l?.last) {
       const failed = l.failedRun > 0;
       const when = l.last.startedAt ? ` at ${timeLabel(l.last.startedAt)}` : "";
-      return infoLine(`Last loop pass${when}${l.last.outcome ? `: ${l.last.outcome}` : ""}.${failed ? ` ${plural(l.failedRun, "failed pass", "failed passes")} in a row.` : ""}`,
-        { ic: failed ? "alert" : "repeat", tone: failed ? "red" : "green", cls: "aon-wake" });
+      return line(`Last loop pass${when}${l.last.outcome ? `: ${l.last.outcome}` : ""}.${failed ? ` ${plural(l.failedRun, "failed pass", "failed passes")} in a row.` : ""}`,
+        failed ? "alert" : "repeat", failed ? "red" : "green");
     }
     const s = own.filter((y) => y.nextRunAt).sort((a, b) => ms(a.nextRunAt) - ms(b.nextRunAt))[0];
-    if (s) return infoLine(`"${s.name}" runs next at ${timeLabel(s.nextRunAt)}.`, { ic: "repeat", tone: "green", cls: "aon-wake" });
+    if (s) return line(`"${s.name}" runs next at ${timeLabel(s.nextRunAt)}.`, "repeat", "green");
     // "Needs you" is its pill already; the rest (no session, archived…) says why it can't be woken.
-    return x.why && x.state !== "needs" ? infoLine(x.why, { ic: "help", tone: "grey", cls: "aon-wake" }) : null;
+    return x.why && x.state !== "needs" ? line(x.why, "help", "grey") : null;
+  }
+  /** When Atlas wakes them, for a tooltip: its working hours, or that its schedule is off. */
+  function aoWatchText() {
+    const w = AO().watch;
+    if (!w) return null;
+    return w.on === false ? `${atlasName()}'s schedule is off (Settings, ${atlasName()}), so nothing wakes it.`
+      : `${atlasName()} wakes it when it stops, ${hhmm(w.from)} to ${hhmm(w.until)} on weekdays.`;
   }
   function aoCard(x) {
     const session = x.sessionId && SESSION_UUID.test(x.sessionId) ? x.sessionId : null;
@@ -1284,6 +1356,91 @@
     return h("section", { class: "aon-strip", "aria-label": "Always on", "data-key": "ao-strip" },
       h("div", { class: "aon-head" }, h("h2", { class: "panel-title" }, "Always on"), sub ? h("span", { class: "muted small" }, sub) : null),
       h("div", { class: "aon-list", role: "list" }, A.agents.map(aoCard)));
+  }
+  // Team's pinned row (0.14): one compact card per always-on agent, with no heading. Its emoji, name and a status dot,
+  // then one line: its bubble. What waits on you comes first: a question takes the bubble's place, with the pipeline's
+  // buttons to answer it, and a result to review gets its pill and Review. A stop, or a wake or loop gone wrong, says
+  // why instead. Its loop or schedule is a small icon whose tooltip also says when Atlas wakes it. A click on the line
+  // opens it whole, with who wrote it and when; the rest of the card opens the agent in Copilot.
+  function aoPins() {
+    const A = AO();
+    if (!A.agents.length) return null;
+    return h("section", { class: "aon-pins", "aria-labelledby": "aon-pins-h", "data-key": "ao-pins" },
+      h("h2", { class: "sr-only", id: "aon-pins-h" }, "Always on"),
+      h("div", { class: "aon-pin-list", role: "list" }, A.agents.map(aoPin)));
+  }
+  function aoPin(x) {
+    const session = x.sessionId && SESSION_UUID.test(x.sessionId) ? x.sessionId : null;
+    const mine = S.model.review.items.filter((i) => i.agentKey === x.key);
+    const asks = mine.filter(isBlocking);
+    const ask = asks[0] || null;
+    const result = ask ? null : mine.find((i) => !isBlocking(i)) || null;
+    const [tone, word] = aoWord(x);
+    const calm = !ask && !result && (x.state === "working" || x.state === "idle");
+    const said = ask ? "Needs you" : result ? (result.type === "error" ? "Failed" : "To review") : word;
+    const status = ask ? pill("purple", asks.length > 1 ? `Needs you · ${asks.length}` : "Needs you")
+      : result ? itemPill(result)
+      : calm ? h("i", { class: `aon-dot t-${tone}${x.state === "working" ? " on" : ""}`, role: "img", "aria-label": word, title: word })
+      : pill(tone, word);
+    const wake = aoWakeInfo(x);
+    const alarm = !ask && wake && (x.state === "stopped" || wake.tone === "red") ? wake : null;
+    const b = x.bubble;
+    const byline = b ? `${b.by === "atlas" ? atlasName() : b.by === "loop" ? "From its loop" : "From its activity"} · ${clockOnly(b.at)}` : null;
+    const watch = aoWatchText();
+    const off = AO().watch?.on === false;
+    const open = ui.aoOpen.has(x.key);
+    const text = ask ? itemLine(ask) || TYPE_LABEL[ask.type] : alarm ? alarm.text : b ? b.text : "Nothing yet today.";
+    // The small icon: its loop or schedule, else that it's always on (a warning when Atlas's schedule is off).
+    const ic = wake && !alarm ? wake : watch ? { ic: off ? "alert" : "bolt", tone: off ? "yellow" : "grey" } : null;
+    const icText = [wake && !alarm ? wake.text : null, watch].filter(Boolean).join(" ");
+    return h("div", { class: `aon-pin${open ? " open" : ""}`, role: "listitem", "data-key": `ao:${x.key}`, "data-session": session },
+      // The card's one button covers it, so the card opens the agent; the line, Details and Edit sit above it.
+      h("button", {
+        class: "aon-open",
+        title: session ? `Open ${x.name} in Copilot` : `Open ${x.name}'s page`,
+        "aria-label": `${x.name}, ${said}${session ? "" : ". Opens its page"}`,
+        onclick: (e) => openSession(e, session, agentHref(x.key)),
+      }),
+      h("span", { class: "aon-emoji", role: "img", "aria-label": x.emojiName }, x.emoji),
+      h("div", { class: "aon-top" }, h("span", { class: "aon-name" }, x.name), status),
+      h("div", { class: "aon-tools" },
+        ic ? h("span", { class: `aon-ic t-${ic.tone}`, role: "img", "aria-label": icText, title: icText }, icon(ic.ic)) : null,
+        detailsLink(agentHref(x.key)),
+        h("button", {
+          class: "aon-edit",
+          title: "Edit",
+          "aria-label": `Edit ${x.name}'s always-on settings`,
+          onclick: (e) => {
+            e.stopPropagation();
+            openAlwaysOn(x);
+          },
+        }, icon("edit"))),
+      h("button", {
+        class: `aon-line${ask ? " waits" : alarm ? ` aon-alert t-${alarm.tone}` : b ? "" : " quiet"}`,
+        "aria-expanded": open ? "true" : "false",
+        title: open ? null : [text, ask || alarm ? null : byline].filter(Boolean).join("\n"),
+        onclick: () => {
+          if (open) ui.aoOpen.delete(x.key);
+          else ui.aoOpen.add(x.key);
+          rerender();
+        },
+      }, alarm ? icon(alarm.ic) : null, h("span", { class: "aon-line-text" }, text)),
+      open ? h("div", { class: "aon-more" },
+        (ask || alarm) && b ? h("div", { class: "aon-bubble" }, b.text) : null,
+        byline ? h("div", { class: "aon-by" }, byline) : null,
+        result ? h("div", { class: "aon-res" }, itemLine(result)) : null,
+        wake && !alarm ? infoLine(wake.text, { ic: wake.ic, tone: wake.tone, cls: "aon-wake" }) : null,
+        watch ? infoLine(watch, { ic: off ? "alert" : "clock", tone: off ? "yellow" : "grey", cls: "aon-wake" }) : null) : null,
+      ask ? pinAsk(ask) : result ? h("div", { class: "tc-actions" }, h("button", { class: "btn sm soft", onclick: () => go(reviewHref(result.id)) }, "Review")) : null);
+  }
+  // An always-on agent's request, answered from its pinned card with the pipeline's buttons for it. A blocked
+  // automation has no card: it's settled in the app.
+  function pinAsk(i) {
+    const t = i.cardId ? D.tasks.get(i.cardId) : null;
+    const n = t?.needs?.find((y) => y.requestId === i.requestId && (y.taskId || t.id) === i.taskId);
+    if (t && n) return needButtons(t, n);
+    return h("div", { class: "tc-actions" }, openInCopilot(i.sessionId, "btn sm primary", "Open in Copilot"),
+      h("button", { class: "btn sm soft", onclick: () => go(reviewHref(i.id)) }, "Review"));
   }
   // On an agent's page: keep it always on, or its emoji and Edit once it is. Both share a key, so focus stays here
   // when one becomes the other.
@@ -1375,25 +1532,13 @@
         h("button", { class: "btn primary", onclick: (e) => save(e.currentTarget) }, "Save")]);
   }
 
-  // ---------- page: overview ("Your AI team") ----------
+  // ---------- page: Team (the overview) ----------
+  // 0.14: the always-on agents pinned in one compact row, then the task pipeline as the page's body, then the other
+  // agents. The scope, the agent filter and New task are in the toolbar (teamHeader).
 
   function pageOverview() {
-    const sc = scopeNow();
-    const scope = SCOPES.find((x) => x.id === ui.scope) || SCOPES[0];
-    const agents = S.model.agents.filter((a) => sc.agents.has(a.key));
-    // Always-on agents are pinned above, so the roster and the big cards leave them out.
-    const cards = agents.filter((a) => !a.alwaysOn);
-    // P5: every agent as a small card by default; the big cards sit behind the toggle, which is remembered.
-    const roster = ui.teamView !== "cards";
-    return h("div", { class: "overview" },
-      alwaysOnStrip(),
-      scopeBar(sc),
-      cards.length
-        ? roster ? h("div", { class: "roster", role: "list", "aria-label": "Your agents" }, cards.map(rosterCard))
-          : h("div", { class: "strip", "data-scroll": "strip" }, cards.map(agentCard))
-        : agents.length ? null
-        : emptyCard(scope.empty[0], scope.empty[1], ...(ui.scope === "all" ? [] : [h("button", { class: "btn soft", onclick: () => setScope("all") }, "Show all")])),
-      pipeline(agents, sc, scope));
+    const ctx = teamCtx();
+    return h("div", { class: "overview" }, aoPins(), pipeline(ctx), teamAgents(ctx));
   }
 
   function setTeamView(view) {
@@ -1402,21 +1547,21 @@
     rerender();
   }
 
-  function scopeBar(sc) {
-    const n = (id) => S.model.scopes?.[id]?.agents?.length ?? 0;
-    return h("div", { class: "scopebar" },
-      h("div", { class: "seg scope", role: "group", "aria-label": "Show agents" }, SCOPES.map((x) => h("button", {
-        class: ui.scope === x.id ? "on" : null,
-        "aria-pressed": ui.scope === x.id ? "true" : "false",
-        title: `Agents ${x.sub}`,
-        onclick: () => setScope(x.id),
-      }, x.id === "flagged" ? icon("flag") : null, x.label, h("span", { class: "seg-n" }, n(x.id))))),
-      h("div", { class: "grow" }),
-      // Needs-you items stay one click away even when the scope leaves them out.
-      sc.moreNeeds ? h("a", { class: "more-needs", href: "#/review", title: "Open the review queue" }, h("i", { class: "pdot t-purple" }),
-        `${sc.moreNeeds} more need${sc.moreNeeds === 1 ? "s" : ""} you`, icon("forward")) : null,
-      h("div", { class: "seg view", role: "group", "aria-label": "How agents are shown" }, [["roster", "Roster", "Every agent as a small card"], ["cards", "Big cards", "Bigger cards with what each is doing"]]
-        .map(([id, label, title]) => h("button", { class: ui.teamView === id ? "on" : null, "aria-pressed": ui.teamView === id ? "true" : "false", title, onclick: () => setTeamView(id) }, label))));
+  // The agents in scope, at the bottom: P5's roster of small cards by default, the big cards behind the toggle
+  // (remembered). Always-on agents are pinned at the top instead.
+  function teamAgents(ctx) {
+    const { agents, others, scope } = ctx;
+    if (!others.length) {
+      return agents.length ? null
+        : emptyCard(scope.empty[0], scope.empty[1], ...(ui.scope === "all" ? [] : [h("button", { class: "btn soft", onclick: () => setScope("all") }, "Show all")]));
+    }
+    const roster = ui.teamView !== "cards";
+    return h("section", { class: "team-agents", "aria-labelledby": "team-agents-h" },
+      h("div", { class: "team-agents-head" }, h("h2", { class: "sec-label", id: "team-agents-h" }, "Agents"),
+        h("div", { class: "seg view", role: "group", "aria-label": "How agents are shown" }, [["roster", "Roster", "Every agent as a small card"], ["cards", "Big cards", "Bigger cards with what each is doing"]]
+          .map(([id, label, title]) => h("button", { class: ui.teamView === id ? "on" : null, "aria-pressed": ui.teamView === id ? "true" : "false", title, onclick: () => setTeamView(id) }, label)))),
+      roster ? h("div", { class: "roster", role: "list", "aria-label": "Your agents" }, others.map(rosterCard))
+        : h("div", { class: "strip", "data-scroll": "strip" }, others.map(agentCard)));
   }
 
   // What a sessionless automation can't open in Copilot shows instead: its schedule's last error, inline.
@@ -1470,42 +1615,25 @@
       stepsBar(a.todo, TONE[a.status] || "blue"));
   }
 
-  function pipeline(agents, sc, scope) {
+  function pipeline(ctx) {
     const by = Object.fromEntries(COLUMNS.map((c) => [c.id, []]));
-    if (ui.agent !== "all" && !agents.some((a) => a.key === ui.agent)) ui.agent = "all";
+    // Always-on agents live in their pinned row: their tasks, sub-sessions and queued runs stay off the board.
     for (const t of S.model.tasks) {
-      if (sc.tasks.has(t.id) && (ui.agent === "all" || t.agentKey === ui.agent)) by[t.column]?.push(t);
+      if (ctx.sc.tasks.has(t.id) && !ctx.aoKeys.has(t.agentKey) && (ui.agent === "all" || t.agentKey === ui.agent)) by[t.column]?.push(t);
     }
     by.queued.sort((a, b) => ms(a.startsAt || a.createdAt) - ms(b.startsAt || b.createdAt));
     by.working.sort((a, b) => ms(b.lastEventAt) - ms(a.lastEventAt));
     by.review.sort((a, b) => ms(b.readyAt) - ms(a.readyAt));
     by.needs.sort((a, b) => ms(a.needs[0]?.since) - ms(b.needs[0]?.since));
     by.done.sort((a, b) => ms(b.doneAt) - ms(a.doneAt));
-    const count = COLUMNS.reduce((n, c) => n + by[c.id].length, 0);
-    // The scope's share of the two totals every page shows, saying which is which when they differ.
-    const all = S.model.counts;
-    const scoped = (n, total) => (n === total ? `${total}` : `${n} ${scope.word} · ${total} in all`);
     // A result to review can sit on a card that's in another column (a Project that also waits on you): it still
     // counts under To review, with a line saying where it is.
     const onBoard = new Set(COLUMNS.flatMap((c) => by[c.id].map((t) => t.id)));
     const inReview = new Set(by.review.map((t) => t.id));
     const elsewhere = S.model.review.items.filter((i) => !isBlocking(i) && onBoard.has(i.cardId) && !inReview.has(i.cardId));
-    const agentSelect = h("label", { class: "chip" }, icon("people"),
-      h("select", {
-        class: "chip-select",
-        "aria-label": "Filter by agent",
-        onchange: (e) => {
-          ui.agent = e.target.value;
-          e.target.blur();
-          rerender();
-        },
-      }, h("option", { value: "all", selected: ui.agent === "all" }, "All agents"), agents.map((a) => h("option", { value: a.key, selected: ui.agent === a.key }, a.name))));
-    return h("section", { class: "panel pipeline" },
-      h("div", { class: "panel-head" },
-        h("div", {}, h("h2", { class: "panel-title" }, "Task pipeline"),
-          h("div", { class: "sub" }, `${plural(count, "task")} ${scope.sub} · Needs you ${scoped(sc.needs, all.needs)} · To review ${scoped(sc.review, all.review)}`)),
-        h("div", { class: "row gap" }, agentSelect,
-          h("button", { class: "btn primary", onclick: () => openNewTask(ui.agent === "all" ? null : ui.agent) }, icon("plus"), "New task"))),
+    // No title or counts above it: each column says its own.
+    return h("section", { class: "panel pipeline", "aria-labelledby": "pipeline-h" },
+      h("h2", { class: "sr-only", id: "pipeline-h" }, "Task pipeline"),
       h("div", { class: "kanban" }, COLUMNS.map((c) => column(c, by[c.id], c.id === "review" ? elsewhere : []))));
   }
 
@@ -1553,8 +1681,8 @@
     const ask = t.column === "review" ? t.result?.ask : null;
     const line = project && t.column !== "review" ? t.oneLiner : t.column === "needs" ? need?.text : t.column === "working" || t.column === "queued" ? t.oneLiner
       : t.column === "review" ? (ask ? `“${ask.text}”` : t.result?.line || t.oneLiner) : null;
-    // UX-5: the agent gets its own line, whole and wrapping, never cut; a Project's card names the sub-session it's
-    // about. A card whose title already names its agent skips the line.
+    // UX-5: the agent's name is whole, wrapping, never cut; a Project's card names the sub-session it's about. A card
+    // whose title already names its agent shows only its avatar.
     const who = project
       ? need?.via || (t.sessions?.total ? `${plural(t.sessions.total, "sub-session")}${t.sessions.working > 1 ? ` · ${t.sessions.working} working` : ""}` : "Project")
       : a?.name || "Unknown agent";
@@ -1565,17 +1693,21 @@
       tabindex: "0",
       "data-key": `task:${t.id}`,
       "data-session": taskSession(t),
-      title: (project ? t.detail : null) || t.oneLiner || t.title,
+      // The title and the line show one line each: the tooltip has both whole.
+      title: [...new Set([t.title, (project ? t.detail : null) || line || t.oneLiner].filter(Boolean))].join("\n"),
       onclick: (e) => openSession(e, taskSession(t), hubTaskHref(t)),
       // Enter on a button inside the card (flag, Answer, Approve) belongs to that button.
       onkeydown: (e) => e.target === e.currentTarget && onEnter((ev) => openSession(ev, taskSession(t), hubTaskHref(t)))(e),
     },
-    // Queued runs and requests are replaced when they start, so only their agent can carry a flag.
-    h("div", { class: "tc-head" }, h("div", { class: "tc-title" }, t.title), t.kind === "scheduled" || t.kind === "request" ? null : flagTask(t.id, t.flagged, t.title)),
-    namesAgent ? null : h("div", { class: "tc-agent", title: project ? t.focus?.title || a?.name : null }, avatar(a, "xs"), h("span", { class: "tc-agent-name" }, who)),
+    // Queued runs and requests are replaced when they start, so only their agent can carry a flag. A title that is the
+    // agent's name (a Project's, or one that names its agent) wraps whole: names are never cut.
+    h("div", { class: "tc-head" }, h("div", { class: `tc-title${project || namesAgent ? " whole" : ""}` }, t.title), t.kind === "scheduled" || t.kind === "request" ? null : flagTask(t.id, t.flagged, t.title)),
     line ? h("div", { class: `tc-line${ask ? " tc-ask" : ""}` }, ask ? [h("span", { class: "pill t-orange pill-outline tc-ask-pill" }, "Asks you"), " ", line] : line) : null,
     t.column === "working" ? stepsBar(t.todo, "blue") : null,
-    h("div", { class: "tc-meta" }, h("span", { class: "tc-right" }, right), detailsLink(hubTaskHref(t))),
+    // 0.14: one short meta line: the agent (its name wraps onto a line of its own when it must, never cut), when, Details.
+    h("div", { class: "tc-meta" },
+      h("span", { class: "tc-agent", title: project ? t.focus?.title || a?.name : null }, avatar(a, "xs"), namesAgent ? null : h("span", { class: "tc-agent-name" }, who)),
+      h("span", { class: "tc-end" }, right ? h("span", { class: "tc-when" }, right) : null, detailsLink(hubTaskHref(t)))),
     (t.column === "review" || t.column === "done") && t.result?.prs?.length ? h("div", { class: "tc-prs" }, t.result.prs.slice(0, 3).map(prLink)) : null,
     t.column === "needs" && need ? needButtons(t, need) : null);
   }
@@ -2605,6 +2737,8 @@
     const u = S.hub.update;
     if (!u) return "Off: this hub doesn't update itself";
     if (S.planner?.settings?.auto_update === false) return "Off (turn it on below)";
+    if (u.waiting) return `On, but waiting: the hub can't restart itself now (${u.waiting})`;
+    if (u.blocked) return `On, but the team's main at ${String(u.blocked.to || "").slice(0, 7)} can't land here: ${u.blocked.reason}`;
     if (u.failed) return `On. The team's main at ${String(u.failed).slice(0, 7)} failed its tests here, so the hub stays as it is until main moves`;
     return u.updatedAt ? `On. Last updated ${timeLabel(u.updatedAt)}, to ${String(u.to || "").slice(0, 7)}` : "On, from the team's main (main's upstream)";
   }

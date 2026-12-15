@@ -3129,17 +3129,48 @@ export async function startHub(options = {}) {
       getState: () => store.getSetting("self_update") || {},
       setState: (patch) => store.setSetting("self_update", { ...(store.getSetting("self_update") || {}), ...patch }),
       ...(options.selfUpdate.runTests ? { runTests: options.selfUpdate.runTests } : {}),
+      // Asked again right before main moves: the tests take minutes, and meanwhile you may have turned self-update off,
+      // or the last live sidecar may have gone.
+      beforeMove: () => (planner.settings().auto_update === false ? "it was turned off in Settings" : cantRestart()),
     })
     : null;
   let updateRunning = false;
   let lastUpdateCheck = 0;
   let lastSkip = null;
+  // A self-update closes the hub so that a sidecar starts the new code, so it only runs when one will: the install's
+  // launch.json starts this checkout's hub, the kill switch is off and some session's sidecar is live. Otherwise it
+  // waits, and nothing moves (main moving without a restart would serve new pages from old server code).
+  function restartBlock() {
+    let launch = null;
+    try {
+      launch = JSON.parse(fs.readFileSync(path.join(home, "launch.json"), "utf8"));
+    } catch {}
+    if (!launch || launch.autostart === false) return "no sidecar starts the hub again (launch.json is missing, or autostart is off)";
+    // What a sidecar checks before it starts the hub (extension.mjs, ensureHub).
+    const node = String(launch.node || "");
+    const script = String(launch.script || "");
+    if (!path.isAbsolute(node) || !path.isAbsolute(script) || !fs.existsSync(node) || !fs.existsSync(script)) return "launch.json doesn't name a Node and a hub that are there";
+    const same = (a, b) => (process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b);
+    if (!same(path.resolve(script), path.resolve(options.selfUpdate.root, "hub", "server.mjs"))) return "the sidecars start a hub from another folder";
+    if (fs.existsSync(path.join(home, "disabled"))) return "the kill switch is on";
+    if (!views().some((v) => v.live)) return "no session's sidecar is live to start it again";
+    return null;
+  }
+  const cantRestart = options.selfUpdate?.restartBlock ?? restartBlock;
   async function tickUpdate({ force = false } = {}) {
     if (!updater || updateRunning || closed) return null;
     const s = planner.settings();
     if (s.auto_update === false) return null;
     if (!force && (!inWatchHours(clock(), s) || Date.now() - lastUpdateCheck < UPDATE_EVERY_MS)) return null;
     lastUpdateCheck = Date.now();
+    const state = () => store.getSetting("self_update") || {};
+    const waits = cantRestart();
+    if ((state().waiting || null) !== waits) store.setSetting("self_update", { ...state(), waiting: waits });
+    if (waits) {
+      if (waits !== lastSkip) log(`[agent-hub] self-update waits: ${waits}`);
+      lastSkip = waits;
+      return { status: "skipped", reason: `the hub can't restart itself: ${waits}` };
+    }
     updateRunning = true;
     try {
       const r = await updater.check();
@@ -3152,6 +3183,12 @@ export async function startHub(options = {}) {
         }, true);
         log(`[agent-hub] self-update: ${r.from.slice(0, 7)} -> ${r.to.slice(0, 7)} (${n} commit${n === 1 ? "" : "s"}); restarting`);
         options.selfUpdate.restart?.();
+      } else if (r.status === "moved") {
+        // A release (or a pull by hand) moved main under the running hub: load it once, unless self-update was turned
+        // off while this check ran.
+        if (planner.settings().auto_update === false) return r;
+        log(`[agent-hub] main moved to ${r.to.slice(0, 7)} since the hub started on ${r.from.slice(0, 7)}; restarting to load it`);
+        options.selfUpdate.restart?.();
       } else if (r.status === "failed") {
         planner.recordNudge({
           key: `update-failed:${r.to}`, kind: "update-failed", day: planner.today(), title: "An update to Agent Hub didn't pass its tests",
@@ -3159,6 +3196,12 @@ export async function startHub(options = {}) {
           link: "#/settings",
         }, true);
         log(`[agent-hub] self-update: ${r.to.slice(0, 7)} failed its tests: ${r.failing.join("; ") || "(none named)"}`);
+      } else if (r.status === "skipped" && r.blocked) {
+        planner.recordNudge({
+          key: `update-blocked:${r.blocked}`, kind: "update-failed", day: planner.today(), title: "An update to Agent Hub can't land",
+          body: `${r.reason[0].toUpperCase()}${r.reason.slice(1)}. The hub stays as it is until that's sorted out (Settings → Hub).`, link: "#/settings",
+        }, true);
+        if (r.reason !== lastSkip) log(`[agent-hub] self-update blocked: ${r.reason}`);
       } else if (r.status === "skipped" && r.reason !== lastSkip) log(`[agent-hub] self-update skipped: ${r.reason}`);
       lastSkip = r.status === "skipped" ? r.reason : null;
       return r;

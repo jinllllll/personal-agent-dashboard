@@ -7,6 +7,8 @@
 //   - Team's pipeline shows all five columns whole at 1280×720, and at 760 and 560 px stacks its lanes, Needs you
 //     first, three cards each, in the page's one scroll area;
 //   - cards never cut agent names, text is at least 12 px, pills reach 4.5:1, and every control has a name.
+// Team's always-on agents are pinned, never on the pipeline or in its filter; the one waiting on you shows its question
+// on its card with a way to answer, and still counts in Needs you and "N more need you".
 // Then the palette, a dialog and the bell must take focus, keep Tab inside and give focus back, and "Skip to content"
 // must lead to the page. Screenshots go to tools/check-ui-shots/ (git-ignored). Without Edge it says so and passes.
 import { spawn } from "node:child_process";
@@ -63,7 +65,9 @@ async function fixtureHub(home) {
     ev("agenthub.todos", { rows: [["Read the spec", "done"], ["Write the exporter", "done"], ["Add tests", "in_progress"], ["Open the PR", "pending"], ["Update the docs", "pending"]].map(([title, status], i) => ({ id: `t${i}`, title, status })) }, -10),
     ev("assistant.intent", { intent: "Adding tests" }, -5),
   ]);
-  await session(SID(3), "Platypus migration", [ev("user.message", { content: "Start the platypus migration" }, -15), ev("assistant.turn_start", {}, -14), ev("assistant.intent", { intent: "Reading the old schema" }, -3)]);
+  await session(SID(3), "Platypus migration", [ev("user.message", { content: "Start the platypus migration" }, -15), ev("assistant.turn_start", {}, -14),
+    ev("agenthub.todos", { rows: [["Read the old schema", "done"], ["Write the migration", "in_progress"], ["Run it on staging", "pending"]].map(([title, status], i) => ({ id: `p${i}`, title, status })) }, -6),
+    ev("assistant.intent", { intent: "Reading the old schema" }, -3)]);
   await result(SID(4), "Quokka index rebuild", "Rebuild the quokka index", "Rebuilt the quokka index.\n\nAll four shards are green.", -60);
   await result(SID(5), "Bilby report", "Draft the bilby report", "Drafted the bilby report.\n\nShould I send it to the team?", -50);
   await result(SID(6), "Echidna notes", "Tidy the echidna notes", "Tidied the echidna notes and moved them to the wiki.", -45);
@@ -86,6 +90,11 @@ async function fixtureHub(home) {
     ev("user.message", { content: "Run the emu nightly build" }, -30), ev("assistant.turn_start", {}, -29),
     ev("session.error", { message: "The model call failed" }, -25),
   ]);
+  // An agent that isn't always on and waits on you: its card is in the pipeline's Needs you.
+  await session(SID(12), "Bandicoot access request", [
+    ev("user.message", { content: "Set up the bandicoot staging access" }, -35), ev("assistant.turn_start", {}, -34),
+    ev("user_input.requested", { requestId: "q2", question: "Grant the bandicoot service read access to the staging bucket?" }, -12),
+  ]);
   const kiwiRuns = path.join(home, "kiwi-runs", "runs.jsonl");
   fs.mkdirSync(path.dirname(kiwiRuns), { recursive: true });
   fs.writeFileSync(kiwiRuns, [-65, -45, -25, -5].map((min) => JSON.stringify({ runId: `k${-min}`, startedUtc: at(min), completedUtc: at(min + 4), outcome: "completed", exitCode: 0 })).join("\n") + "\n");
@@ -95,7 +104,9 @@ async function fixtureHub(home) {
   await call("PUT", "/api/curator/overlay", {
     agents: [
       { key: "fx-numbat", name: "Numbat release coordinator for the beta and stable rings", icon: "rocket", color: "purple", session_ids: [SID(1)], target_session_id: SID(1) },
-      { key: "fx-wombat", name: "Wombat exporter", icon: "code", color: "blue", session_ids: [SID(2), SID(3)], target_session_id: SID(2) },
+      { key: "fx-wombat", name: "Wombat exporter", icon: "code", color: "blue", session_ids: [SID(2)], target_session_id: SID(2) },
+      { key: "fx-platypus", name: "Platypus migration agent", icon: "database", color: "indigo", session_ids: [SID(3)], target_session_id: SID(3) },
+      { key: "fx-bandicoot", name: "Bandicoot access and permissions helper", icon: "shield", color: "pink", session_ids: [SID(12)], target_session_id: SID(12) },
       { key: "fx-quokka", name: "Quokka index and search maintenance agent", icon: "search", color: "green", session_ids: [SID(4), SID(6), SID(9)], target_session_id: SID(4) },
       { key: "fx-bilby", name: "Bilby reporter", icon: "chart", color: "orange", session_ids: [SID(5), SID(7), SID(8)], target_session_id: SID(5) },
       { key: "fx-kiwi", name: "Kiwi review desk", icon: "search", color: "teal", session_ids: [SID(10)], target_session_id: SID(10) },
@@ -247,7 +258,7 @@ function pageChecks(expect) {
     const name = (el.getAttribute("aria-label") || labelled || (el.labels ? [...el.labels].map((l) => l.textContent).join(" ") : "") || el.textContent || el.getAttribute("title") || el.getAttribute("placeholder") || "").trim();
     if (!name) out.unnamed.push(`${describe(el)}${el.type ? `[${el.type}]` : ""} in “${(el.closest(".card, .panel, section")?.querySelector("h2, h3, .flabel")?.textContent || "").trim().slice(0, 40)}”`);
   }
-  for (const el of document.querySelectorAll("#app .rcard-name, #app .tc-agent-name, #app .acard-name, #app .hrow-name, #app .aon-name")) {
+  for (const el of document.querySelectorAll("#app .rcard-name, #app .tc-agent-name, #app .tc-title.whole, #app .acard-name, #app .hrow-name, #app .aon-name")) {
     if (!shown(el)) continue;
     if (el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1) out.cutNames.push(`“${el.textContent.trim().slice(0, 40)}”`);
   }
@@ -343,6 +354,47 @@ async function main() {
       await sleep(300);
     }
 
+    // Always on (0.14): pinned at the top, never on the board, and left out of the agent filter. The one that waits on
+    // you shows its question on its card with a way to answer it, and still counts in Needs you (the bell) and in
+    // "N more need you". Its line opens with a click.
+    await size(1440, 900);
+    await go("#/team");
+    const ao = await evaluate((pinnedIds, otherId) => {
+      const pin = document.querySelector('[data-key="ao:fx-numbat"]');
+      const onBoard = [...document.querySelectorAll(".pipeline .tcard")].map((c) => c.dataset.session);
+      return {
+        pins: document.querySelectorAll(".aon-pin").length,
+        question: pin?.querySelector(".aon-line")?.textContent || "",
+        pill: pin?.querySelector(".aon-top .pill")?.textContent || "",
+        buttons: [...(pin?.querySelectorAll(".tc-actions a, .tc-actions button") || [])].map((b) => b.textContent.trim()),
+        onBoard: pinnedIds.filter((id) => onBoard.includes(id)),
+        bell: document.querySelector('[data-key="bell"]')?.getAttribute("aria-label") || "",
+        more: document.querySelector(".more-needs")?.textContent || "",
+        filter: [...document.querySelectorAll('select[aria-label="Filter by agent"] option')].map((o) => o.value),
+        other: [...document.querySelectorAll(".k-needs .tcard")].some((c) => c.dataset.session === otherId),
+      };
+    }, [SID(1), SID(2), SID(10), SID(11)], SID(12));
+    if (ao.pins !== 4) fail("always on", `${ao.pins} pinned cards, not 4`);
+    if (!/Ship the numbat build/.test(ao.question)) fail("always on", `the card that waits on you shows “${ao.question}”, not its question`);
+    if (!/Needs you/.test(ao.pill)) fail("always on", `the card that waits on you says “${ao.pill}”`);
+    if (!ao.buttons.some((b) => /^(Answer|Approve|Open|Open in Copilot|Review)$/.test(b))) fail("always on", `the card that waits on you has no way to answer (${ao.buttons.join(", ") || "no buttons"})`);
+    if (ao.onBoard.length) fail("always on", `always-on sessions on the pipeline: ${ao.onBoard.join(", ")}`);
+    if (!/^2 need you/.test(ao.bell)) fail("always on", `the bell says “${ao.bell}”, not 2 need you`);
+    if (!/1 more needs you/.test(ao.more)) fail("always on", `the toolbar says “${ao.more || "nothing"}”, not 1 more needs you`);
+    if (ao.filter.some((k) => ["fx-wombat", "fx-numbat", "fx-kiwi", "fx-emu"].includes(k))) fail("always on", "the agent filter lists an always-on agent");
+    if (!ao.other) fail("always on", "the agent that isn't always on has no card in Needs you");
+    await evaluate("document.querySelector('[data-key=\"ao:fx-wombat\"] .aon-line').click(), true");
+    await sleep(400);
+    const opened = await evaluate("(() => { const p = document.querySelector('[data-key=\"ao:fx-wombat\"]'); return { exp: p?.querySelector('.aon-line')?.getAttribute('aria-expanded'), more: !!p?.querySelector('.aon-more') }; })()");
+    if (opened.exp !== "true" || !opened.more) fail("always on", "a click on an always-on card's line doesn't open it");
+    {
+      const { data } = await send("Page.captureScreenshot", { format: "png" });
+      fs.writeFileSync(path.join(SHOTS, "team-line-open-1440x900.png"), Buffer.from(data, "base64"));
+    }
+    await evaluate("document.querySelector('[data-key=\"ao:fx-wombat\"] .aon-line').click(), true");
+    await sleep(400);
+    if (await evaluate("!!document.querySelector('[data-key=\"ao:fx-wombat\"] .aon-more')")) fail("always on", "a second click doesn't close the line");
+
     // Keyboard: skip link, palette, a dialog and the bell.
     await size(1440, 900);
     await go("#/team");
@@ -367,7 +419,7 @@ async function main() {
       if (!(await evaluate(`document.activeElement === document.querySelector(${JSON.stringify(opener)})`))) fail("keyboard", `closing ${label} doesn't give focus back (it's on ${await focusName()})`);
     };
     await trapped("the palette", '[data-key="ask"]', ".pal", ".pal-overlay");
-    await trapped("the New task dialog", ".pipeline .panel-head .btn.primary", ".modal", ".overlay");
+    await trapped("the New task dialog", '[data-key="new-task"]', ".modal", ".overlay");
     await trapped("the always-on dialog", ".aon-edit", ".modal", ".overlay");
     await trapped("the bell", '[data-key="bell"]', ".pop", ".layer");
     if (!(await evaluate("document.querySelector('[data-key=\"bell\"]').getAttribute('aria-expanded') === 'false'"))) fail("keyboard", "the bell doesn't say it's closed (aria-expanded)");
@@ -375,7 +427,7 @@ async function main() {
     if (!/Ask .+ anything .+K/.test(askName)) fail("names", `the Ask button's name is “${askName}”`);
 
     // Ask Atlas over a dialog: closing it gives focus back inside the dialog.
-    await evaluate("(() => { const b = document.querySelector('.pipeline .panel-head .btn.primary'); b.focus(); b.click(); return true; })()");
+    await evaluate("(() => { const b = document.querySelector('[data-key=\"new-task\"]'); b.focus(); b.click(); return true; })()");
     await sleep(300);
     await evaluate("document.querySelector('.modal textarea').focus(), true");
     await press("k", { ctrl: true });
@@ -406,12 +458,19 @@ async function main() {
     if (!(await evaluate("!!document.activeElement?.matches('.ao-make')"))) fail("keyboard", `taking an agent off always-on loses focus (it's on ${await focusName()})`);
 
     // The side panel: Tab reaches the lanes in the order they're shown, Needs you first, and "Show N more" keeps focus.
+    // It starts from the last stop before the pipeline (the always-on row sits between the toolbar and the board).
     await size(560, 800);
     await go("#/team");
-    await evaluate("document.querySelector('.pipeline .panel-head .btn.primary').focus(), true");
+    await evaluate(`(() => {
+      const k = document.querySelector('.kanban');
+      const stops = [...document.querySelectorAll('#app a[href], #app button, #app select, #app [tabindex="0"]')]
+        .filter((el) => !k.contains(el) && el.getClientRects().length && (el.compareDocumentPosition(k) & Node.DOCUMENT_POSITION_FOLLOWING));
+      stops.at(-1).focus();
+      return true;
+    })()`);
     await press("Tab");
     const lane = await evaluate("document.activeElement?.closest('.kcol')?.className || document.activeElement?.className || ''");
-    if (!/k-needs/.test(lane)) fail("keyboard", `in the side panel, Tab after New task goes to “${lane}”, not Needs you`);
+    if (!/k-needs/.test(lane)) fail("keyboard", `in the side panel, Tab into the pipeline goes to “${lane}”, not Needs you`);
     await evaluate("document.querySelector('.k-review .kshow').focus(), true");
     await press("Enter");
     await sleep(300);

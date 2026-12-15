@@ -1,15 +1,17 @@
 // tools/release/sync.mjs: keeps the public GitHub copy in step with main and its version tags. `npm run release`
 // runs it after pushing to your remotes; run it by hand to sync only:
 //
-//   node tools/release/sync.mjs [--dry-run] [--keep] [--source <url or path>] [--rev <revision>] [--replace <sha>]
-//     --dry-run  do everything except the push, and say what the push would do
-//     --keep     keep the temp repo and print its path (refs/source/main, refs/source-tags/*, refs/github/main,
-//                refs/heads/main)
-//     --source   copy main from this URL or local clone instead of private.json's "source"
-//     --rev      rewrite this revision of the fetched main instead, for checks (implies --dry-run),
-//                for example refs/source/main~1
-//     --replace  replace GitHub's main with a copy that doesn't build on it (an approved rewrite of the copy's
-//                history), only if GitHub's main is still <sha> and the repo is private
+//   node tools/release/sync.mjs [--dry-run] [--as-release] [--keep] [--source <url or path>] [--rev <revision>] [--replace <sha>]
+//     --dry-run     do everything except the push, and say what the push would do
+//     --as-release  a dry run that checks main as if it were released now: a stand-in release commit on it, so the
+//                   copy and the gate include others' work a release would publish (the release tool's dry run)
+//     --keep        keep the temp repo and print its path (refs/source/main, refs/source-tags/*, refs/github/main,
+//                   refs/heads/main)
+//     --source      copy main from this URL or local clone instead of private.json's "source"
+//     --rev         rewrite this revision of the fetched main instead, for checks (implies --dry-run),
+//                   for example refs/source/main~1
+//     --replace     replace GitHub's main with a copy that doesn't build on it (an approved rewrite of the copy's
+//                   history), only if GitHub's main is still <sha> and the repo is private
 //
 // Your settings (the GitHub account and repo, your identities, the text map, the paths that stay out of the copy and
 // your own forbidden patterns) are in tools/release/private.json, which git ignores; see private.example.json.
@@ -19,8 +21,11 @@
 //   2. Rewrite every commit the same way every time (rewrite.mjs), so a commit always maps to the same copy and
 //      GitHub's main only ever fast-forwards. Someone else's commits (a teammate's on the team's main) reach the copy
 //      only with a release, as that release's one commit under your identity: no name or email of theirs is published.
+//      Those releases are the version tags GitHub has, and the newest one (releaseAnchors): a release whose copy the
+//      gate stopped is left to the next one, which carries its work.
 //   3. Check the rewrite (each copy differs from its source by exactly that), then run the public-copy gate (gate.mjs)
-//      over everything a push sends. Any hit stops the run before the push.
+//      over everything a push sends. Any hit stops the run before the push; the stop says whether the copy has others'
+//      work GitHub doesn't have yet, so the release tool can still release to your remotes.
 //   4. Push main to GitHub as a fast-forward with gh's github.com login, then confirm GitHub's head. GitHub's main with
 //      a commit this tool didn't make stops the run (moving it takes a force-push), unless --replace names it.
 //   5. Copy the source's version tags (v1.2.3) that are on main: each becomes a lightweight tag on its copied commit,
@@ -38,12 +43,34 @@ export const TAG_RE = /^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?$/;
 const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 
 /**
+ * The releases where someone else's work joins the copy (rewrite.mjs's anchors), from the source's version tags under
+ * refs/source-tags/: the ones GitHub has already (`published`, tag names), and the newest one on `from`'s first-parent
+ * line, the release being published; or `tip`, a commit that stands in for a release that isn't tagged yet. An older
+ * release GitHub never got (the gate stopped its copy) isn't one: its work joins the copy with the next release that
+ * passes, so one stopped release never holds back the ones after it.
+ */
+export function releaseAnchors(git, from, { published = new Set(), tip = null } = {}) {
+  const tagged = new Map();
+  for (const name of git.text(["for-each-ref", "--format=%(refname:strip=2)", "refs/source-tags/"]).split("\n").filter(Boolean)) {
+    if (!TAG_RE.test(name)) continue;
+    const r = git.run(["rev-parse", "--verify", "--quiet", `refs/source-tags/${name}^{commit}`], { ok: [0, 1] });
+    if (r.status !== 0) continue;
+    const sha = r.stdout.toString("utf8").trim();
+    tagged.set(sha, [...(tagged.get(sha) || []), name]);
+  }
+  const newest = tip || git.text(["rev-list", "--first-parent", from]).split("\n").find((sha) => tagged.has(sha)) || null;
+  const anchors = new Set([...tagged].filter(([, names]) => names.some((n) => published.has(n))).map(([sha]) => sha));
+  if (newest) anchors.add(newest);
+  return anchors;
+}
+
+/**
  * Syncs (or with dryRun, checks) the copy. Returns { kind, text, tip, head, adding, tags }: kind is "none",
  * "create", "fast-forward" or "replace" (GitHub's main has commits that aren't part of this copy).
  */
 export function syncGitHub(options, priv, { log = (m) => console.log(`[sync] ${m}`), homes = defaultHomes() } = {}) {
-  const opts = { dryRun: false, keep: false, source: priv.source, rev: null, replace: null, ...options };
-  if (opts.rev) opts.dryRun = true;
+  const opts = { dryRun: false, keep: false, source: priv.source, rev: null, replace: null, asRelease: false, ...options };
+  if (opts.rev || opts.asRelease) opts.dryRun = true;
   if (!opts.source) fail(`say where to copy main from: --source, or "source" in ${priv.file}`);
   const { login, repo: ghRepo, url: ghUrl } = priv.github;
   // github.com commands never see a token from the environment (it may belong to another host), only gh's stored login.
@@ -142,50 +169,66 @@ export function syncGitHub(options, priv, { log = (m) => console.log(`[sync] ${m
     exec("git", ["init", "--quiet", "--bare", "--object-format=sha1", dir], { cwd: os.tmpdir() });
     log(`Fetching main and tags from ${opts.source}`);
     git(["fetch", "--quiet", "--no-tags", opts.source, "+refs/heads/main:refs/source/main", "+refs/tags/*:refs/source-tags/*"]);
-    const from = git.text(["rev-parse", "--verify", `${opts.rev || "refs/source/main"}^{commit}`]);
+    let from = git.text(["rev-parse", "--verify", `${opts.rev || "refs/source/main"}^{commit}`]);
     const who = gh(["api", "user", "--jq", ".login"]);
     if (who !== login) fail(`gh's github.com login is ${who}, not ${login}`);
     const refs = remoteRefs();
     const head = refs.get("refs/heads/main") ?? null;
     if (head) git([...GITHUB_GIT, "fetch", "--quiet", "--no-tags", `${ghUrl}.git`, "+refs/heads/main:refs/github/main"], { env: githubEnv });
     const rewriter = createRewriter({ git, identities: priv.identities, textMap: priv.textMap, exclude: priv.exclude });
-    // Releases (version tags) are where someone else's work joins the copy, as one commit.
-    const anchors = new Set();
-    for (const name of git.text(["for-each-ref", "--format=%(refname:strip=2)", "refs/source-tags/"]).split("\n").filter(Boolean)) {
-      const r = TAG_RE.test(name) ? git.run(["rev-parse", "--verify", "--quiet", `refs/source-tags/${name}^{commit}`], { ok: [0, 1] }) : null;
-      if (r?.status === 0) anchors.add(r.stdout.toString("utf8").trim());
+    // A release's dry run: a stand-in for the release commit (the same files, under one of your identities), so the
+    // copy and the gate see what the release would publish, others' work included.
+    let tip = null;
+    const tagsAtFrom = git.text(["for-each-ref", "--points-at", from, "--format=%(refname:strip=2)", "refs/source-tags/"]).split("\n");
+    if (opts.asRelease && !tagsAtFrom.some((n) => TAG_RE.test(n))) {
+      const email = [...priv.identities.keys()][0];
+      const id = { GIT_AUTHOR_NAME: "Release", GIT_AUTHOR_EMAIL: email, GIT_COMMITTER_NAME: "Release", GIT_COMMITTER_EMAIL: email };
+      tip = git.text(["commit-tree", `${from}^{tree}`, "-p", from, "-m", "Release (dry run)"], { env: { ...baseEnv, ...id } });
+      log(`Checking as a release: a stand-in release commit ${short(tip)} on ${short(from)}`);
+      from = tip;
     }
-    const { tip, commits, waiting } = rewriter.rewrite(from, { anchors });
-    git(["update-ref", "refs/heads/main", tip]);
+    const published = new Set([...refs.keys()].filter((r) => r.startsWith("refs/tags/")).map((r) => r.slice("refs/tags/".length)));
+    // The copy builds on every release GitHub has, so the source must have all their tags (fetches with --no-tags
+    // don't bring them): without one, its work would join a later release and GitHub's main couldn't fast-forward.
+    const sourceTags = new Set(git.text(["for-each-ref", "--format=%(refname:strip=2)", "refs/source-tags/"]).split("\n").filter(Boolean));
+    const missing = [...published].filter((n) => TAG_RE.test(n) && !sourceTags.has(n));
+    if (missing.length) fail(`GitHub has ${missing.join(", ")}, which ${opts.source} doesn't have. Fetch the tags (git fetch --tags ${priv.main || "origin"}) and try again.`);
+    const anchors = releaseAnchors(git, from, { published, tip });
+    const { tip: copyTip, commits, waiting } = rewriter.rewrite(from, { anchors });
+    git(["update-ref", "refs/heads/main", copyTip]);
     rewriter.verify(commits);
+    // Releases with others' work in them that GitHub doesn't have yet. A gate stop then may come from that work.
+    const fresh = commits.filter((c) => "snapshot" in c && !(head && isAncestor(c.to, head)));
     log(`Checked ${commits.length} commits: each differs from its source only by the identity, the text map${priv.exclude.length ? ` and the ${priv.exclude.length === 1 ? "path that stays" : `${priv.exclude.length} paths that stay`} out` : ""}`
       + `${commits.some((c) => "snapshot" in c) ? `, or is a release with others' work in it as one commit under your name (${commits.filter((c) => "snapshot" in c).length})` : ""}`);
     if (waiting) log(`${waiting} commit${waiting === 1 ? "" : "s"} after the copy's tip wait for the next release: there's someone else's work among them, and the copy gets that with a release`);
 
     const started = Date.now();
-    const docs = pushedDocs(git, tip);
+    const docs = pushedDocs(git, copyTip);
     const real = realData(homes);
     const secrets = secretValues({ hubHome: homes.hubHome, hosts: priv.tokenHosts, env: process.env });
     const hits = findHits(docs, { real, secrets, forbidden: priv.forbidden, allowedTerms: priv.allowedTerms, allowedWords: priv.allowedWords, publishedDocs: head ? pushedDocs(git, head) : null });
     if (hits.length) {
-      // A gate stop, so the release tool can tell it from other failures.
+      // A gate stop, so the release tool can tell it from other failures, with how many releases in the copy carry
+      // others' work GitHub doesn't have yet: with any, the stop may be theirs.
       const err = new Stop(`not pushing; the copy would contain:\n${hitLines(hits).join("\n")}`);
       err.gate = true;
+      err.others = fresh.length;
       throw err;
     }
     log(`Gate passed in ${((Date.now() - started) / 1000).toFixed(1)}s: ${docs.length} objects, against ${secrets.length} secrets, `
       + `${priv.forbidden.length} patterns of yours and the generic ones, ${real.ids.size} real ids, ${real.titles.size} real titles and names, `
       + `and ${real.names.size} proper names${head ? ` (new ones only, compared with GitHub's ${short(head)})` : ""}`);
-    log(`${commits.length} commits: source ${from} -> copy ${tip}${waiting ? ` (the copy of the last release)` : ""}`);
+    log(`${commits.length} commits: source ${from} -> copy ${copyTip}${waiting ? ` (the copy of the last release)` : ""}`);
 
     const tags = copiedTags(commits);
     const adding = newTags(tags, refs);
     if (tags.size) log(`Tags on main: ${tagText(tags, [...tags.keys()])}`);
-    const p = plan(tip, head);
+    const p = plan(copyTip, head);
     if (opts.dryRun) {
       log(`Dry run, nothing pushed: ${p.text}${adding.length ? `, and it would add lightweight tag${adding.length === 1 ? "" : "s"} ${adding.join(", ")}` : ""}.`);
-    } else push(tip, head, p, tags, adding);
-    return { ...p, tip, head, adding, tags };
+    } else push(copyTip, head, p, tags, adding);
+    return { ...p, tip: copyTip, head, adding, tags };
   } finally {
     if (opts.keep) log(`Temp repo kept: ${dir}`);
     else fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
@@ -199,6 +242,7 @@ function cli() {
     const a = argv[i];
     if (a === "--dry-run") opts.dryRun = true;
     else if (a === "--keep") opts.keep = true;
+    else if (a === "--as-release") opts.asRelease = true;
     else if (a === "--source" || a === "--rev" || a === "--replace") {
       const v = argv[++i];
       if (!v) fail(`${a} needs a value`);
@@ -206,7 +250,7 @@ function cli() {
       else if (a === "--rev") opts.rev = v;
       else if (/^[0-9a-f]{40}$/.test(v)) opts.replace = v;
       else fail("--replace needs GitHub's current main as a full 40-character SHA");
-    } else fail(`unknown option ${a}. Usage: node tools/release/sync.mjs [--dry-run] [--keep] [--source <url or path>] [--rev <revision>] [--replace <sha>]`);
+    } else fail(`unknown option ${a}. Usage: node tools/release/sync.mjs [--dry-run] [--as-release] [--keep] [--source <url or path>] [--rev <revision>] [--replace <sha>]`);
   }
   syncGitHub(opts, loadPrivate());
 }

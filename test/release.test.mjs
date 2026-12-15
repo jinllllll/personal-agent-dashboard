@@ -9,6 +9,7 @@ import { baseEnv, gitAt, Stop } from "../tools/release/lib.mjs";
 import { acquireLock, lockFile, lockHolder } from "../tools/release/lock.mjs";
 import { preflight, release } from "../tools/release/release.mjs";
 import { createRewriter } from "../tools/release/rewrite.mjs";
+import { releaseAnchors } from "../tools/release/sync.mjs";
 
 // Made-up people, hosts and ids only. The planted secrets are put together at run time, so this file itself never
 // holds one: the gate checks it too, on every release.
@@ -295,18 +296,106 @@ test("a release waits for the hub's self-update, and with others' work in it, a 
     assert.throws(() => release({ ...quiet, sync: () => ({ kind: "none" }) }), /self-update \(pid \d+\) is moving main right now/);
     lock.release();
 
-    teammate(dir, bare).merge({ "notes.md": "from the team\n" }, "Add notes");
+    const mate = teammate(dir, bare);
+    mate.merge({ "notes.md": "from the team\n" }, "Add notes");
     const synced = [];
-    const gateStop = (opts) => {
+    // The stop says how many releases in the copy carry others' work GitHub doesn't have yet.
+    const gateStop = (others) => (opts) => {
       synced.push(opts.dryRun ? "dry run" : "push");
       const err = new Stop("not pushing; the copy would contain:\n  an email address: notes.md");
       err.gate = true;
+      err.others = others;
       throw err;
     };
-    const r = release({ ...quiet, sync: gateStop });
+    const r = release({ ...quiet, sync: gateStop(1) });
     assert.deepEqual([r.copy, synced], [null, ["dry run"]]);
     assert.match(r.blocked, /an email address: notes\.md/);
     for (const name of ["bic", "origin"]) assert.equal(remote(name), `${r.commit}\trefs/heads/main\n${r.commit}\trefs/tags/v1.1.0`, `${name} has the release`);
     assert.equal(lockHolder(lockFile(work)), null, "and the lock is free again");
+
+    // With nobody else's work waiting in the copy, a gate stop is yours to fix: nothing is pushed, and main goes back to
+    // where it was before the release fast-forwarded it to the team's new commits. So does a test run that fails.
+    mate.merge({ "notes.md": "more from the team\n" }, "More notes");
+    const next = { ...quiet, version: "1.2.0" };
+    assert.throws(() => release({ ...next, sync: gateStop(0) }), /an email address[^]*v1\.2\.0 were taken back\.\nmain is back at [0-9a-f]{12}/);
+    assert.equal(git.text(["rev-parse", "HEAD"]), r.commit);
+    const failing = () => {
+      throw new Stop("the tests failed (fail 1)");
+    };
+    assert.throws(() => release({ ...next, sync: () => ({ kind: "fast-forward" }), tests: failing }), /the tests failed \(fail 1\)\nmain is back at/);
+    assert.deepEqual([git.text(["rev-parse", "HEAD"]), git.text(["status", "--porcelain"])], [r.commit, ""]);
+    assert.equal(remote("origin"), `${r.commit}\trefs/heads/main\n${r.commit}\trefs/tags/v1.1.0`, "nothing pushed");
+
+    // A check that stops it after it saw the team's new commits leaves main alone too: here, a stray commit on the backup.
+    const og = gitAt({ gitDir: bare.origin, env: as(TEAMMATE) });
+    og(["update-ref", "refs/heads/main", og.text(["commit-tree", `${r.commit}^{tree}`, "-p", r.commit, "-m", "Stray"])]);
+    assert.throws(() => release({ ...next, sync: () => ({ kind: "fast-forward" }) }), /origin's main has commits that this repo doesn't/);
+    assert.equal(git.text(["rev-parse", "HEAD"]), r.commit);
+    og(["update-ref", "refs/heads/main", r.commit]);
+
+    // The team's main moves while the release runs: it refuses the push, and the whole release is taken back.
+    const meanwhile = () => mate.merge({ "notes.md": "merged meanwhile\n" }, "Merged meanwhile");
+    assert.throws(() => release({ ...next, sync: () => ({ kind: "fast-forward" }), tests: meanwhile }),
+      /Nothing was pushed: the release commit and v1\.2\.0 were taken back[^]*\nmain is back at/);
+    assert.deepEqual([git.text(["rev-parse", "HEAD"]), git.run(["rev-parse", "--verify", "--quiet", "refs/tags/v1.2.0"], { ok: [0, 1] }).status], [r.commit, 1]);
+    assert.equal(remote("origin"), `${r.commit}\trefs/heads/main\n${r.commit}\trefs/tags/v1.1.0`, "the backup didn't get it either");
+  });
+});
+
+test("a team's main that moves on right after the release's push keeps the release", () => {
+  withTemp((dir) => {
+    const { work, git, bare } = releasable(dir);
+    // A merge lands on the team's main as soon as the release arrives there.
+    const hook = path.join(bare.bic, "hooks", "post-receive");
+    fs.writeFileSync(hook, [
+      "#!/bin/sh",
+      "while read old new ref; do",
+      '  if [ "$ref" = refs/heads/main ]; then',
+      "    c=$(GIT_AUTHOR_NAME=Quokka GIT_AUTHOR_EMAIL=quokka@example.org GIT_COMMITTER_NAME=Quokka GIT_COMMITTER_EMAIL=quokka@example.org \\",
+      '      git commit-tree "$new^{tree}" -p "$new" -m "Merged right after")',
+      '    git update-ref refs/heads/main "$c"',
+      "  fi",
+      "done",
+      ""].join("\n"));
+    fs.chmodSync(hook, 0o755);
+    const sync = (opts) => (opts.dryRun ? { kind: "fast-forward" } : { kind: "fast-forward", tags: new Map([["v1.1.0", { to: "c0ffee" }]]) });
+    const r = release({ root: work, version: "1.1.0", priv: teamPriv(), log: () => {}, tests: () => {}, sync });
+    const refs = (name) => gitAt({ cwd: dir }).text(["ls-remote", bare[name], "refs/heads/main", "refs/tags/v1.1.0"]);
+    assert.match(refs("bic"), new RegExp(`${r.commit}\trefs/tags/v1\\.1\\.0`));
+    assert.doesNotMatch(refs("bic"), new RegExp(`${r.commit}\trefs/heads/main`), "the team's main moved on");
+    assert.equal(refs("origin"), `${r.commit}\trefs/heads/main\n${r.commit}\trefs/tags/v1.1.0`, "and the backup got the release too");
+    assert.equal(git.text(["rev-parse", "v1.1.0"]), r.commit);
+  });
+});
+
+test("a release whose copy the gate stopped doesn't hold back the next one: that one carries its work", () => {
+  withTemp((dir) => {
+    const work = path.join(dir, "source");
+    const git = newRepo(work);
+    const a = commit(git, work, { "a.md": "a\n" }, "Start");
+    // The team's host merges a pull request with its button: a commit it signs itself, never copied as such.
+    fs.writeFileSync(path.join(work, "notes.md"), "from the team\n");
+    git(["add", "--all"]);
+    const merged = git.text(["hash-object", "-t", "commit", "-w", "--stdin"], { input: Buffer.from([
+      `tree ${git.text(["write-tree"])}`, `parent ${a}`, `author ${TEAMMATE.name} <${TEAMMATE.email}> 1700000000 +0000`,
+      "committer Team Host <noreply@example.org> 1700000000 +0000", "gpgsig -----BEGIN PGP SIGNATURE-----", " ", " c2lnbmF0dXJl", " -----END PGP SIGNATURE-----",
+      "", "Team notes (#1)", ""].join("\n")) });
+    git(["update-ref", "refs/heads/main", merged]);
+    const r1 = commit(git, work, { "v.md": "1.1.0\n" }, "Release 1.1.0");
+    const mine = commit(git, work, { "m.md": "mine\n" }, "Mine");
+    const r2 = commit(git, work, { "v.md": "1.2.0\n" }, "Release 1.2.0");
+    for (const [name, sha] of [["v1.0.0", a], ["v1.1.0", r1], ["v1.2.0", r2]]) git(["update-ref", `refs/source-tags/${name}`, sha]);
+    const sorted = (set) => [...set].sort();
+    // GitHub has v1.0.0, and the gate stopped v1.1.0's copy: v1.2.0, the newest, is the one release with the team's work.
+    const anchors = releaseAnchors(git, r2, { published: new Set(["v1.0.0"]) });
+    assert.deepEqual(sorted(anchors), [a, r2].sort());
+    const rewriter = () => createRewriter({ git, identities: new Map([[ME.email, PUBLIC_ME]]), textMap: [], exclude: [] });
+    assert.deepEqual(rewriter().rewrite(r2, { anchors }).commits.map((c) => [c.from, "snapshot" in c]), [[a, false], [r2, true]]);
+    // Once GitHub has a release, it stays one.
+    const both = releaseAnchors(git, r2, { published: new Set(["v1.0.0", "v1.1.0"]) });
+    assert.deepEqual(sorted(both), [a, r1, r2].sort());
+    assert.deepEqual(rewriter().rewrite(r2, { anchors: both }).commits.map((c) => [c.from, "snapshot" in c]), [[a, false], [r1, true], [mine, false], [r2, false]]);
+    // A release's dry run: its stand-in commit is the newest.
+    assert.deepEqual(sorted(releaseAnchors(git, mine, { published: new Set(["v1.0.0"]), tip: mine })), [a, mine].sort());
   });
 });

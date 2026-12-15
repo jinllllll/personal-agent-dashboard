@@ -22,8 +22,8 @@ export function createRewriter({ git, identities, textMap = [], exclude = [] }) 
   const mapText = textMapper(textMap);
   const isExcluded = (p) => exclude.some((x) => p === x || p.startsWith(`${x}/`));
 
-  function readCommit(sha) {
-    const text = textOf(git(["cat-file", "commit", sha]));
+  function readCommit(sha, buf = null) {
+    const text = textOf(buf || git(["cat-file", "commit", sha]));
     if (text === null) fail(`commit ${short(sha)} isn't valid UTF-8`);
     const i = text.indexOf("\n\n");
     if (i < 0) fail(`can't read commit ${short(sha)}`);
@@ -32,6 +32,21 @@ export function createRewriter({ git, identities, textMap = [], exclude = [] }) 
       fail(`commit ${short(sha)} is signed or has multi-line headers; copying it would drop that`);
     }
     return { header, message: text.slice(i + 2) };
+  }
+
+  // What the rewrite needs to know about any commit: its parents, and whether it's yours. A commit that isn't copied
+  // as itself (someone else's, such as a merge the team's host signed) is only ever read this far, never strictly.
+  function peekCommit(sha) {
+    const buf = git(["cat-file", "commit", sha]);
+    const raw = buf.toString("latin1");
+    const end = raw.indexOf("\n\n");
+    const header = (end < 0 ? raw : raw.slice(0, end)).split("\n").filter((l) => !l.startsWith(" "));
+    const emails = header.filter((l) => /^(author|committer) /.test(l)).map((l) => (/<([^<>]*)> -?\d+ [+-]\d{4}$/.exec(l)?.[1] || "").toLowerCase());
+    return {
+      buf,
+      parents: header.filter((l) => l.startsWith("parent ")).map((l) => l.slice(7)),
+      yours: emails.length > 0 && emails.every((e) => identities.has(e)),
+    };
   }
 
   function mapIdentity(line, sha) {
@@ -111,21 +126,22 @@ export function createRewriter({ git, identities, textMap = [], exclude = [] }) 
       return at || null;
     };
     for (const sha of git.text(["rev-list", "--reverse", "--topo-order", from]).split("\n").filter(Boolean)) {
-      const { header, message } = readCommit(sha);
-      const parents = header.filter((l) => l.startsWith("parent ")).map((l) => l.slice(7));
+      const { parents, yours, buf } = peekCommit(sha);
       firstParent.set(sha, parents[0] || null);
-      const yours = header.filter((l) => /^(author|committer) /.test(l)).every((l) => identities.has((/<([^<>]*)> -?\d+ [+-]\d{4}$/.exec(l)?.[1] || "").toLowerCase()));
+      const asItself = yours && parents.every((p) => mapped.has(p));
+      if (!asItself && !anchors.has(sha)) continue;
+      if (!asItself && !yours) fail(`version tag on commit ${short(sha)}, which isn't by one of your identities: a release is yours`);
+      const { header, message } = readCommit(sha, buf);
       let lines;
       let snapshot;
-      if (yours && parents.every((p) => mapped.has(p))) {
+      if (asItself) {
         lines = header.map((line) => {
           if (line.startsWith("tree ")) return `tree ${mapTree(line.slice(5))}`;
           if (line.startsWith("parent ")) return `parent ${mapped.get(line.slice(7))}`;
           if (/^(author|committer) /.test(line)) return mapIdentity(line, sha);
           return line;
         });
-      } else if (anchors.has(sha)) {
-        if (!yours) fail(`version tag on commit ${short(sha)}, which isn't by one of your identities: a release is yours`);
+      } else {
         const base = nearestCopied(parents[0]);
         snapshot = base ? mapped.get(base) : null;
         lines = [];
@@ -138,7 +154,7 @@ export function createRewriter({ git, identities, textMap = [], exclude = [] }) 
           else if (/^(author|committer) /.test(line)) lines.push(mapIdentity(line, sha));
           else lines.push(line);
         }
-      } else continue;
+      }
       const to = git.text(["hash-object", "-t", "commit", "-w", "--stdin"], { input: Buffer.from(`${lines.join("\n")}\n\n${mapText(message)}`, "utf8") });
       mapped.set(sha, to);
       commits.push(snapshot === undefined ? { from: sha, to } : { from: sha, to, snapshot });
