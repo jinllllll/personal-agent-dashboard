@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { buildModel, answerable, answerBlock, promptedAt, cronText, scheduleText, lastDays, askOf, prRef, firstLine, plain } from "../hub/model.mjs";
+import { buildModel, answerable, answerBlock, promptedAt, cronText, scheduleText, lastDays, askOf, prRef, firstLine, plain, wakeOutcomes } from "../hub/model.mjs";
 import { isUserPrompt, notePrompt, newPromptRecord } from "../hub/reducer.mjs";
 import { emptyAppInfo, wakeTargets } from "../hub/appdb.mjs";
 import { diaryMarkdown, weekSummary, indexModel, weekStart } from "../hub/planner.mjs";
@@ -610,4 +610,16 @@ test("progress is a todo list's steps (P4): an agent and its Project card carry 
   assert.deepEqual(task(m, "child").todo, steps);
   assert.deepEqual([task(m, "project:coord").todo, m.agents.find((a) => a.key === "project:coord").todo], [steps, steps]);
   assert.equal(m.agents.find((a) => a.sessionIds.includes("solo")).todo, null, "no todo list, no progress to show");
+});
+
+test("a wake-up run that asked the hub and was told no wake was needed did its job: nothing waited, not a miss", () => {
+  const start = Date.UTC(2026, 10, 24, 18, 5);
+  const runs = [{ workflowId: "wf", sessionId: "run-1", startedAt: new Date(start).toISOString() }];
+  const out = (checks, now = start + 10 * 60_000) => wakeOutcomes({ runs, checks, now })[0].outcome;
+  assert.equal(out([{ at: start + 20_000, wake: false }]), "idle");
+  assert.equal(out([{ at: start + 20_000, wake: true }]), "missed", "told to wake Atlas, and it didn't come up");
+  assert.equal(out([{ at: start + 10_000, wake: false }, { at: start + 20_000, wake: true }]), "missed", "its own check said to wake Atlas");
+  assert.equal(out([]), "missed");
+  assert.equal(out([{ at: start - 10 * 60_000, wake: false }]), "missed", "a check from another run");
+  assert.equal(out([], start + 60_000), "pending");
 });

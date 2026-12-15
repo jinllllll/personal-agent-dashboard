@@ -25,6 +25,9 @@ const AGENT_ROUTES = [
   ["POST", /^\/api\/atlas\/check\/[^/]+$/],
   // Atlas's report on a wake of an always-on agent (the user's mark is theirs alone: PUT /api/agents/<key>/always-on).
   ["POST", /^\/api\/always-on\/wakes\/[^/]+$/],
+  // 0.15: Atlas's report on the restarts it sent, and its jury's votes. Acting on the votes is the user's alone.
+  ["POST", /^\/api\/atlas\/restarts\/[^/]+$/],
+  ["PUT", /^\/api\/jury\/votes$/],
 ];
 // Allowed to both: your list takes items from you and from your agents, and a retired endpoint explains itself.
 const SHARED_ROUTES = [["POST", /^\/api\/planner\/priorities$/], ["PUT", /^\/api\/items$/]];

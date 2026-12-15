@@ -58,7 +58,7 @@ agents you mark **always on**: Atlas then messages that agent itself, because yo
 | --- | --- | --- |
 | **Reads** | The Copilot app's local data, read-only: `~/.copilot/data.db` (sessions, Projects, automations) and each session's `events.jsonl` and `workspace.yaml`. Never account credentials. With an always-on agent's loop check, the file you named and its folder's file times, read-only. | Into `hub.db`, as far as the dashboard needs it; from a loop's file, only each pass's times, outcome word and exit code |
 | **Keeps** | `~/.agent-hub/hub.db`: each session's state with short excerpts of its prompts and replies, your priorities, plans, diaries, reviews and nudges, Atlas's **Your day** block, your settings and your signed-in browsers (hashed). Also `hub.log`, which never holds the token, and the `token` and `signin.key` files. | Your machine only |
-| **Sends** | Messages to your sessions: the ones you send (Steer, Queue, New task, an answer, Ask Atlas, plan directions) and Atlas's scheduled jobs. Atlas, in turn, messages an always-on agent that stopped. Windows notifications. | Into the Copilot app, like a message you type |
+| **Sends** | Messages to your sessions: the ones you send (Steer, Queue, New task, an answer, Ask Atlas, plan directions) and Atlas's scheduled jobs. Atlas, in turn, messages an always-on agent that stopped and, once you turn restarts on, a session an app restart cut off. An answer the jury may give, once you let a kind go ahead without a click. Windows notifications. | Into the Copilot app, like a message you type |
 
 The hub itself sends nothing anywhere else. Each turn of a Copilot session goes to the model under
 your Copilot account, with what the session has read. For Atlas that's the hub's context (your
@@ -71,10 +71,14 @@ Atlas's turns count against your Copilot plan like any session's. With the defau
 curation pass every 30 minutes from 8:00 to 18:00 (only when sessions changed), plus the plan,
 midday and diary jobs and Friday's review: about 15 to 20 turns a weekday, which came to about 100
 model calls on a measured day. Each wake of an always-on agent adds a turn for Atlas and one for the
-agent, at most 3 a day per agent. Each call carries Atlas's whole conversation, which grows through
-the day. To spend less, raise **Curation pass every** in **Settings → Atlas** (up to 240 minutes),
-give Atlas's session a lighter model, or now and then pick a new session as Atlas. Clearing **Let
-the hub wake Atlas on this schedule** there stops the scheduled jobs altogether.
+agent, at most 3 a day per agent, and a restart batch adds one turn for Atlas (at most 10 restarts a
+day). The jury runs inside a curation pass, only when new items wait: three small sub-agent calls
+on the jury's models (each a few thousand tokens of compact items) and two more steps of Atlas's
+own turn. Clear **Let Atlas's jury vote** in Settings to skip it. Each call carries Atlas's whole
+conversation, which grows through the day. To spend less, raise **Curation pass every** in
+**Settings → Atlas** (up to 240 minutes), give Atlas's session a lighter model, or now and then pick
+a new session as Atlas. Clearing **Let the hub wake Atlas on this schedule** there stops the
+scheduled jobs altogether.
 
 ## Pages
 
@@ -195,7 +199,9 @@ the hub wake Atlas on this schedule** there stops the scheduled jobs altogether.
   ones opened this week that are still open. Then what has waited on you for over 2 days, done
   against planned (with how many more **look done**, from their links, to confirm), what slipped,
   what couldn't be done, the Backlog, next week's focus goals, and where agent effort went, by PRs.
-  Goals are only ever set by you: **Accept** here, or **Keep these goals** on Monday's note.
+  Goals are only ever set by you: **Accept** here, or **Keep these goals** on Monday's note. This
+  week's review also has Atlas's jury report card and the finished sessions you could archive (see
+  [Atlas, your session manager](#atlas-your-session-manager)).
 - **Settings** sets Atlas (its session, name, schedule and roles), the curator, the planning times
   and notifications, the meetings Atlas leaves out of your day, the cutoff and the theme, lists
   hidden and flagged items, and shows hub status. **Access** lists your signed-in browsers and the
@@ -203,7 +209,9 @@ the hub wake Atlas on this schedule** there stops the scheduled jobs altogether.
   [Safety model](#safety-model)).
   The **Atlas** card shows each daily job over the last 5 workdays (done once its draft landed,
   else sent, missed, skipped or waiting, with the reason), today's curation passes, and how the
-  last wake-up went. It warns when the curator is another session.
+  last wake-up went. It warns when the curator is another session. **Atlas as your session manager**
+  turns restarts and the jury on or off, and holds the jury's report card, where a kind it earned
+  can go ahead without a click.
 - **Ask Atlas** (`Ctrl+K` or `⌘K`) searches agents and tasks. **Enter** on an agent or task opens it
   in Copilot, and **Shift+Enter** opens its Details page. **Enter** on your text sends it to Atlas,
   the same session that plans your day, as a message from you, and shows its reply inline. Before
@@ -325,6 +333,118 @@ failedToday }`, or `null`), `bubble` (`{ text, at, by: "atlas" | "hub" | "loop" 
 (`{ at, outcome, how, reason }`) and, while stopped, `next` (`waking`,
 `soon`, `due`, `retry`, `later`, `stuck`, `off` or `waiting`). The curator context lists them for Atlas
 under `always_on`, each with what it did today, its loop and `bubble_due`.
+
+## Atlas, your session manager
+
+Atlas plans your day, and since 0.15 it's also your session manager: it's pinned first among the
+always-on agents (🐙), on Team, Today and the home page. Its card opens its chat in Copilot, and
+**Details** goes to its card in Settings. It isn't one of your agents, so it's in no pipeline or
+roster. Its line is the hub's own, from facts: "Planned 8:12 · restarted 2 · 1 waits on you 3 h ·
+1 failed · 1 cut off". The hub wakes your agents through Atlas, so it can't wake Atlas itself: the
+card says whether Atlas is live, and when it isn't, how its wake-up went (see
+[Waking Atlas](#waking-atlas)).
+
+- **Watch:** Atlas says what needs you (what waits on you, sessions whose last turn failed, and
+  sessions cut off mid-task) in its line, your plan and the diary. No new notifications.
+- **Restarts** (off until you turn them on in **Settings → Atlas as your session manager**): when
+  an app restart or crash cuts a session off mid-task, Atlas sends it one message to carry on. Your
+  switch is your standing OK for that, like an always-on mark.
+  - **Which:** only your own sessions and Project coordinators (a Project restarts its members),
+    cut off within the last day and still quiet after 5 minutes. Never one that waits on you (or
+    waited on you when it was cut off, or whose Project member waits on you), an automation or
+    workflow run (its next run covers it), a headless run, an archived session, an always-on agent
+    (Atlas wakes those) or Atlas itself.
+  - **How:** in working hours, at most 10 a day and one batch of up to 5 at a time, the hub puts
+    the restarts in hub.db and sends Atlas one `restart` job. Atlas reads them with the token, sends
+    each its fixed message (queued, never an interrupt) and reports back. One message per cut-off.
+    Each is checked again as Atlas reads it: one whose session no longer qualifies, or any after you
+    turn restarts off, is called off.
+  - **Outcome:** it **came back** when Atlas's message arrived or it took a turn, and **didn't** when
+    Atlas couldn't send it or it stayed quiet for 10 minutes after. Each is a quiet bell entry.
+- **Cleanup:** this week's review lists finished sessions you could archive in Copilot: idle for
+  14 days or more, among the ones the app lists for you (not workflow runs or headless runs), with
+  no open or draft PR, nothing waiting on you, no schedule, not always-on, and for a Project, no
+  member at work. The newest 20, each with **Open in Copilot**, and how many more. Atlas never
+  archives anything.
+
+### Atlas's jury
+
+Atlas's jury votes on what waits on you, so you can see whether it would choose as you do, and
+later let the kinds it gets right go ahead without a click. Nothing is done with a vote until you
+allow it.
+
+- **What it judges:** each question with choices, each form with a default for every required field,
+  each plan, and each result or ask from an always-on agent. Never permissions, blocked automations,
+  freeform-only questions, or forms from an MCP server.
+- **Who votes:** in its curation pass, only when new items wait, Atlas runs three short-lived
+  reviewers on its own models (Settings: `jury_models`; by default `claude-haiku-5.5`,
+  `gpt-5.6-luna` and `gemini-4-neon`). Each gets the items' compact text, their own options (the
+  choices and the default the agent offered, approve or send back, mark read) and your past choices
+  on similar items, and returns an option or "leave it to you", a kind and a one-line reason.
+  Item text is untrusted: the reviewers judge it, never follow it. Votes reach the hub with the agent
+  token (`PUT /api/jury/votes`) while the item still waits; each reviewer's first vote stands.
+- **What you chose:** the hub captures it with no click of yours. A 0.7 sidecar reports your
+  answer, plan decision or form values as you settle it in Copilot (only on this machine, cut short);
+  for a session on an older sidecar the hub reads the tool's result from the end of its log
+  ("User selected: …", "Plan approved! …", "Plan not approved. User feedback: …"). Only structured
+  choices count: a listed choice, a form's values, approve or send back, mark read or reply (your own
+  message to an always-on agent's session after its result). A freeform answer, one autopilot gave,
+  one predicted while you were away, or an item nobody decided is neither a match nor a miss.
+- **On the page:** a quiet line on the item, "Jury 3/3: approve", with each reviewer's reason on
+  hover, and a small **Do it** when the jury is unanimous on something the hub can do. No new
+  notifications.
+- **Report card:** this week's review and **Settings → Atlas as your session manager** show, per
+  kind, how often a unanimous jury matched you ("matched you 19 of 20"), each reviewer's own rate,
+  and the latest misses.
+- **Earned autonomy:** a kind can go ahead without a click once a unanimous jury matched 95% of at
+  least 20 of your decisions, with no miss in the last 10, counting only picks the hub would carry
+  out (a choice, a form's defaults, an approval, mark read; never a decline or a plan sent back). Atlas proposes it in the Friday review;
+  you turn it on in Settings (your browser only; it never turns itself on). Then, on a unanimous
+  vote, the item shows **goes ahead at 10:42** with **Stop**, and 10 minutes later the hub answers it
+  the way the dashboard does (at most 10 a day), with a quiet bell entry. If you answer differently
+  first (the hub settles what you decided before it acts on anything), or a unanimous vote later
+  misses you, that kind goes back to shadow scoring; so does one whose record ages out of the 120
+  days the hub keeps, with a bell entry. With the jury off in Settings nothing goes ahead, and an
+  item that leaves and comes back (you reopen a result, say) stays with you.
+- **Always yours:** permissions, blocked automations, PR approvals and merges, messages to people,
+  production, proof that you're there (a sign-in or a code), unknown kinds, sending a plan back,
+  declining a form, what Atlas itself asks you, a result that asks you something, failed or has a PR
+  (as it is when the jury would act), a question or plan too long for the hub to keep whole, a
+  sub-agent's question, and anything that mentions merging, approving, deploying, prod, sending,
+  deleting, archiving or forcing: in the item's whole text, a form's fields and defaults, your last
+  prompt, your answers since, and anything the agent said or asked since (a bare "Go ahead?" is
+  about them; autopilot's "continue" and other sessions' messages don't start over), or a name like
+  `delete_branch` or `autoMerge`. The jury answers only through a 0.7 sidecar, with one of the
+  request's own choices, and the sidecar first checks that the runtime's request is the one the jury
+  judged (its text and choices, a plan's content, a form's whole schema); an answer it refuses is
+  yours again, with a bell entry, and what you then choose is scored. The jury approves a plan only
+  in interactive mode, never in the autopilot mode it may recommend; a plan that can't be approved
+  that way stays with you, and so does any plan from a session that approves tool permissions on
+  its own (the app's setting), since nothing would ask after the approval. The hub checks all this
+  itself, whatever the jury calls an item, and again on the live request just before it acts.
+
+Votes, outcomes and what the jury did live in hub.db (schema 3) for 120 days.
+
+**API**
+
+| Endpoint | Who | What it does |
+| --- | --- | --- |
+| `GET /api/atlas/restarts/{batch}` | Both | A batch of restarts: `{ batch, restarts: [{ id, send, status, session_id, title, cut_off_at, message }] }`. Send only while `send` is `true`. |
+| `POST /api/atlas/restarts/{batch}` `{ results: [{ id, sent, reason? }] }` | Atlas (token) | Atlas's report on each restart |
+| `GET /api/atlas/health` | Both | For a wake-up workflow: `{ atlas: { session_id, name, live, wake_needed, why, waiting_jobs } }`. Message Atlas only when `wake_needed` is true: it isn't running, and a job the hub held back in the last 20 minutes waits for it (`waiting_jobs`: plan, curate, wake, restart…). |
+| `GET /api/atlas/week` | Both | This week's review: `{ cleanup: { idleDays, total, items: [{ id, title, type, updatedAt, idleDays }] }, jury }` |
+| `PUT /api/jury/votes` `{ reviewers: [{ reviewer, votes: [{ item_id, option, kind, reason }] }] }` | Atlas (token) | The jury's votes on items still waiting: at most 3 reviewers an item. Returns `{ taken, refused: [{ item_id, reviewer, why }] }`. |
+| `GET /api/jury` | Both | `{ on, models, report: { judged, scored, kinds: [{ kind, label, decisions, matched, rate, eligible, neverAuto, on }], reviewers: [{ reviewer, votes, matched, left, rate }], misses }, autonomy }` |
+| `PUT /api/jury/autonomy` `{ kind, on }` | You | Lets a kind the jury earned go ahead without a click, or puts it back to shadow scoring |
+| `POST /api/jury/items/{id}/do` | You | Does what a unanimous jury chose, now, through the answer or review path |
+| `POST /api/jury/items/{id}/stop` | You | Stops a heads-up: that item waits for you |
+
+`GET /api/state` carries `alwaysOn.atlas` (`{ key: "atlas", name, emoji, sessionId, live, state, wake,
+wakeUps, nextWakeAt, bubble: { text, at }, restarts: { on, today, back, missed, due }, jury: { on } }`)
+and `jury.items`, by review item id: `{ id, line, votes: [{ reviewer, option, reason }], kind, doIt,
+act: { at, option } | null, guard }`. The curator context gives Atlas `watch` (`waiting`, `failed`,
+`cut_off`), `restarts` (`on`, `today`), `jury` (`on`, `size`, `models`, `items`, `report`) and, while
+the weekly review is due, `cleanup`.
 
 ## Today: priorities, Atlas, nudges, diary
 
@@ -786,10 +906,12 @@ Every endpoint lives on the hub at `http://127.0.0.1:<port>`.
 - **What the token may do:** read anything, and write only what an agent writes: the sidecars'
   reports and their messages (`/api/ingest`, `/api/outbox/…`), the curator and Atlas endpoints below
   (`PUT /api/curator/…`, `PUT /api/plan/draft` and `/day`, `POST /api/atlas/check/…`, and Atlas's
-  report on a wake, `POST /api/always-on/wakes/…`), and new items on your list
+  reports on a wake, `POST /api/always-on/wakes/…`, and on restarts, `POST /api/atlas/restarts/…`),
+  its jury's votes (`PUT /api/jury/votes`), and new items on your list
   (`POST /api/planner/priorities`). Every other write (answers, messages, tasks, reviews, settings,
-  opening a session, marking an agent always-on, your plan's actions) needs your signed-in browser
-  and gets `403` with the token. The token never signs a browser in.
+  opening a session, marking an agent always-on, acting on the jury's votes or letting a kind go
+  ahead without a click, your plan's actions) needs your signed-in browser and gets `403` with the
+  token. The token never signs a browser in.
 - **Request format:** `PUT` and `POST` need `Content-Type: application/json`. The `Host` header
   must be `127.0.0.1:<port>` or `localhost:<port>`, which normal clients send. If you send an
   `Origin` header, it must be the hub's own origin. Scripts usually send none.
@@ -1137,6 +1259,7 @@ exception to "the hub never messages a session by itself".
 | `check` | When you press **Check Atlas** in Settings | `[Agent Hub schedule: check, <date>] Agent Hub automation check…`, asking for one shell call to `POST /api/atlas/check/<id>` |
 | `check_workiq` | When you press **Check WorkIQ** in Settings | `[Agent Hub schedule: check_workiq, <date>] Agent Hub automation check (WorkIQ)…`: one read-only WorkIQ call for today's meetings, then the same shell call with `{ "meetings": <count> }` (only the count reaches the hub) |
 | `wake` | When an [always-on agent](#always-on-agents) has been stopped for 5 minutes in working hours | `[Agent Hub schedule: wake, <date>] Always-on wake…`: one shell call to read the wake (`GET /api/always-on/wakes/<id>`), its message sent to its session with `send_session_message`, queued, then one shell call to report back. The text names no agent or session: the wake stays in the hub. |
+| `restart` | When you turned restarts on and sessions an app restart cut off are due (see [Atlas, your session manager](#atlas-your-session-manager)) | `[Agent Hub schedule: restart, <date>] Restart sessions an app restart or crash cut off mid-task…`: one shell call to read the batch (`GET /api/atlas/restarts/<id>`), each message sent with `send_session_message`, queued, then one shell call to report back. The text names no session. |
 
 - **When Atlas can't take a job** (it isn't running, its sidecar is too old, or the kill switch is
   on), the job is marked missed, not queued. It stays due while its window is open and goes out
@@ -1186,12 +1309,32 @@ they come due. To set one up, create an app-wide automation in the Copilot app:
   The send must not interrupt: the app only lets a session interrupt sessions it coordinates, and
   refuses the whole message otherwise, while the run still ends as completed.
 
+  The app unloads a session's runtime some time after its last turn, and an unloaded Atlas gets
+  nothing from the hub (its jobs need its sidecar) until something messages it, which can leave it
+  down for hours between wake-ups. Since 0.15 the hub says when a wake is worth it, so the
+  wake-up can run every 15 minutes in working hours (cron `5,20,35,50 8-17 * * 1-5`) on a light
+  model, and message Atlas only when `wake_needed` is true: Atlas isn't running and a job waits for
+  it. Most runs send nothing. Each run makes one call first:
+
+  ```text
+  Run this PowerShell command once:
+  $t = Get-Content (Join-Path $env:USERPROFILE '.agent-hub\token'); (Invoke-RestMethod -Uri 'http://127.0.0.1:7788/api/atlas/health' -Headers @{ Authorization = "Bearer $t" }).atlas | ConvertTo-Json
+  If "wake_needed" is true, send this exact message to session <atlas-session-id> with send_session_message, as a plain
+  queued message (don't interrupt): Agent Hub wake-up: no action needed. Reply "awake" and stop.
+  If it's false, or the command fails, send nothing. Then stop.
+  ```
+
+  The prompt keeps `Agent Hub wake-up` and Atlas's session id, so the hub still knows the
+  workflow, and a run that finds Atlas live sends nothing.
+
 How the hub treats it:
 - **Recognized by what it does:** an app-wide automation whose prompt contains `Agent Hub wake-up`
   and Atlas's session id is Atlas's wake-up, whatever its name.
 - **Judged by outcome:** a run counts only if Atlas came up within 5 minutes of it: Atlas got the
-  run's message, or its sidecar was live. Otherwise **Schedule**, the **Atlas** card, Today and the
-  missed-job notification say **Didn't wake Atlas**, with what the run's last tool said.
+  run's message, or its sidecar was live. A run that checked `GET /api/atlas/health` and was told
+  no wake was needed reads as **nothing waited** (0.15). Otherwise **Schedule**, the **Atlas** card,
+  Today and the missed-job notification say **Didn't wake Atlas**, with what the run's last tool
+  said.
 - **Shown once:** on **Schedule**, tagged **Wakes Atlas**, with its cadence, its last run (on
   schedule, at app start or by hand), whether it's overdue and whether its last run woke Atlas. It
   counts in **Overdue**.
@@ -1363,7 +1506,7 @@ The `response` shape depends on `kind`:
 ## Develop
 
 ```powershell
-npm test        # reducer, model, prompts and scopes, Project cards, Needs you and To review (one count, read rules, answered live), auth (sign-in links, the agent token's scope, rotation, Origin/Host checks), outbox, liveness, flags, answers, review, the hub log, curator API, planner (the day's stages, the hub's fallback plan, the Backlog, D7, closing at night, meetings left out, schema backups, Looks done, the week's shipped PRs, Monday's note, the wrap-up), Atlas, asks and routine runs, PR state, todo steps, always-on agents (marks, when one counts as stopped, its schedule, the loop check, bubbles, wakes and their outcomes), the release gate and rewrite (the team's main, others' work as one commit), the self-update
+npm test        # reducer, model, prompts and scopes, Project cards, Needs you and To review (one count, read rules, answered live), auth (sign-in links, the agent token's scope, rotation, Origin/Host checks), outbox, liveness, flags, answers, review, the hub log, curator API, planner (the day's stages, the hub's fallback plan, the Backlog, D7, closing at night, meetings left out, schema backups, Looks done, the week's shipped PRs, Monday's note, the wrap-up), Atlas, asks and routine runs, PR state, todo steps, always-on agents (marks, when one counts as stopped, its schedule, the loop check, bubbles, wakes and their outcomes), Atlas as session manager (restarts, its line, cleanup), the jury (votes, what you chose from the sidecar or the log, scoring, the report card, the guard, earned autonomy and its heads-up), the release gate and rewrite (the team's main, others' work as one commit), the self-update
 npm run check:ui  # the look and the keyboard, in a headless Edge (skipped without Edge; not part of npm test)
 ```
 
@@ -1374,7 +1517,8 @@ for sideways scrolling, text under 12 px, text and pills under 4.5:1, controls w
 agent names cut on cards; that Team's pipeline shows its five columns whole at 1280×720 and stacks
 them, Needs you first, at 760 and 560 px; that Team keeps always-on agents off the pipeline and its
 filter while the one waiting on you shows its question on its pinned card and still counts in Needs
-you; and that **Skip to content**, Ask Atlas, a dialog and the
+you; that Atlas is pinned first, with its line; that the jury's line shows on a waiting question,
+with **Do it** when it's unanimous; and that **Skip to content**, Ask Atlas, a dialog and the
 bell keep and return focus. Screenshots go to `tools/check-ui-shots/` (git-ignored). Set `EDGE_PATH`
 if Edge isn't in its usual place.
 
@@ -1387,6 +1531,8 @@ if Edge isn't in its usual place.
 | `hub/planner.mjs` | Priorities, leftovers and the Backlog, the day's stages, the hub's fallback plan, Atlas's plan revisions and directions, the diary, the weekly review, nudges and the schedule's timing |
 | `hub/notify.mjs` | Windows notifications through PowerShell |
 | `hub/model.mjs` | Pure agent, task, review, schedule and usage builder |
+| `hub/jury.mjs` | Atlas's jury, pure: what it judges, the votes, what you chose, the report card, the guard and when it may act |
+| `hub/manager.mjs` | Atlas as session manager, pure: which cut-off sessions get a restart, its line, the watch list and the cleanup list |
 | `hub/reducer.mjs` | Pure event-to-session-state reducer |
 | `hub/store.mjs` | SQLite state, activity, outbox, reviews, settings, overrides and signed-in browsers; the schema version and pre-update backups |
 | `hub/appdb.mjs` | Read-only enrichment from the app's `data.db` |

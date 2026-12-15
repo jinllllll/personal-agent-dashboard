@@ -317,13 +317,17 @@ export const WAKE_WINDOW_MS = 5 * 60_000;
  * @param {{from, at}[]} p.received                       messages Atlas got from other sessions (reducer fromAgents)
  * @param {(sessionId) => object|null} p.lastToolOf       a run session's last tool (reducer lastTool)
  */
-export function wakeOutcomes({ runs = [], spans = [], received = [], lastToolOf = () => null, now = Date.now(), name: atlasLabel = "Atlas" }) {
+export function wakeOutcomes({ runs = [], spans = [], received = [], checks = [], lastToolOf = () => null, now = Date.now(), name: atlasLabel = "Atlas" }) {
   return runs.map((r) => {
     const start = ms(r.startedAt);
     const end = start + WAKE_WINDOW_MS;
     const got = received.some((f) => f.from === r.sessionId && ms(f.at) >= start - 60_000 && ms(f.at) <= end);
     const live = spans.some(([from, to]) => from <= end && to >= start);
-    const outcome = got || live ? "woke" : now < end ? "pending" : "missed";
+    // A run that asked the hub (GET /api/atlas/health) and was told no wake was needed did its job: nothing waited.
+    // Not if any check in its window said a wake was needed (its own, say).
+    const asked = checks.filter((c) => c.at >= start - 60_000 && c.at <= end);
+    const idle = asked.length > 0 && asked.every((c) => !c.wake);
+    const outcome = got || live ? "woke" : idle ? "idle" : now < end ? "pending" : "missed";
     let reason = null;
     if (outcome === "missed") {
       const tool = lastToolOf(r.sessionId);
@@ -594,6 +598,7 @@ export function buildModel({ views: allViews, app, overlay = null, overrides = {
 
   // ---------- tasks ----------
   const tasks = [];
+  const scheduledTurns = {};
   const latestRunStart = new Map();
   for (const r of app.workflowRuns || []) {
     if (ms(r.startedAt) > ms(latestRunStart.get(r.workflowId))) latestRunStart.set(r.workflowId, r.startedAt);
@@ -635,6 +640,11 @@ export function buildModel({ views: allViews, app, overlay = null, overrides = {
     }
     return null;
   };
+  // Every session's scheduled turn, also for the chats the model leaves out: restarts skip what a schedule started.
+  for (const v of views) {
+    const at = scheduledStart(v);
+    if (at) scheduledTurns[v.id] = at;
+  }
 
   for (const v of views) {
     const key = sessionAgent.get(v.id);
@@ -681,7 +691,7 @@ export function buildModel({ views: allViews, app, overlay = null, overrides = {
     // P2: a turn a schedule started that finished cleanly is routine: it folds into one line per agent, its last run
     // showing, instead of waiting in To review (see scheduledStart). Never a failure, a run that opened a PR, or one
     // that asks or waits on the user, or one the user typed into since.
-    const scheduledAt = scheduledStart(v);
+    const scheduledAt = scheduledTurns[v.id] ?? null;
     const routine = !!scheduledAt && !!result && !reopenedAt && !result.failed && !prs.length && !ask && !needs.length
       && ms(result.at) >= ms(scheduledAt) && !(typedAt && ms(typedAt) >= ms(scheduledAt));
     // A result within 10 minutes of the user's own message to the session was answered live: they most likely watched
@@ -1178,6 +1188,9 @@ export function buildModel({ views: allViews, app, overlay = null, overrides = {
     counts,
     reconcile,
     atlasSends,
+    // When a schedule started each session's latest turn (an automation's or a workflow run's), whatever its card:
+    // a scheduled run an app restart cut off isn't restarted (its next run covers it). Not sent to the page.
+    scheduledTurns,
   };
 }
 

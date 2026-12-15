@@ -52,6 +52,77 @@ export async function scanPrompts(copilotHome, id) {
   return out;
 }
 
+const ANSWER_READ = 2 * 1024 * 1024;
+const ANSWER_TOOLS = new Set(["ask_user", "exit_plan_mode"]);
+
+/**
+ * How the user answered ask_user and exit_plan_mode since a time, from the end of a session's events.jsonl: each call's
+ * question (or plan summary), its form fields, and what the tool returned. For sessions whose sidecar (before 0.7)
+ * doesn't send the answer: the hub's jury compares it with its votes. Read-only; the last 2 MB only.
+ * @returns {{ toolCallId, tool, startAt, at, success, head, detailed, question, fields }[]} oldest first
+ */
+export function readAnswers(copilotHome, id, sinceIso) {
+  if (!SESSION_ID.test(id)) return [];
+  const file = path.join(copilotHome, "session-state", id, "events.jsonl");
+  let text;
+  try {
+    const size = fs.statSync(file).size;
+    const len = Math.min(size, ANSWER_READ);
+    const buf = Buffer.alloc(len);
+    const fd = fs.openSync(file, "r");
+    try {
+      fs.readSync(fd, buf, 0, len, size - len);
+    } finally {
+      fs.closeSync(fd);
+    }
+    text = buf.toString("utf8");
+    if (size > len) text = text.slice(text.indexOf("\n") + 1);
+  } catch {
+    return [];
+  }
+  const calls = new Map();
+  const out = [];
+  for (const line of text.split("\n")) {
+    const start = line.includes('"tool.execution_start"') && (line.includes('"ask_user"') || line.includes('"exit_plan_mode"'));
+    if (!start && !line.includes('"tool.execution_complete"')) continue;
+    let ev;
+    try {
+      ev = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    const d = ev?.data || {};
+    if (ev?.type === "tool.execution_start" && ANSWER_TOOLS.has(d.toolName) && d.toolCallId) {
+      if (sinceIso && String(ev.timestamp) < sinceIso) continue;
+      let args = d.arguments;
+      if (typeof args === "string") {
+        try {
+          args = JSON.parse(args);
+        } catch {
+          args = {};
+        }
+      }
+      const props = args?.requestedSchema?.properties;
+      calls.set(d.toolCallId, {
+        tool: d.toolName,
+        startAt: ev.timestamp,
+        question: String(args?.question ?? args?.message ?? args?.summary ?? "").slice(0, 300),
+        fields: props && typeof props === "object" ? Object.keys(props).slice(0, 20) : null,
+      });
+    } else if (ev?.type === "tool.execution_complete" && calls.has(d.toolCallId)) {
+      const c = calls.get(d.toolCallId);
+      calls.delete(d.toolCallId);
+      const r = d.result;
+      out.push({
+        toolCallId: d.toolCallId, ...c, at: ev.timestamp, success: d.success !== false,
+        head: String(typeof r === "string" ? r : r?.content ?? "").slice(0, 600),
+        detailed: String(r?.detailedContent ?? "").slice(0, 200),
+      });
+    }
+  }
+  return out;
+}
+
 export class Tailer {
   constructor(copilotHome, onEvents) {
     this.root = path.join(copilotHome, "session-state");

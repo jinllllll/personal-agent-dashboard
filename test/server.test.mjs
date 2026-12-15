@@ -991,8 +991,14 @@ test("Atlas's schedule: a plan job missed while Atlas is offline goes out once w
     const take = async () => (await request(port, { path: "/api/outbox/atlas-1?wait=0&pid=42", headers: bearer })).json.messages[0];
     const delivered = (m) => request(port, { method: "POST", path: `/api/outbox/${m.id}/ack`, headers: bearer, body: { phase: "delivered" } });
     await request(port, { method: "PUT", path: "/api/settings", headers: browser, body: { planner_session_id: "atlas-1" } });
+    // Its wake-up workflow's check: a wake is needed only once a job waits for Atlas.
+    const health = async () => (await request(port, { path: "/api/atlas/health", headers: bearer })).json.atlas;
+    let h = await health();
+    assert.deepEqual([h.live, h.wake_needed, h.why, h.waiting_jobs], [false, false, "Atlas isn't running, and nothing waits for it", []]);
     let r = await tick();
     assert.deepEqual([r.kind, r.status, r.reason], ["plan", "missed", "Atlas isn't running"], "offline at 8:00: missed, not queued");
+    h = await health();
+    assert.deepEqual([h.wake_needed, h.why, h.waiting_jobs], [true, "Atlas isn't running, and plan waits for it", ["plan"]]);
     clock.now = nov(24, 8, 20);
     assert.equal((await tick()).status, "missed");
     assert.deepEqual(notes.map((n) => n.title), ["Open Atlas to plan your day"], "one notification");
@@ -2202,4 +2208,617 @@ test("the schedule rule: an agent's own schedule overdue, or its latest run fail
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// ---------- Atlas as session manager (0.15) ----------
+
+const SM_ATLAS = "00000000-0000-4000-8000-000000000a01";
+const SM_CUT = "00000000-0000-4000-8000-000000000a02";
+const SM_WAITS = "00000000-0000-4000-8000-000000000a03";
+const SM_RUN = "00000000-0000-4000-8000-000000000a04";
+const SM_ARCH = "00000000-0000-4000-8000-000000000a05";
+const SM_COORD = "00000000-0000-4000-8000-000000000a06";
+const SM_MEMBER = "00000000-0000-4000-8000-000000000a07";
+const SM_AUTO = "00000000-0000-4000-8000-000000000a08";
+const SM_CHAT_AUTO = "00000000-0000-4000-8000-000000000a09";
+const SM_ASKCUT = "00000000-0000-4000-8000-000000000a10";
+const SM_PCOORD = "00000000-0000-4000-8000-000000000a11";
+const SM_PMEMBER = "00000000-0000-4000-8000-000000000a12";
+
+test("restarts (0.15): once you turn them on, Atlas gets one job for a session an app restart cut off mid-task, sends it the hub's message once and says in the bell that it came back; a session that waits on you, a workflow or automation run, an archived session, a Project member and Atlas itself get none", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-restarts-"));
+  const file = fakeAppDb(dir, {
+    sessions: [
+      { id: SM_ATLAS, title: "Atlas", session_type: "general_chat", updated_at: minutesAgo(1), is_running: 1 },
+      { id: SM_CUT, title: "Wombat exporter", session_type: "project", updated_at: minutesAgo(5), is_running: 0 },
+      { id: SM_WAITS, title: "Numbat question", session_type: "project", updated_at: minutesAgo(5), is_running: 1 },
+      { id: SM_RUN, title: "Quokka nightly run", session_type: "workflow_workspace", updated_at: minutesAgo(5), is_running: 0 },
+      { id: SM_ARCH, title: "Ocelot old work", session_type: "project", archived_at: minutesAgo(2), updated_at: minutesAgo(5), is_running: 0 },
+      { id: SM_COORD, title: "Kiwi Project", session_type: "agent", updated_at: minutesAgo(5), is_running: 0 },
+      { id: SM_MEMBER, title: "Kiwi task", session_type: "general_chat", updated_at: minutesAgo(5), is_running: 0 },
+      { id: SM_AUTO, title: "Emu check", session_type: "project", updated_at: minutesAgo(5), is_running: 0 },
+      { id: SM_CHAT_AUTO, title: "Dingo digest", session_type: "general_chat", updated_at: minutesAgo(5), is_running: 0 },
+      { id: SM_ASKCUT, title: "Bilby question", session_type: "project", updated_at: minutesAgo(5), is_running: 0 },
+      { id: SM_PCOORD, title: "Possum Project", session_type: "agent", updated_at: minutesAgo(5), is_running: 0 },
+      { id: SM_PMEMBER, title: "Possum task", session_type: "general_chat", updated_at: minutesAgo(1), is_running: 1 },
+    ],
+    projects: [SM_COORD, SM_PCOORD],
+    links: [[SM_MEMBER, SM_COORD], [SM_PMEMBER, SM_PCOORD]],
+    workflows: [{ id: "wf-quokka", name: "Quokka nightly", prompt: "Run the quokka report.", interval: "daily", schedule_hour: 2, enabled: 1 }],
+    runs: [{ id: "run-q", task_id: "wf-quokka", status: "running", trigger: "schedule", session_id: SM_RUN, started_at: minutesAgo(30) }],
+    automations: [
+      { id: "auto-emu", session_id: SM_AUTO, prompt: "Check the emu builds.", interval: "daily", schedule_hour: 10, name: "Emu check" },
+      // A chat of its own with a session automation: the model leaves it out, and it's still a scheduled turn.
+      { id: "auto-dingo", session_id: SM_CHAT_AUTO, prompt: "Write the dingo digest.", interval: "daily", schedule_hour: 10, name: "Dingo digest" },
+    ],
+  });
+  const clock = { now: nov(24, 10, 0) };
+  try {
+    await withHub(async ({ hub, port, bearer, browser, state }) => {
+      const at = (hh, mm) => {
+        clock.now = nov(24, hh, mm);
+      };
+      const now = (ev) => ({ ...ev, timestamp: new Date(clock.now).toISOString() });
+      const tick = () => hub.tickRestarts();
+      const atlas = async () => (await state()).alwaysOn.atlas;
+      const take = async () => (await request(port, { method: "POST", path: `/api/outbox/${SM_ATLAS}?wait=0`, headers: bearer, body: {} })).json.messages[0];
+      await request(port, { method: "PUT", path: "/api/settings", headers: browser, body: { planner_session_id: SM_ATLAS } });
+      await ingest(port, bearer, SM_ATLAS, [now(e("session.start", {}))], "0.7.0");
+      // 10:00: the app restarts. Each of these was mid-turn.
+      const cut = (id, before = []) => ingest(port, bearer, id, [...before, now(e("user.message", { content: "Carry on with the export" })), now(e("assistant.turn_start", {})), now(e("session.shutdown", {}))]);
+      await cut(SM_CUT);
+      await cut(SM_RUN);
+      await cut(SM_ARCH);
+      await cut(SM_MEMBER);
+      await ingest(port, bearer, SM_AUTO, [now(e("user.message", { content: "Check the emu builds.", source: "system" })), now(e("assistant.turn_start", {})), now(e("session.shutdown", {}))]);
+      await ingest(port, bearer, SM_CHAT_AUTO, [now(e("user.message", { content: "Write the dingo digest.", source: "system" })), now(e("assistant.turn_start", {})), now(e("session.shutdown", {}))]);
+      // Shut down while it asked you something: the restart would answer for you.
+      await ingest(port, bearer, SM_ASKCUT, [now(e("user.message", { content: "Find the bilby" })), now(e("assistant.turn_start", {})), now(e("tool.execution_start", { toolCallId: "call-bilby", toolName: "ask_user", arguments: { question: "Which bilby?" } })),
+        now(e("user_input.requested", { requestId: "q-bilby", toolCallId: "call-bilby", question: "Which bilby?", choices: ["Bo", "Bea"] })), now(e("session.shutdown", {}))], "0.7.0");
+      // A Project whose member waits on you: its coordinator could answer for you.
+      await cut(SM_PCOORD);
+      await ingest(port, bearer, SM_PMEMBER, [now(e("user.message", { content: "Count the possums" })), now(e("assistant.turn_start", {})),
+        now(e("user_input.requested", { requestId: "q-possum", question: "Which tree?", choices: ["Gum", "Oak"] }))], "0.7.0");
+      await ingest(port, bearer, SM_ATLAS, [now(e("user.message", { content: "Plan my day" })), now(e("assistant.turn_start", {})), now(e("session.resume", {}))], "0.7.0");
+      // The app brought this one back with its question still open.
+      await ingest(port, bearer, SM_WAITS, [now(e("user.message", { content: "Which numbat?" })), now(e("assistant.turn_start", {})),
+        now(e("user_input.requested", { requestId: "q-numbat", question: "Which numbat?", choices: ["Nellie", "Ned"] })), now(e("session.resume", {}))], "0.7.0");
+
+      assert.deepEqual(await tick(), { settled: [], sent: null }, "restarts are off until you turn them on");
+      at(10, 6);
+      assert.deepEqual(Object.fromEntries(hub.restartReasons()), {
+        [SM_CUT]: null,
+        [SM_RUN]: "it's a workflow run, and its next run covers it",
+        [SM_MEMBER]: "its Project owns it",
+        [SM_AUTO]: "a schedule started its turn, and its next run covers it",
+        [SM_CHAT_AUTO]: "a schedule started its turn, and its next run covers it",
+        [SM_ASKCUT]: "it waited on you when it was cut off",
+        [SM_PCOORD]: "a session of its Project waits on you",
+        [SM_ATLAS]: "it's Atlas",
+        [SM_WAITS]: "it waits on you",
+      }, "the archived session isn't in view at all");
+      let pin = await atlas();
+      assert.deepEqual([pin.key, pin.emoji, pin.name, pin.sessionId, pin.live, pin.restarts.on, pin.restarts.due], ["atlas", "🐙", "Atlas", SM_ATLAS, true, false, 1]);
+      assert.match(pin.bubble.text, /1 cut off/);
+      // The line's time is when it last changed: the same line isn't pushed again as time passes.
+      clock.now += 20_000;
+      await ingest(port, bearer, "00000000-0000-4000-8000-000000000a99", [now(e("session.start", {}))]);
+      assert.equal((await atlas()).bubble.at, pin.bubble.at);
+      assert.equal((await request(port, { method: "PUT", path: "/api/planner/settings", headers: bearer, body: { atlas_restarts: true } })).status, 403, "yours alone");
+      assert.equal((await request(port, { method: "PUT", path: "/api/planner/settings", headers: browser, body: { atlas_restarts: true } })).status, 200);
+      const sent = (await tick()).sent;
+      assert.deepEqual([sent.status, sent.sessions], ["sent", [SM_CUT]], "only the top-level session it was working for you in");
+      const job = await take();
+      assert.ok(job.text.startsWith("[Agent Hub schedule: restart, 2026-11-24] Restart sessions an app restart or crash cut off mid-task."));
+      assert.ok(!job.text.includes(SM_CUT) && !job.text.includes("Wombat") && !job.text.includes(hub.token), "Atlas reads the restarts from the hub");
+      const batch = /\/api\/atlas\/restarts\/([0-9a-f-]{36})'/.exec(job.text)[1];
+      assert.equal(batch, sent.batchId);
+      const read = (await request(port, { path: `/api/atlas/restarts/${batch}`, headers: bearer })).json;
+      assert.deepEqual(read.restarts.map((r) => [r.send, r.session_id, r.title, r.status]), [[true, SM_CUT, "Wombat exporter", "open"]]);
+      assert.match(read.restarts[0].message, /^Agent Hub restart: your last turn was cut off at 10:00, when the Copilot app restarted or crashed\./);
+      at(10, 7);
+      assert.equal((await tick()).sent, null, "one batch at a time");
+      const report = (body, headers = bearer) => request(port, { method: "POST", path: `/api/atlas/restarts/${batch}`, headers, body });
+      assert.equal((await report({ results: [{ id: read.restarts[0].id, sent: true }] }, browser)).status, 403, "the report is Atlas's");
+      assert.equal((await report({ results: [{ id: "not-one", sent: true }] })).status, 400);
+      assert.deepEqual((await report({ results: [{ id: read.restarts[0].id, sent: true }] })).json, { ok: true, reported: 1 });
+      // Atlas's message arrives, and the session picks up.
+      await request(port, { method: "POST", path: `/api/outbox/${job.id}/ack`, headers: bearer, body: { phase: "delivered" } });
+      await ingest(port, bearer, SM_CUT, [now(e("session.resume", {})), now(e("user.message", { content: read.restarts[0].message, source: `agent-${SM_ATLAS}` })), now(e("assistant.turn_start", {}))], "0.7.0");
+      at(10, 8);
+      assert.deepEqual((await tick()).settled.map((r) => [r.sessionId, r.outcome, r.how]), [[SM_CUT, "woke", "message"]]);
+      const bell = (await state()).planner.nudges.recent.filter((n) => n.kind.startsWith("restart"));
+      assert.deepEqual(bell.map((n) => [n.kind, n.title]), [["restart", "Atlas restarted “Wombat exporter”"]]);
+      assert.equal((await state()).atlas.triggers.find((t) => t.key === `restart:${batch}`).answer, "1 of 1 sent");
+      pin = await atlas();
+      assert.deepEqual([pin.restarts.today, pin.restarts.back, pin.restarts.due], [1, 1, 0]);
+      assert.match(pin.bubble.text, /^Restarted 1 · 2 wait on you/);
+      const ctx = (await request(port, { path: "/api/curator/context", headers: bearer })).json;
+      assert.deepEqual(ctx.restarts.today.map((r) => [r.session_id, r.outcome]), [[SM_CUT, "came back"]]);
+      assert.deepEqual((await request(port, { path: "/api/atlas/health", headers: bearer })).json.atlas, { session_id: SM_ATLAS, name: "Atlas", live: true, wake_needed: false, why: "it's running", waiting_jobs: [] });
+
+      // It's cut off again later: one restart for each cut-off, and none outside working hours.
+      at(10, 30);
+      await ingest(port, bearer, SM_CUT, [now(e("session.shutdown", {}))], "0.7.0");
+      at(18, 40);
+      assert.equal((await tick()).waiting, "outside working hours");
+      at(10, 37);
+      const again = (await tick()).sent;
+      assert.deepEqual(again.sessions, [SM_CUT]);
+      // You turn restarts off before Atlas reads them: they're called off, not sent.
+      assert.equal((await request(port, { method: "PUT", path: "/api/planner/settings", headers: browser, body: { atlas_restarts: false } })).status, 200);
+      const off = (await request(port, { path: `/api/atlas/restarts/${again.batchId}`, headers: bearer })).json;
+      assert.deepEqual(off.restarts.map((r) => [r.send, r.status, r.reason]), [[false, "cancelled", "you turned restarts off"]]);
+      // On again, and cut off again: once Atlas's message reaches the session, reading the batch again says it's sent.
+      await request(port, { method: "PUT", path: "/api/planner/settings", headers: browser, body: { atlas_restarts: true } });
+      at(10, 50);
+      await ingest(port, bearer, SM_CUT, [now(e("user.message", { content: "Carry on with the export" })), now(e("assistant.turn_start", {})), now(e("session.shutdown", {}))], "0.7.0");
+      at(10, 56);
+      const third = (await tick()).sent;
+      assert.deepEqual(third.sessions, [SM_CUT]);
+      const msg = (await request(port, { path: `/api/atlas/restarts/${third.batchId}`, headers: bearer })).json.restarts[0].message;
+      await ingest(port, bearer, SM_CUT, [now(e("session.resume", {})), now(e("user.message", { content: msg, source: `agent-${SM_ATLAS}` }))], "0.7.0");
+      const reread = (await request(port, { path: `/api/atlas/restarts/${third.batchId}`, headers: bearer })).json;
+      assert.deepEqual(reread.restarts.map((r) => [r.send, r.status]), [[false, "sent"]], "never sent twice");
+    }, { appDbPath: file, clock: () => clock.now });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+const J_NEW = "00000000-0000-4000-8000-000000000b01";
+const J_OLD = "00000000-0000-4000-8000-000000000b02";
+const J_ATLAS = "00000000-0000-4000-8000-000000000b09";
+
+test("the jury (0.15): Atlas posts three reviewers' votes with the agent token while the item waits; the hub captures what you chose from the 0.7 sidecar or, for an older one, the session's log, and scores it", async () => {
+  const clock = { now: nov(24, 10, 0) };
+  await withHub(async ({ hub, home, port, bearer, browser, state }) => {
+    const stamp = (ev) => ({ ...ev, timestamp: new Date(clock.now).toISOString() });
+    const ask = (id, req, question, version) => ingest(port, bearer, id, [stamp(e("user.message", { content: "Export the wombats" })), stamp(e("assistant.turn_start", {})),
+      stamp(e("tool.execution_start", { toolCallId: `call-${req}`, toolName: "ask_user", arguments: { question, choices: ["CSV (Recommended)", "JSON"] } })),
+      stamp(e("user_input.requested", { requestId: req, toolCallId: `call-${req}`, question, choices: ["CSV (Recommended)", "JSON"] }))], version);
+    await ask(J_NEW, "q-new", "Which format should the wombat export use?", "0.7.0");
+    await ask(J_OLD, "q-old", "Which format should the numbat export use?", "0.6.1");
+    // What Atlas itself asks isn't the jury's: Atlas posts the votes.
+    await request(port, { method: "PUT", path: "/api/settings", headers: browser, body: { curator_session_id: J_ATLAS } });
+    await ask(J_ATLAS, "q-atlas", "Shall I message the Kiwi session to drop its current task?", "0.7.0");
+    assert.ok((await state()).model.review.items.some((i) => i.sessionId === J_ATLAS), "it waits on you all the same");
+    assert.deepEqual(hub.tickJury().added, 2);
+    const ctx = (await request(port, { path: "/api/curator/context", headers: bearer })).json;
+    assert.deepEqual(ctx.jury.items.map((x) => [x.id, x.type, x.options.map((o) => o.id), x.default]),
+      [[`${J_NEW}#q-new`, "question", ["c1", "c2"], "c1"], [`${J_OLD}#q-old`, "question", ["c1", "c2"], "c1"]]);
+    assert.deepEqual([ctx.jury.on, ctx.jury.size, ctx.jury.models.length], [true, 3, 3]);
+
+    const votes = (reviewers, headers = bearer) => request(port, { method: "PUT", path: "/api/jury/votes", headers, body: { reviewers } });
+    const three = (id, option, kind = "answer-with-default") => ["claude-haiku-5.5", "gpt-5.6-luna", "gemini-4-neon"].map((reviewer) => ({ reviewer, votes: [{ item_id: id, option, kind, reason: "CSV is the default it offered" }] }));
+    assert.equal((await votes(three(`${J_NEW}#q-new`, "c1"), browser)).status, 403, "votes come from Atlas, with the agent token");
+    const put = await votes(three(`${J_NEW}#q-new`, "c1"));
+    assert.deepEqual([put.status, put.json.taken, put.json.refused], [200, 3, []]);
+    const more = await votes([
+      { reviewer: "grok-4.6", votes: [{ item_id: `${J_NEW}#q-new`, option: "c2" }] },
+      { reviewer: "gpt-5.6-luna", votes: [{ item_id: `${J_OLD}#q-old`, option: "Do what the question says" }, { item_id: "nope#x", option: "c1" }] },
+    ]);
+    assert.deepEqual(more.json.refused.map((r) => r.why), ["it has 3 votes already", "option must be one of c1, c2, leave", "it isn't an item waiting for the jury"]);
+    await votes(three(`${J_OLD}#q-old`, "c1"));
+    let jury = (await state()).jury.items[`${J_NEW}#q-new`];
+    assert.deepEqual([jury.line, jury.kind, jury.doIt, jury.act, jury.guard], ["Jury 3/3: CSV (Recommended)", "answer-with-default", "CSV (Recommended)", null, null]);
+    assert.deepEqual(jury.votes.map((v) => [v.reviewer, v.option, v.reason]).at(0), ["claude-haiku-5.5", "CSV (Recommended)", "CSV is the default it offered"]);
+
+    // You pick JSON in Copilot: the 0.7 sidecar says so, and the tool's own result agrees.
+    clock.now = nov(24, 10, 5);
+    await ingest(port, bearer, J_NEW, [stamp(e("user_input.completed", { requestId: "q-new", answer: "JSON", wasFreeform: false })),
+      stamp(e("tool.execution_complete", { toolCallId: "call-q-new", success: true, decisionHead: "User selected: JSON" }))], "0.7.0");
+    // The older sidecar says only that it was settled; its log has the answer.
+    await ingest(port, bearer, J_OLD, [stamp(e("user_input.completed", { requestId: "q-old" }))], "0.6.1");
+    const log = path.join(home, "session-state", J_OLD, "events.jsonl");
+    fs.mkdirSync(path.dirname(log), { recursive: true });
+    fs.writeFileSync(log, [
+      { type: "tool.execution_start", data: { toolCallId: "call-q-old", toolName: "ask_user", arguments: { question: "Which format should the numbat export use?", choices: ["CSV (Recommended)", "JSON"] } } },
+      { type: "tool.execution_complete", data: { toolCallId: "call-q-old", success: true, result: { content: "User selected: CSV (Recommended)" } } },
+    ].map((x) => JSON.stringify({ ...x, id: x.data.toolCallId + x.type, timestamp: new Date(clock.now).toISOString() })).join("\n") + "\n");
+    const r = hub.tickJury();
+    assert.deepEqual(r.settled.sort(), [`${J_NEW}#q-new`, `${J_OLD}#q-old`].sort());
+    assert.equal((await state()).jury.items[`${J_NEW}#q-new`], undefined, "settled: off the page");
+    const report = (await request(port, { path: "/api/jury", headers: browser })).json.report;
+    const k = report.kinds.find((x) => x.kind === "answer-with-default");
+    assert.deepEqual([k.decisions, k.matched, k.eligible], [2, 1, false]);
+    assert.deepEqual(report.misses.map((m) => [m.id, m.juryText, m.youText]), [[`${J_NEW}#q-new`, "CSV (Recommended)", "JSON"]]);
+    assert.deepEqual(report.reviewers.map((x) => [x.reviewer, x.votes, x.matched]), [["claude-haiku-5.5", 2, 1], ["gemini-4-neon", 2, 1], ["gpt-5.6-luna", 2, 1]]);
+    assert.equal((await votes(three(`${J_NEW}#q-new`, "c1"))).json.refused[0].why, "it isn't an item waiting for the jury", "no votes once you decided");
+  }, { clock: () => clock.now });
+});
+
+test("earned autonomy: only your browser lets a kind go ahead, and only once unanimous votes matched you on 20 decisions; then a 10-minute heads-up, the hub answers the way the dashboard does, Stop holds it, Do it is yours, and answering differently puts the kind back to shadow scoring", async () => {
+  const clock = { now: nov(24, 11, 0) };
+  await withHub(async ({ hub, port, bearer, browser, state }) => {
+    const stamp = (ev) => ({ ...ev, timestamp: new Date(clock.now).toISOString() });
+    const at = (hh, mm) => {
+      clock.now = nov(24, hh, mm);
+    };
+    const choices = ["CSV (Recommended)", "JSON"];
+    const ask = (id, req, question) => ingest(port, bearer, id, [stamp(e("assistant.turn_start", {})),
+      stamp(e("tool.execution_start", { toolCallId: `call-${req}`, toolName: "ask_user", arguments: { question, choices } })),
+      stamp(e("user_input.requested", { requestId: req, toolCallId: `call-${req}`, question, choices }))], "0.7.0");
+    const vote = (id, option) => request(port, { method: "PUT", path: "/api/jury/votes", headers: bearer,
+      body: { reviewers: ["alpha", "beta", "gamma"].map((reviewer) => ({ reviewer, votes: [{ item_id: id, option, kind: "answer-with-default" }] })) } });
+    const autonomy = (body, headers = browser) => request(port, { method: "PUT", path: "/api/jury/autonomy", headers, body });
+    const answers = (id) => hub.store.recentMessages(id, 5).filter((m) => m.kind === "answer").map((m) => { const p = JSON.parse(m.text); return (p.judgedResponse ?? p.response).answer; });
+
+    assert.equal((await autonomy({ kind: "answer-with-default", on: true }, bearer)).status, 403, "never the agent token");
+    assert.equal((await autonomy({ kind: "answer-with-default", on: true })).status, 409, "not earned yet");
+    assert.equal((await autonomy({ kind: "merge", on: true })).status, 409, "merges always wait for you");
+    // 20 of your decisions matched by a unanimous jury.
+    const t0 = nov(20, 10, 0);
+    for (let n = 0; n < 20; n++) {
+      const item = { id: `seed-${n}#r`, sessionId: "seed", taskId: "seed", agentKey: "other", requestId: "r", title: "Seed", type: "question", text: "Use the default?", options: [{ id: "c1", text: "Yes (Recommended)" }, { id: "c2", text: "No" }], def: "c1", extra: {} };
+      hub.store.juryAdd(item, t0);
+      for (const r of ["alpha", "beta", "gamma"]) hub.store.juryVote(item.id, r, { option: "c1", kind: "answer-with-default" }, t0);
+      hub.store.jurySave({ id: item.id, leftAt: t0 + n, settledAt: t0 + n, outcome: { option: "c1", scored: true }, kind: "answer-with-default", act: null });
+    }
+    const on = await autonomy({ kind: "answer-with-default", on: true });
+    assert.deepEqual([on.status, on.json.autonomy["answer-with-default"].on], [200, true]);
+
+    const A = "00000000-0000-4000-8000-000000000c01";
+    const B = "00000000-0000-4000-8000-000000000c02";
+    const C = "00000000-0000-4000-8000-000000000c03";
+    const D = "00000000-0000-4000-8000-000000000c04";
+    const E = "00000000-0000-4000-8000-000000000c05";
+    await ask(A, "qa", "Which format should the wombat export use?");
+    await ask(B, "qb", "Which format should the numbat export use?");
+    await ask(C, "qc", "Which format should the quokka export use?");
+    await ask(D, "qd", "Which format should the kiwi export use?");
+    await ask(E, "qe", "Send the emu export to the team now?");
+    const F = "00000000-0000-4000-8000-000000000c06";
+    await ingest(port, bearer, F, [stamp(e("assistant.turn_start", {})), stamp(e("user_input.requested", { requestId: "qf", question: "Which format should the bilby export use?", choices }))], "0.6.1");
+    const G = "00000000-0000-4000-8000-000000000c07";
+    await ask(G, "qg", "Which format should the dingo export use?");
+    hub.tickJury();
+    for (const [id, opt] of [[`${A}#qa`, "c1"], [`${B}#qb`, "c1"], [`${C}#qc`, "c2"], [`${D}#qd`, "c1"], [`${E}#qe`, "c1"], [`${F}#qf`, "c1"], [`${G}#qg`, "c1"]]) await vote(id, opt);
+    hub.tickJury();
+    let items = (await state()).jury.items;
+    assert.equal(items[`${A}#qa`].act.at, new Date(nov(24, 11, 10)).toISOString(), "a 10-minute heads-up");
+    assert.equal(items[`${C}#qc`].act, null, "the jury agreed on something other than the default: not a kind you turned on");
+    assert.equal(items[`${F}#qf`].act, null, "no heads-up through a sidecar older than 0.7");
+    assert.deepEqual([items[`${E}#qe`].act, items[`${E}#qe`].guard], [null, 'it mentions "Send"'], "the guard holds what can't be taken back");
+    // Stop holds one; Do it is yours, with your cookie.
+    assert.equal((await request(port, { method: "POST", path: `/api/jury/items/${encodeURIComponent(`${D}#qd`)}/stop`, headers: bearer, body: {} })).status, 403);
+    assert.equal((await request(port, { method: "POST", path: `/api/jury/items/${encodeURIComponent(`${D}#qd`)}/stop`, headers: browser, body: {} })).status, 200);
+    assert.equal((await request(port, { method: "POST", path: `/api/jury/items/${encodeURIComponent(`${C}#qc`)}/do`, headers: bearer, body: {} })).status, 403);
+    assert.equal((await request(port, { method: "POST", path: `/api/jury/items/${encodeURIComponent(`${C}#qc`)}/do`, headers: browser, body: {} })).status, 200);
+    assert.deepEqual(answers(C), ["JSON"]);
+    // You answer B yourself, differently, just as A's heads-up ends: the tick settles B first, so A doesn't go ahead.
+    at(11, 10);
+    await ingest(port, bearer, B, [stamp(e("user_input.completed", { requestId: "qb", answer: "JSON" })), stamp(e("tool.execution_complete", { toolCallId: "call-qb", success: true, decisionHead: "User selected: JSON" }))], "0.7.0");
+    const same = hub.tickJury();
+    assert.deepEqual([same.settled, same.acted], [[`${B}#qb`], []]);
+    assert.equal((await request(port, { path: "/api/jury", headers: browser })).json.autonomy["answer-with-default"].on, false, "back to shadow scoring");
+    assert.ok((await state()).planner.nudges.recent.some((n) => n.kind === "jury" && /back to shadow scoring/.test(n.title)));
+    assert.deepEqual([answers(A), answers(D)], [[], []]);
+    items = (await state()).jury.items;
+    assert.equal(items[`${A}#qa`].act, null);
+
+    // Turned on again, A goes ahead after its heads-up, through the dashboard's answer path, and the bell says so.
+    for (let n = 20; n < 31; n++) {
+      const item = { id: `seed-${n}#r`, sessionId: "seed", taskId: "seed", agentKey: "other", requestId: "r", title: "Seed", type: "question", text: "Use the default?", options: [{ id: "c1", text: "Yes (Recommended)" }, { id: "c2", text: "No" }], def: "c1", extra: {} };
+      hub.store.juryAdd(item, t0);
+      for (const r of ["alpha", "beta", "gamma"]) hub.store.juryVote(item.id, r, { option: "c1", kind: "answer-with-default" }, t0);
+      hub.store.jurySave({ id: item.id, leftAt: nov(24, 11, 11) + n, settledAt: nov(24, 11, 11) + n, outcome: { option: "c1", scored: true }, kind: "answer-with-default", act: null });
+    }
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal((await autonomy({ kind: "answer-with-default", on: true })).status, 200);
+    hub.tickJury();
+    // With the jury off in Settings nothing goes ahead: the heads-up is called off, and starts again once it's back on.
+    const settings = (body) => request(port, { method: "PUT", path: "/api/planner/settings", headers: browser, body });
+    assert.equal((await settings({ jury: false })).status, 200);
+    at(11, 20);
+    hub.tickJury();
+    assert.deepEqual([answers(A), (await state()).jury.items[`${A}#qa`].act], [[], null]);
+    await settings({ jury: true });
+    hub.tickJury();
+    assert.equal((await state()).jury.items[`${A}#qa`].act.at, new Date(nov(24, 11, 30)).toISOString());
+    at(11, 30);
+    hub.tickJury();
+    assert.deepEqual(answers(A), ["CSV (Recommended)"], "the hub answered with the jury's choice");
+    assert.match(JSON.parse(hub.store.recentMessages(A, 5).find((m) => m.kind === "answer").text).judged, /^[0-9a-f]{64}$/, "with what it judged, for the sidecar to check");
+    assert.deepEqual(answers(F), [], "never through an older sidecar");
+    assert.deepEqual(answers(D), [], "stopped");
+    const bell = (await state()).planner.nudges.recent.filter((n) => n.kind === "jury").map((n) => n.title);
+    assert.ok(bell.includes("The jury chose “CSV (Recommended)” for “" + (await state()).model.tasks.find((t) => t.sessionId === A).title + "”"));
+    // The sidecars deliver A's answer and your Do it on C; G's refuses its answer (its request wasn't the one judged):
+    // that one isn't the jury's after all, the bell says so, and it waits for you.
+    assert.deepEqual(answers(G), ["CSV (Recommended)"]);
+    const deliver = async (id, body) => {
+      for (const m of (await request(port, { method: "POST", path: `/api/outbox/${id}?wait=0`, headers: bearer, body: {} })).json.messages) {
+        await request(port, { method: "POST", path: `/api/outbox/${m.id}/ack`, headers: bearer, body });
+      }
+    };
+    await deliver(A, { phase: "delivered" });
+    await deliver(C, { phase: "delivered" });
+    await deliver(G, { phase: "failed", error: "The runtime's request isn't the one the hub's jury judged, so it wasn't answered." });
+    hub.tickJury();
+    const failed = (await state()).planner.nudges.recent.find((n) => n.kind === "jury" && /couldn't answer/.test(n.title));
+    assert.match(failed?.body ?? "", /isn't the one the hub's jury judged.*It waits for you/);
+    // When the sessions report back, Do it counts as your choice, the jury's own answer doesn't count at all, and what
+    // you chose on G counts as yours.
+    at(11, 31);
+    await ingest(port, bearer, A, [stamp(e("user_input.completed", { requestId: "qa", answer: "CSV (Recommended)" }))], "0.7.0");
+    await ingest(port, bearer, C, [stamp(e("user_input.completed", { requestId: "qc", answer: "JSON" }))], "0.7.0");
+    await ingest(port, bearer, G, [stamp(e("user_input.completed", { requestId: "qg", answer: "JSON" })), stamp(e("tool.execution_complete", { toolCallId: "call-qg", success: true, decisionHead: "User selected: JSON" }))], "0.7.0");
+    const settled = hub.tickJury().settled;
+    assert.deepEqual(settled.sort(), [`${A}#qa`, `${C}#qc`, `${G}#qg`].sort());
+    const rows = hub.store.jurySettled(0).filter((x) => [`${A}#qa`, `${C}#qc`, `${G}#qg`].includes(x.id)).map((x) => [x.id, x.outcome.via ?? null, x.outcome.scored, x.outcome.option]);
+    assert.deepEqual(rows.sort(), [[`${A}#qa`, "jury", false, null], [`${C}#qc`, "do-it", true, "c2"], [`${G}#qg`, null, true, "c2"]].sort());
+  }, { clock: () => clock.now });
+});
+
+const J_REP = "00000000-0000-4000-8000-000000000b03";
+
+test("an older sidecar's answer comes from the session's log: each question is matched to the call that returned when you settled it, not the first that reads the same or one that returned seconds before", async () => {
+  const clock = { now: nov(24, 10, 0) };
+  await withHub(async ({ hub, home, port, bearer }) => {
+    const t = (mm, ss = 0) => nov(24, 10, mm) + ss * 1000;
+    const at = (when) => {
+      clock.now = when;
+    };
+    const question = "Which format should the wombat export use?";
+    const choices = ["CSV (Recommended)", "JSON"];
+    // A 0.6 sidecar: no tool call id on its requests, completions that say only that they were settled, and the
+    // tool's calls without their results.
+    const send = (events) => ingest(port, bearer, J_REP, events.map((ev) => ({ ...ev, timestamp: new Date(clock.now).toISOString() })), "0.6.1");
+    const ask = (req, call) => send([e("tool.execution_start", { toolCallId: call, toolName: "ask_user", arguments: { question, choices } }), e("user_input.requested", { requestId: req, question, choices })]);
+    const answer = (req, call) => send([e("user_input.completed", { requestId: req }), e("tool.execution_complete", { toolCallId: call, success: true })]);
+    await send([e("user.message", { content: "Export the wombats" }), e("assistant.turn_start", {})]);
+    await ask("q-1", "call-1");
+    hub.tickJury();
+    at(t(2));
+    await answer("q-1", "call-1");
+    at(t(5, 30));
+    await ask("q-2", "call-2");
+    hub.tickJury();
+    at(t(6));
+    await answer("q-2", "call-2");
+    // The same question again, answered 3 seconds after the last.
+    at(t(6, 1));
+    await ask("q-3", "call-3");
+    hub.tickJury();
+    at(t(6, 3));
+    await answer("q-3", "call-3");
+    const lines = [["call-1", t(0), t(2), "CSV (Recommended)"], ["call-2", t(5, 30), t(6), "JSON"], ["call-3", t(6, 1), t(6, 3), "CSV (Recommended)"]].flatMap(([id, start, end, answer]) => [
+      { type: "tool.execution_start", timestamp: new Date(start).toISOString(), data: { toolCallId: id, toolName: "ask_user", arguments: { question, choices } } },
+      { type: "tool.execution_complete", timestamp: new Date(end).toISOString(), data: { toolCallId: id, success: true, result: { content: `User selected: ${answer}` } } },
+    ]);
+    const log = path.join(home, "session-state", J_REP, "events.jsonl");
+    fs.mkdirSync(path.dirname(log), { recursive: true });
+    fs.writeFileSync(log, lines.map((x, n) => JSON.stringify({ id: `rep-${n}`, ...x })).join("\n") + "\n");
+    at(t(6, 40));
+    const ids = ["q-1", "q-2", "q-3"].map((r) => `${J_REP}#${r}`);
+    assert.deepEqual(hub.tickJury().settled.sort(), [...ids].sort());
+    const chose = Object.fromEntries(hub.store.jurySettled(0).map((x) => [x.id, x.outcome.option]));
+    assert.deepEqual(ids.map((id) => chose[id]), ["c1", "c2", "c1"]);
+  }, { clock: () => clock.now });
+});
+
+test("a kind you let go ahead goes back to shadow scoring, once, with a bell, when it isn't earned any more: its evidence aged out of what the hub keeps", async () => {
+  const clock = { now: nov(24, 11, 0) };
+  await withHub(async ({ hub, port, browser, state }) => {
+    const old = Date.now() - 121 * 24 * 3600_000;
+    for (let n = 0; n < 20; n++) {
+      const item = { id: `aged-${n}#r`, sessionId: "seed", taskId: "seed", agentKey: "other", requestId: "r", title: "Seed", type: "question", text: "Use the default?", options: [{ id: "c1", text: "Yes (Recommended)" }, { id: "c2", text: "No" }], def: "c1", extra: {} };
+      hub.store.juryAdd(item, old);
+      for (const r of ["alpha", "beta", "gamma"]) hub.store.juryVote(item.id, r, { option: "c1", kind: "answer-with-default" }, old);
+      hub.store.jurySave({ id: item.id, leftAt: old + n, settledAt: old + n, outcome: { option: "c1", scored: true }, kind: "answer-with-default", act: null });
+    }
+    const autonomy = async () => (await request(port, { path: "/api/jury", headers: browser })).json.autonomy["answer-with-default"];
+    const bell = async () => (await state()).planner.nudges.recent.filter((n) => n.kind === "jury");
+    assert.equal((await request(port, { method: "PUT", path: "/api/jury/autonomy", headers: browser, body: { kind: "answer-with-default", on: true } })).status, 200);
+    hub.tickJury();
+    assert.equal((await autonomy()).on, true, "still earned");
+    hub.store.pruneActivity();
+    hub.tickJury();
+    const a = await autonomy();
+    assert.deepEqual([a.on, a.why], [false, "it isn't earned any more"]);
+    assert.deepEqual((await bell()).map((n) => n.title), ["Questions answered with the default the agent offered: back to shadow scoring"]);
+    assert.match((await bell())[0].body, /no longer has 20 of your recent decisions/);
+    hub.tickJury();
+    assert.equal((await bell()).length, 1, "once");
+  }, { clock: () => clock.now });
+});
+test("an always-on agent's result: the jury reads its ask as it is now, one you reopen stays with you, and your reply to it is scored", async () => {
+  const { dir, file } = alwaysOnApp();
+  const clock = { now: Date.now() };
+  try {
+    await withHub(async ({ hub, port, bearer, browser, state }) => {
+      const later = (min) => {
+        clock.now += min * 60_000;
+      };
+      await request(port, { method: "PUT", path: aoPath(`project:${DIGEST}`), headers: browser, body: {} });
+      // 20 of your decisions on routine results that a unanimous jury matched: you let it mark them read.
+      const t0 = Date.now() - 3 * 86_400_000;
+      for (let n = 0; n < 20; n++) {
+        const item = { id: `seed-r${n}#result@${n + 1}`, sessionId: "seed", taskId: "seed", agentKey: "other", title: "Seed", type: "result", resultAt: n + 1, text: "Done", options: [{ id: "mark_read", text: "Mark it read" }], def: null, extra: {} };
+        hub.store.juryAdd(item, t0);
+        for (const r of ["alpha", "beta", "gamma"]) hub.store.juryVote(item.id, r, { option: "mark_read", kind: "routine-result" }, t0);
+        hub.store.jurySave({ id: item.id, leftAt: t0 + n, settledAt: t0 + n, outcome: { option: "mark_read", scored: true }, kind: "routine-result", act: null });
+      }
+      assert.equal((await request(port, { method: "PUT", path: "/api/jury/autonomy", headers: browser, body: { kind: "routine-result", on: true } })).status, 200);
+      const vote = async () => {
+        hub.tickJury();
+        const id = (await request(port, { path: "/api/curator/context", headers: bearer })).json.jury.items.find((x) => x.type === "result")?.id;
+        assert.ok(id, "a result for the jury");
+        await request(port, { method: "PUT", path: "/api/jury/votes", headers: bearer,
+          body: { reviewers: ["alpha", "beta", "gamma"].map((reviewer) => ({ reviewer, votes: [{ item_id: id, option: "mark_read", kind: "routine-result" }] })) } });
+        hub.tickJury();
+        return id;
+      };
+      const card = async () => (await state()).jury.items[`${DIGEST}#result`] ?? null;
+      const review = (action) => request(port, { method: "POST", path: `/api/tasks/${DIGEST}/review`, headers: browser, body: { action } });
+
+      // A result gets a heads-up; then Atlas flags that it asks you something, so it stays with you.
+      await ingest(port, bearer, DIGEST, [earlier(30, e("user.message", { content: "Summarise the burrow notes" })), e("assistant.turn_start", {}),
+        e("assistant.message", { content: "Summarised the burrow notes." }), e("assistant.turn_end", {}), e("session.idle", {})]);
+      const first = await vote();
+      assert.ok((await card()).act, "a heads-up");
+      assert.equal((await request(port, { method: "PUT", path: "/api/curator/overlay", headers: bearer, body: { tasks: [{ id: DIGEST, asks_user: "Will you file the two burrow tickets today?" }] } })).status, 200);
+      hub.tickJury();
+      assert.deepEqual([(await card()).kind, (await card()).act], ["other", null]);
+      later(11);
+      assert.deepEqual(hub.tickJury().acted, []);
+
+      // A newer result: you mark it read during its heads-up, then reopen it. It's back on the page, and stays with you.
+      await ingest(port, bearer, DIGEST, [e("assistant.turn_start", {}), e("assistant.message", { content: "Tidied the burrow index." }), e("assistant.turn_end", {}), e("session.idle", {})]);
+      // Do it marks only the result the jury judged, not the newer one in its place.
+      assert.equal((await request(port, { method: "POST", path: `/api/jury/items/${encodeURIComponent(first)}/do`, headers: browser, body: {} })).status, 409);
+      const second = await vote();
+      assert.equal((await card()).id, second);
+      assert.ok((await card()).act, "a heads-up");
+      assert.equal((await review("reviewed")).status, 200);
+      hub.tickJury();
+      assert.equal(await card(), null, "off the page while it's read");
+      await review("reopen");
+      hub.tickJury();
+      assert.deepEqual([(await card())?.id, (await card())?.act], [second, null], "back, with no heads-up");
+      assert.equal((await request(port, { method: "POST", path: `/api/jury/items/${encodeURIComponent(second)}/stop`, headers: browser, body: {} })).status, 409);
+      later(11);
+      assert.deepEqual(hub.tickJury().acted, []);
+
+      // You reply to it in Copilot: the message result leaves, and your reply is the decision, a miss for "mark it read".
+      await ingest(port, bearer, DIGEST, [e("user.message", { content: "Thanks. File the burrow tickets too." })]);
+      assert.deepEqual(hub.tickJury().settled, [second]);
+      const row = hub.store.jurySettled(0).find((x) => x.id === second);
+      assert.deepEqual([row.outcome.option, row.outcome.scored, row.kind], ["replied", true, "routine-result"]);
+      const autonomy = (await request(port, { path: "/api/jury", headers: browser })).json.autonomy["routine-result"];
+      assert.deepEqual([autonomy.on, autonomy.why], [false, "you chose differently"]);
+    }, { appDbPath: file, clock: () => clock.now });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+test("a jury answer its sidecar never confirms goes back to you unless the session reports that very answer, and one that went through after its sidecar gave up isn't scored as yours", async () => {
+  const clock = { now: nov(24, 11, 0) };
+  await withHub(async ({ hub, port, bearer, browser, state }) => {
+    const stamp = (ev) => ({ ...ev, timestamp: new Date(clock.now).toISOString() });
+    const at = (hh, mm) => {
+      clock.now = nov(24, hh, mm);
+    };
+    const choices = ["CSV (Recommended)", "JSON"];
+    const ask = (id, req, question) => ingest(port, bearer, id, [stamp(e("assistant.turn_start", {})),
+      stamp(e("tool.execution_start", { toolCallId: `call-${req}`, toolName: "ask_user", arguments: { question, choices } })),
+      stamp(e("user_input.requested", { requestId: req, toolCallId: `call-${req}`, question, choices }))], "0.7.0");
+    const answered = (id, req, answer) => ingest(port, bearer, id, [stamp(e("user_input.completed", { requestId: req, answer })),
+      stamp(e("tool.execution_complete", { toolCallId: `call-${req}`, success: true, decisionHead: `User selected: ${answer}` }))], "0.7.0");
+    const t0 = nov(20, 10, 0);
+    for (let n = 0; n < 20; n++) {
+      const item = { id: `seed-${n}#r`, sessionId: "seed", taskId: "seed", agentKey: "other", requestId: "r", title: "Seed", type: "question", text: "Use the default?", options: [{ id: "c1", text: "Yes (Recommended)" }, { id: "c2", text: "No" }], def: "c1", extra: {} };
+      hub.store.juryAdd(item, t0);
+      for (const r of ["alpha", "beta", "gamma"]) hub.store.juryVote(item.id, r, { option: "c1", kind: "answer-with-default" }, t0);
+      hub.store.jurySave({ id: item.id, leftAt: t0 + n, settledAt: t0 + n, outcome: { option: "c1", scored: true }, kind: "answer-with-default", act: null });
+    }
+    assert.equal((await request(port, { method: "PUT", path: "/api/jury/autonomy", headers: browser, body: { kind: "answer-with-default", on: true } })).status, 200);
+    const U = "00000000-0000-4000-8000-000000000c11";
+    const V = "00000000-0000-4000-8000-000000000c12";
+    const T = "00000000-0000-4000-8000-000000000c13";
+    const W = "00000000-0000-4000-8000-000000000c14";
+    await ask(U, "qu", "Which format should the wombat export use?");
+    await ask(V, "qv", "Which format should the numbat export use?");
+    await ask(T, "qt", "Which format should the quokka export use?");
+    await ask(W, "qw", "Which format should the kiwi export use?");
+    hub.tickJury();
+    for (const [id, req] of [[U, "qu"], [V, "qv"], [T, "qt"], [W, "qw"]]) {
+      await request(port, { method: "PUT", path: "/api/jury/votes", headers: bearer, body: { reviewers: ["alpha", "beta", "gamma"].map((reviewer) => ({ reviewer, votes: [{ item_id: `${id}#${req}`, option: "c1", kind: "answer-with-default" }] })) } });
+    }
+    hub.tickJury();
+    at(11, 10);
+    assert.deepEqual(hub.tickJury().acted.sort(), [`${U}#qu`, `${V}#qv`, `${T}#qt`, `${W}#qw`].sort());
+    // The sidecars take the answers. U's and V's never say how it went (their hosts went away); T's gives up; W's
+    // refuses for certain (you answered it yourself in Copilot just then).
+    const taken = {};
+    for (const id of [U, V, T, W]) taken[id] = (await request(port, { method: "POST", path: `/api/outbox/${id}?wait=0`, headers: bearer, body: {} })).json.messages[0];
+    await request(port, { method: "POST", path: `/api/outbox/${taken[T].id}/ack`, headers: bearer, body: { phase: "failed", error: "timeout" } });
+    await request(port, { method: "POST", path: `/api/outbox/${taken[W].id}/ack`, headers: bearer, body: { phase: "failed", error: "This request was already answered or is no longer pending." } });
+    await answered(W, "qw", "CSV (Recommended)");
+    hub.store.sweep(Date.now() + 61_000);
+    assert.deepEqual([U, V].map((id) => hub.store.getMessage(taken[id].id).status), ["unconfirmed", "unconfirmed"]);
+    // V's session reports the jury's own answer; U's and T's report nothing yet.
+    await answered(V, "qv", "CSV (Recommended)");
+    at(11, 13);
+    hub.tickJury();
+    const bell = async () => (await state()).planner.nudges.recent.filter((n) => n.kind === "jury").map((n) => n.title);
+    assert.equal(hub.store.getMessage(taken[U].id).status, "failed", "over, so your own answer from the dashboard isn't blocked by it");
+    assert.equal((await bell()).filter((t) => /couldn't answer/.test(t)).length, 3, "U, T and W");
+    // T's answer reaches its session after all: it's the jury's, not yours.
+    await answered(T, "qt", "CSV (Recommended)");
+    hub.tickJury();
+    assert.ok((await bell()).some((t) => /went through after all/.test(t)));
+    // You answer U yourself, differently: that's yours, a miss for the jury.
+    await answered(U, "qu", "JSON");
+    hub.tickJury();
+    const rows = Object.fromEntries(hub.store.jurySettled(0).filter((x) => [U, V, T, W].includes(x.sessionId)).map((x) => [x.sessionId, [x.outcome.via ?? null, x.outcome.scored, x.outcome.option]]));
+    assert.deepEqual(rows, { [U]: [null, true, "c2"], [V]: ["jury", false, null], [T]: ["jury", false, null], [W]: [null, true, "c1"] },
+      "W: after a refusal for certain, the same answer is yours");
+  }, { clock: () => clock.now });
+});
+test("the jury's daily cap counts every answer it sent today, also ones taken back since (they may still land)", async () => {
+  const clock = { now: nov(24, 11, 0) };
+  await withHub(async ({ hub, port, bearer, browser, state }) => {
+    const stamp = (ev) => ({ ...ev, timestamp: new Date(clock.now).toISOString() });
+    const choices = ["CSV (Recommended)", "JSON"];
+    const sid = (n) => `00000000-0000-4000-8000-${(0xd00 + n).toString(16).padStart(12, "0")}`;
+    const t0 = nov(20, 10, 0);
+    for (let n = 0; n < 20; n++) {
+      const item = { id: `seed-${n}#r`, sessionId: "seed", taskId: "seed", agentKey: "other", requestId: "r", title: "Seed", type: "question", text: "Use the default?", options: [{ id: "c1", text: "Yes (Recommended)" }, { id: "c2", text: "No" }], def: "c1", extra: {} };
+      hub.store.juryAdd(item, t0);
+      for (const r of ["alpha", "beta", "gamma"]) hub.store.juryVote(item.id, r, { option: "c1", kind: "answer-with-default" }, t0);
+      hub.store.jurySave({ id: item.id, leftAt: t0 + n, settledAt: t0 + n, outcome: { option: "c1", scored: true }, kind: "answer-with-default", act: null });
+    }
+    assert.equal((await request(port, { method: "PUT", path: "/api/jury/autonomy", headers: browser, body: { kind: "answer-with-default", on: true } })).status, 200);
+    for (let n = 0; n < 11; n++) {
+      const question = `Which format should export ${n} use?`;
+      await ingest(port, bearer, sid(n), [stamp(e("assistant.turn_start", {})), stamp(e("user_input.requested", { requestId: `q${n}`, question, choices }))], "0.7.0");
+    }
+    hub.tickJury();
+    for (let n = 0; n < 11; n++) {
+      await request(port, { method: "PUT", path: "/api/jury/votes", headers: bearer, body: { reviewers: ["alpha", "beta", "gamma"].map((reviewer) => ({ reviewer, votes: [{ item_id: `${sid(n)}#q${n}`, option: "c1", kind: "answer-with-default" }] })) } });
+    }
+    hub.tickJury();
+    clock.now = nov(24, 11, 10);
+    const acted = hub.tickJury().acted;
+    assert.equal(acted.length, 10, "at most 10 a day");
+    // Every sidecar gives up on its answer: taken back, but sent all the same.
+    for (const id of acted) {
+      const s = id.split("#")[0];
+      for (const m of (await request(port, { method: "POST", path: `/api/outbox/${s}?wait=0`, headers: bearer, body: {} })).json.messages) {
+        await request(port, { method: "POST", path: `/api/outbox/${m.id}/ack`, headers: bearer, body: { phase: "failed", error: "timeout" } });
+      }
+    }
+    hub.tickJury();
+    clock.now = nov(24, 11, 40);
+    assert.deepEqual(hub.tickJury().acted, [], "the 11th still waits: 10 were sent today");
+    assert.equal((await state()).jury.items[`${sid(10)}#q10`]?.act ?? null, null, "and shows no heads-up that couldn't go ahead");
+  }, { clock: () => clock.now });
+});
+test("an answer predicted while you were away isn't scored, also on a sub-agent's question, whose result only the session's log has", async () => {
+  const clock = { now: nov(24, 10, 0) };
+  await withHub(async ({ hub, home, port, bearer }) => {
+    const S = "00000000-0000-4000-8000-000000000b21";
+    const stamp = (ev, extra = {}) => ({ ...ev, ...extra, timestamp: new Date(clock.now).toISOString() });
+    const question = "Which format should the wombat export use?";
+    const choices = ["CSV (Recommended)", "JSON"];
+    await ingest(port, bearer, S, [stamp(e("user.message", { content: "Export the wombats" })), stamp(e("assistant.turn_start", {})),
+      stamp(e("user_input.requested", { requestId: "q-sub", toolCallId: "call-sub", question, choices }), { agentId: "sub-1" })], "0.7.0");
+    hub.tickJury();
+    // Answered while you were away: the sidecar reports the answer, and only the log has the sub-agent's call.
+    clock.now = nov(24, 10, 2);
+    await ingest(port, bearer, S, [stamp(e("user_input.completed", { requestId: "q-sub", answer: "CSV (Recommended)", wasFreeform: false }))], "0.7.0");
+    const log = path.join(home, "session-state", S, "events.jsonl");
+    fs.mkdirSync(path.dirname(log), { recursive: true });
+    fs.writeFileSync(log, [
+      { type: "tool.execution_start", agentId: "sub-1", timestamp: new Date(nov(24, 10, 0)).toISOString(), data: { toolCallId: "call-sub", toolName: "ask_user", arguments: { question, choices } } },
+      { type: "tool.execution_complete", agentId: "sub-1", timestamp: new Date(nov(24, 10, 2)).toISOString(), data: { toolCallId: "call-sub", success: true, result: { content: "User selected: CSV (Recommended)", detailedContent: "The user is away, so this answer was predicted on their behalf." } } },
+    ].map((x, n) => JSON.stringify({ id: `sub-${n}`, ...x })).join("\n") + "\n");
+    assert.deepEqual(hub.tickJury().settled, [], "it waits a minute for the tool's own result");
+    clock.now = nov(24, 10, 4);
+    assert.deepEqual(hub.tickJury().settled, [`${S}#q-sub`]);
+    const row = hub.store.jurySettled(0).find((x) => x.id === `${S}#q-sub`);
+    assert.deepEqual([row.outcome.scored, row.outcome.why], [false, "predicted while you were away"]);
+  }, { clock: () => clock.now });
 });

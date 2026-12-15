@@ -21,11 +21,12 @@
 //   never starts the hub. Uninstall: delete ~/.copilot/extensions/agent-hub.
 import { joinSession } from "@github/copilot-sdk/extension";
 import { spawn } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-const VERSION = "0.6.1";
+const VERSION = "0.7.0";
 const TRIGGER_SOURCE = "automation-agent-hub";
 const HOME = process.env.AGENT_HUB_HOME || path.join(os.homedir(), ".agent-hub");
 const FILES = {
@@ -60,8 +61,9 @@ const URGENT = new Set([
   "permission.requested", "user_input.requested", "elicitation.requested", "exit_plan_mode.requested",
   "permission.completed", "user_input.completed", "elicitation.completed", "exit_plan_mode.completed",
 ]);
-// Tool calls whose results link work together: new sessions (handoffs) and pull requests.
-const TRACKED_TOOLS = new Set(["create_session", "create_pull_request"]);
+// Tool calls whose results link work together: new sessions (handoffs) and pull requests; and how the user answered a
+// question or plan (0.7: the hub's jury compares it with its votes, and only its start is sent).
+const TRACKED_TOOLS = new Set(["create_session", "create_pull_request", "ask_user", "exit_plan_mode"]);
 const startedAt = new Date().toISOString();
 let sessionId = "unknown";
 
@@ -337,7 +339,8 @@ function slim(ev) {
   switch (ev.type) {
     case "user.message":
       // source and agentMode tell the user's own prompts from kickoffs, automations and other agents (reducer isUserPrompt).
-      data = { content: cut(d.content, 600), messageId: d.messageId, source: cut(d.source, 80), agentMode: cut(d.agentMode, 20), isAutopilotContinuation: d.isAutopilotContinuation };
+      // Up to 4000 characters (0.7): the hub's jury guard reads the prompt too.
+      data = { content: cut(d.content, 4000), messageId: d.messageId, source: cut(d.source, 80), agentMode: cut(d.agentMode, 20), isAutopilotContinuation: d.isAutopilotContinuation };
       break;
     case "assistant.message":
       data = { content: cut(d.content, 4000), messageId: d.messageId, originatingMessageId: d.originatingMessageId };
@@ -378,6 +381,10 @@ function slim(ev) {
         const text = resultText(d);
         if (tracked === "create_session") data.createdSessionId = text.match(/\(id: ([0-9a-f-]{36})\)/i)?.[1];
         if (tracked === "create_pull_request") data.prUrl = text.match(/https?:\/\/[^\s)"'<>\]]+?\/(?:pull|pullrequest)\/\d+/)?.[0];
+        if (tracked === "ask_user" || tracked === "exit_plan_mode") {
+          data.decisionHead = text.slice(0, 600);
+          if (typeof d.result?.detailedContent === "string") data.decisionDetail = d.result.detailedContent.slice(0, 200);
+        }
       }
       break;
     }
@@ -387,6 +394,7 @@ function slim(ev) {
     case "user_input.requested":
       data = {
         requestId: d.requestId,
+        toolCallId: d.toolCallId,
         question: cut(d.question, 2000),
         choices: Array.isArray(d.choices) ? d.choices.slice(0, 12).map((c) => cut(c, 300)) : undefined,
         allowFreeform: d.allowFreeform,
@@ -395,6 +403,7 @@ function slim(ev) {
     case "elicitation.requested":
       data = {
         requestId: d.requestId,
+        toolCallId: d.toolCallId,
         message: cut(d.message, 2000),
         mode: d.mode,
         elicitationSource: cut(d.elicitationSource, 80),
@@ -412,10 +421,17 @@ function slim(ev) {
       };
       break;
     case "permission.completed":
-    case "user_input.completed":
-    case "elicitation.completed":
-    case "exit_plan_mode.completed":
       data = { requestId: d.requestId };
+      break;
+    // How the user settled it (0.7), for the hub's jury; it stays on this machine, in hub.db.
+    case "user_input.completed":
+      data = { requestId: d.requestId, answer: cut(d.answer, 500), wasFreeform: d.wasFreeform };
+      break;
+    case "elicitation.completed":
+      data = { requestId: d.requestId, action: cut(d.action, 20), content: smallJson(d.content, 4000) };
+      break;
+    case "exit_plan_mode.completed":
+      data = { requestId: d.requestId, approved: d.approved, selectedAction: cut(d.selectedAction, 40), feedback: cut(d.feedback, 300) };
       break;
     case "subagent.started":
     case "subagent.completed":
@@ -683,10 +699,47 @@ async function ack(hub, messageId, body) {
   log(`ack ${messageId} (${body.phase}) gave up`);
 }
 
+/**
+ * What the hub's jury judged must be the runtime's own request (0.7): the hub sends a fingerprint of the request's
+ * text and choices (a plan's summary and content, a form's message and the values it sends), made from the same cut
+ * values this sidecar reported, and the answer goes only if the runtime's request still matches. Anything that
+ * reached the hub's copy without reaching the runtime (a forged snapshot) doesn't match.
+ */
+function printOf(parts) {
+  return crypto.createHash("sha256").update(JSON.stringify(parts)).digest("hex");
+}
+function formDefaults(schema) {
+  const out = {};
+  for (const [k, p] of Object.entries(schema?.properties && typeof schema.properties === "object" ? schema.properties : {})) {
+    if (p && typeof p === "object" && p.default !== undefined) out[k] = p.default;
+  }
+  return out;
+}
+async function checkJudged(kind, requestId, response, print) {
+  const snap = await withTimeout(session.rpc.ui.snapshot(), 4000);
+  const list = kind === "question" ? snap?.pendingUserInputRequests : kind === "elicitation" ? snap?.pendingElicitationRequests : kind === "plan" ? snap?.pendingExitPlanModeRequests : null;
+  const r = (Array.isArray(list) ? list : []).find((p) => p?.requestId === requestId)?.request;
+  if (!r) throw new Error("This request is no longer pending.");
+  const parts = kind === "question" ? [cut(r.question, 2000) || "Question", Array.isArray(r.choices) ? r.choices.slice(0, 12).map((c) => cut(String(c), 300)) : null]
+    : kind === "plan" ? [cut(r.summary, 2000) || "Plan ready for approval", typeof r.planContent === "string" ? cut(r.planContent, 20_000) : null]
+    : [cut(r.message, 2000) || "Input requested", smallJson(r.requestedSchema, 12_000) ?? null, response.action === "accept" ? formDefaults(r.requestedSchema) : null];
+  if (printOf(parts) !== print) throw new Error("The runtime's request isn't the one the hub's jury judged, so it wasn't answered.");
+  // A question's answer is one of its own choices, never words of the hub's.
+  if (kind === "question" && !(Array.isArray(r.choices) && r.choices.some((c) => cut(String(c), 300) === response.answer))) {
+    throw new Error("The jury's answer isn't one of the request's choices, so it wasn't sent.");
+  }
+}
+
 /** Resolves one pending question, form or plan with the user's dashboard answer. Never permissions. */
 async function answer(payload) {
-  const { requestId, kind, response } = payload || {};
+  const { requestId, kind, judged } = payload || {};
+  // A jury or Do it answer (0.7) comes under its own key, with what the jury judged: it goes only if the runtime's
+  // request still matches. A sidecar before 0.7 finds no `response` in it and refuses it.
+  const fromJury = !!payload && Object.hasOwn(payload, "judgedResponse");
+  const response = fromJury ? payload.judgedResponse : payload?.response;
   if (typeof requestId !== "string" || !requestId || !response || typeof response !== "object") throw new Error("malformed answer");
+  if (fromJury && typeof judged !== "string") throw new Error("malformed answer");
+  if (typeof judged === "string") await checkJudged(kind, requestId, response, judged);
   let result;
   if (kind === "question") {
     if (typeof response.answer !== "string") throw new Error("malformed answer");
@@ -737,7 +790,8 @@ async function deliver(hub, m) {
       } catch {
         throw new Error("malformed answer");
       }
-      await withTimeout(answer(payload), 10_000);
+      // A judged answer checks the runtime's request first, which can take a few seconds of its own.
+      await withTimeout(answer(payload), typeof payload?.judged === "string" ? 20_000 : 10_000);
       log(`answered ${payload.kind} ${payload.requestId} for ${m.id}`);
       await ack(hub, m.id, { phase: "delivered" });
     } else {

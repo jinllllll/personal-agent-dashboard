@@ -53,13 +53,13 @@ async function fixtureHub(home) {
   let n = 0;
   const ev = (type, data, min) => ({ id: `fixture-${++n}`, type, data, timestamp: at(min) });
   const usage = (tokens, min) => ev("assistant.usage", { apiCallId: `call-${n}`, inputTokens: tokens, outputTokens: Math.round(tokens / 12) }, min);
-  const session = (id, title, events) => call("POST", "/api/ingest", { sessionId: id, sidecar: { pid: 4242, version: "0.6.1" }, events: [ev("agenthub.meta", { title }, -400), ...events] });
+  const session = (id, title, events) => call("POST", "/api/ingest", { sessionId: id, sidecar: { pid: 4242, version: "0.7.0" }, events: [ev("agenthub.meta", { title }, -400), ...events] });
   const result = (id, title, asked, summary, min) => session(id, title, [ev("user.message", { content: asked }, min - 30), ev("assistant.turn_start", {}, min - 29),
     usage(20_000 + id.length * 100 + min * -50, min - 20), ev("session.task_complete", { summary, success: true }, min)]);
 
   await session(SID(1), "Numbat release checklist", [
     ev("user.message", { content: "Get the numbat build ready" }, -40), ev("assistant.turn_start", {}, -39),
-    ev("user_input.requested", { requestId: "q1", question: "Ship the numbat build to the beta ring now?" }, -20),
+    ev("user_input.requested", { requestId: "q1", question: "Ship the numbat build to the beta ring now?", choices: ["Ship it now (Recommended)", "Wait for tomorrow"] }, -20),
   ]);
   await session(SID(2), "Wombat export", [
     ev("user.message", { content: "Build the wombat exporter" }, -25), ev("assistant.turn_start", {}, -24), usage(48_000, -20),
@@ -94,8 +94,11 @@ async function fixtureHub(home) {
   // An agent that isn't always on and waits on you: its card is in the pipeline's Needs you.
   await session(SID(12), "Bandicoot access request", [
     ev("user.message", { content: "Set up the bandicoot staging access" }, -35), ev("assistant.turn_start", {}, -34),
-    ev("user_input.requested", { requestId: "q2", question: "Grant the bandicoot service read access to the staging bucket?" }, -12),
+    ev("user_input.requested", { requestId: "q2", question: "Grant the bandicoot service read access to the staging bucket?", choices: ["Grant read access", "Ask the bucket's owner first (Recommended)"] }, -12),
   ]);
+  // Atlas, your session manager (0.15): pinned first among the always-on agents.
+  await call("POST", "/api/ingest", { sessionId: SID(20), sidecar: { pid: 4242, version: "0.7.0" }, events: [ev("agenthub.meta", { title: "Atlas" }, -400), ev("session.start", {}, -300)] });
+  hub.store.setSetting("curator_session_id", SID(20));
   const kiwiRuns = path.join(home, "kiwi-runs", "runs.jsonl");
   fs.mkdirSync(path.dirname(kiwiRuns), { recursive: true });
   fs.writeFileSync(kiwiRuns, [-65, -45, -25, -5].map((min) => JSON.stringify({ runId: `k${-min}`, startedUtc: at(min), completedUtc: at(min + 4), outcome: "completed", exitCode: 0 })).join("\n") + "\n");
@@ -123,6 +126,19 @@ async function fixtureHub(home) {
   await call("PUT", "/api/curator/bubbles", { bubbles: [{ agent_key: "fx-wombat", text: "I'm adding tests to the wombat exporter, then I open the PR." }] });
   await fetch(`${hub.url}/api/curator/context`, { headers: { Authorization: `Bearer ${hub.token}` } });
   hub.tickAlwaysOn();
+  // Atlas's jury (0.15) on the two questions: unanimous on one, split on the other.
+  hub.tickJury();
+  const jury = [["claude-haiku-5.5", "c2", "c2"], ["gpt-5.6-luna", "c2", "c2"], ["gemini-4-neon", "c2", "leave"]];
+  await call("PUT", "/api/jury/votes", {
+    reviewers: jury.map(([reviewer, numbat, bandicoot]) => ({
+      reviewer,
+      votes: [
+        { item_id: `${SID(1)}#q1`, option: numbat, kind: "routine-choice", reason: "The beta ring takes builds on Wednesdays." },
+        { item_id: `${SID(12)}#q2`, option: bandicoot, kind: "routine-choice", reason: "Its owner decides who reads the staging bucket." },
+      ],
+    })),
+  });
+  hub.tickJury();
   return hub;
 }
 
@@ -389,6 +405,11 @@ async function main() {
       const onBoard = [...document.querySelectorAll(".pipeline .tcard")].map((c) => c.dataset.session);
       return {
         pins: document.querySelectorAll(".aon-pin").length,
+        first: document.querySelector(".aon-pin")?.dataset.key || "",
+        atlasLine: document.querySelector('[data-key="ao:atlas"] .aon-line')?.textContent || "",
+        jury: pin?.querySelector(".jury-line")?.textContent || "",
+        juryDo: !!pin?.querySelector('.jury-line button[aria-label^="Do it"]'),
+        juryOther: [...document.querySelectorAll(".pipeline .tcard")].find((c) => c.dataset.session === otherId)?.querySelector(".jury-line")?.textContent || "",
         question: pin?.querySelector(".aon-line")?.textContent || "",
         pill: pin?.querySelector(".aon-top .pill")?.textContent || "",
         buttons: [...(pin?.querySelectorAll(".tc-actions a, .tc-actions button") || [])].map((b) => b.textContent.trim()),
@@ -399,7 +420,11 @@ async function main() {
         other: [...document.querySelectorAll(".k-needs .tcard")].some((c) => c.dataset.session === otherId),
       };
     }, [SID(1), SID(2), SID(10), SID(11)], SID(12));
-    if (ao.pins !== 4) fail("always on", `${ao.pins} pinned cards, not 4`);
+    if (ao.pins !== 5) fail("always on", `${ao.pins} pinned cards, not 5 (Atlas and 4 always-on agents)`);
+    if (ao.first !== "ao:atlas") fail("always on", `the first pinned card is ${ao.first || "missing"}, not Atlas`);
+    if (!/^2 wait on you \d+ min$/.test(ao.atlasLine)) fail("always on", `Atlas's line is “${ao.atlasLine}”, not its day`);
+    if (!/^Jury 3\/3: Wait for tomorrow/.test(ao.jury) || !ao.juryDo) fail("jury", `the always-on question's jury line is “${ao.jury}”${ao.juryDo ? "" : ", with no Do it"}`);
+    if (!/^Jury 2\/3: Ask the bucket's owner first \(Recommended\) · 1 leaves it to you$/.test(ao.juryOther)) fail("jury", `the pipeline card's jury line is “${ao.juryOther}”`);
     if (!/Ship the numbat build/.test(ao.question)) fail("always on", `the card that waits on you shows “${ao.question}”, not its question`);
     if (!/Needs you/.test(ao.pill)) fail("always on", `the card that waits on you says “${ao.pill}”`);
     if (!ao.buttons.some((b) => /^(Answer|Approve|Open|Open in Copilot|Review)$/.test(b))) fail("always on", `the card that waits on you has no way to answer (${ao.buttons.join(", ") || "no buttons"})`);

@@ -553,7 +553,7 @@
   const drafts = new Map(); // text typed into inputs, kept across re-renders
   const prefillsApplied = new Set(); // Settings choices prefilled from a command-line link, each applied once
   const sent = new Map(); // review item id -> time an answer was posted from this page
-  const cache = { task: new Map(), activity: new Map(), week: new Map(), sessions: new Map(), access: new Map() };
+  const cache = { task: new Map(), activity: new Map(), week: new Map(), sessions: new Map(), access: new Map(), jury: new Map() };
   const overlays = []; // close functions, topmost last
 
   const orchName = () => S?.settings?.orchestrator_name || S?.orchestrator?.name || "Atlas";
@@ -1351,13 +1351,13 @@
   }
   function alwaysOnStrip() {
     const A = AO();
-    if (!A.agents.length) return null;
+    if (!A.agents.length && !A.atlas) return null;
     const w = A.watch;
-    const sub = !w ? null : w.on === false ? `${atlasName()}'s schedule is off (Settings, ${atlasName()}), so nothing wakes them`
+    const sub = !A.agents.length ? null : !w ? null : w.on === false ? `${atlasName()}'s schedule is off (Settings, ${atlasName()}), so nothing wakes them`
       : `${atlasName()} wakes them when they stop, ${hhmm(w.from)} to ${hhmm(w.until)} on weekdays`;
     return h("section", { class: "aon-strip", "aria-label": "Always on", "data-key": "ao-strip" },
       h("div", { class: "aon-head" }, h("h2", { class: "panel-title" }, "Always on"), sub ? h("span", { class: "muted small" }, sub) : null),
-      h("div", { class: "aon-list", role: "list" }, A.agents.map(aoCard)));
+      h("div", { class: "aon-list", role: "list" }, A.atlas ? atlasCard(A.atlas) : null, A.agents.map(aoCard)));
   }
   // Team's pinned row (0.14): one compact card per always-on agent, with no heading. Its emoji, name and a status dot,
   // then one line: its bubble. What waits on you comes first: a question takes the bubble's place, with the pipeline's
@@ -1366,10 +1366,10 @@
   // opens it whole, with who wrote it and when; the rest of the card opens the agent in Copilot.
   function aoPins() {
     const A = AO();
-    if (!A.agents.length) return null;
+    if (!A.agents.length && !A.atlas) return null;
     return h("section", { class: "aon-pins", "aria-labelledby": "aon-pins-h", "data-key": "ao-pins" },
       h("h2", { class: "sr-only", id: "aon-pins-h" }, "Always on"),
-      h("div", { class: "aon-pin-list", role: "list" }, A.agents.map(aoPin)));
+      h("div", { class: "aon-pin-list", role: "list" }, A.atlas ? atlasPin(A.atlas) : null, A.agents.map(aoPin)));
   }
   function aoPin(x) {
     const session = x.sessionId && SESSION_UUID.test(x.sessionId) ? x.sessionId : null;
@@ -1433,7 +1433,7 @@
         result ? h("div", { class: "aon-res" }, itemLine(result)) : null,
         wake && !alarm ? infoLine(wake.text, { ic: wake.ic, tone: wake.tone, cls: "aon-wake" }) : null,
         watch ? infoLine(watch, { ic: off ? "alert" : "clock", tone: off ? "yellow" : "grey", cls: "aon-wake" }) : null) : null,
-      ask ? pinAsk(ask) : result ? h("div", { class: "tc-actions" }, h("button", { class: "btn sm soft", onclick: () => go(reviewHref(result.id)) }, "Review")) : null);
+      ask ? pinAsk(ask) : result ? [juryRow(result.id), h("div", { class: "tc-actions" }, h("button", { class: "btn sm soft", onclick: () => go(reviewHref(result.id)) }, "Review"))] : null);
   }
   // An always-on agent's request, answered from its pinned card with the pipeline's buttons for it. A blocked
   // automation has no card: it's settled in the app.
@@ -1443,6 +1443,144 @@
     if (t && n) return needButtons(t, n);
     return h("div", { class: "tc-actions" }, openInCopilot(i.sessionId, "btn sm primary", "Open in Copilot"),
       h("button", { class: "btn sm soft", onclick: () => go(reviewHref(i.id)) }, "Review"));
+  }
+
+  // ---------- Atlas, the session manager (0.15) ----------
+  // Pinned first among the always-on agents: whether it's live, one line on its day (the hub's: what it planned, what
+  // it restarted, what waits on you), and how its wake-up went, since the hub can't wake Atlas itself. Its card opens
+  // its chat; Details goes to its card in Settings. It manages the agents, so it's in no pipeline or roster.
+
+  /** Atlas's word and tone, an alarm when it isn't running, and the lines that open under its bubble. */
+  function atlasInfo(x) {
+    const w = x.wake;
+    const [tone, word] = x.state === "offline" ? ["yellow", "Not running"] : x.state === "needs" ? ["purple", "Needs you"]
+      : x.state === "working" ? ["blue", "Working"] : ["green", "Live"];
+    const alarm = x.state !== "offline" ? null
+      : w?.outcome === "missed" ? { text: `Not running: its wake-up at ${clockOnly(w.at)} didn't wake it. ${w.reason || ""}`.trim(), tone: "red", ic: "alert" }
+      : !x.wakeUps ? { text: "Not running, and no wake-up is set up: open it in Copilot.", tone: "red", ic: "alert" }
+      : { text: x.nextWakeAt ? `Not running. Its wake-up runs at ${clockOnly(x.nextWakeAt)}.` : "Not running: open it in Copilot.", tone: "yellow", ic: "clock" };
+    const r = x.restarts || {};
+    const lines = [
+      w ? `Wake-up at ${clockOnly(w.at)}: ${w.outcome === "woke" ? "it woke" : w.outcome === "pending" ? "under way" : w.outcome === "idle" ? "nothing waited" : "it didn't wake"}.` : "No wake-up workflow: after the app restarts, open it once.",
+      r.on ? `Restarts on: ${r.today ? `${plural(r.today, "restart")} today${r.back ? `, ${r.back} came back` : ""}${r.missed ? `, ${r.missed} didn't` : ""}` : "none today"}${r.due ? `, ${r.due} due` : ""}.`
+        : `Restarts are off${r.due ? `, and ${plural(r.due, "session")} was cut off mid-task` : ""} (Settings, ${x.name}).`,
+      x.jury?.on ? "Its jury votes on what waits on you." : null,
+    ].filter(Boolean);
+    return { tone, word, alarm, lines };
+  }
+  function atlasPin(x) {
+    const session = x.sessionId && SESSION_UUID.test(x.sessionId) ? x.sessionId : null;
+    const { tone, word, alarm, lines } = atlasInfo(x);
+    const calm = x.state === "working" || x.state === "idle";
+    const open = ui.aoOpen.has("atlas");
+    const text = alarm ? alarm.text : x.bubble?.text || "";
+    const tip = `${x.name} manages your sessions: it plans your day, restarts sessions an app restart cut off, and its jury votes on what waits on you.`;
+    return h("div", { class: `aon-pin atlas-pin${open ? " open" : ""}`, role: "listitem", "data-key": "ao:atlas", "data-session": session },
+      h("button", {
+        class: "aon-open",
+        title: session ? `Open ${x.name} in Copilot` : `${x.name}'s settings`,
+        "aria-label": `${x.name}, your session manager, ${word}`,
+        onclick: (e) => openSession(e, session, "#/settings"),
+      }),
+      h("span", { class: "aon-emoji", role: "img", "aria-label": x.emojiName }, x.emoji),
+      h("div", { class: "aon-top" }, h("span", { class: "aon-name" }, x.name),
+        calm ? h("i", { class: `aon-dot t-${tone}${x.state === "working" ? " on" : ""}`, role: "img", "aria-label": word, title: word }) : pill(tone, word)),
+      h("div", { class: "aon-tools" },
+        h("span", { class: "aon-ic t-grey", role: "img", "aria-label": tip, title: tip }, icon("people")),
+        detailsLink("#/settings")),
+      h("button", {
+        class: `aon-line${alarm ? ` aon-alert t-${alarm.tone}` : ""}`,
+        "aria-expanded": open ? "true" : "false",
+        title: open ? null : [text, ...lines].join("\n"),
+        onclick: () => {
+          if (open) ui.aoOpen.delete("atlas");
+          else ui.aoOpen.add("atlas");
+          rerender();
+        },
+      }, alarm ? icon(alarm.ic) : null, h("span", { class: "aon-line-text" }, text)),
+      open ? h("div", { class: "aon-more" },
+        alarm && x.bubble ? h("div", { class: "aon-bubble" }, x.bubble.text) : null,
+        h("div", { class: "aon-by" }, `The hub's line on ${x.name}'s day · ${clockOnly(x.bubble?.at)}`),
+        lines.map((l) => infoLine(l, { ic: "dot", tone: "grey", cls: "aon-wake" }))) : null);
+  }
+  /** Atlas on Today and the home page, in the always-on strip. */
+  function atlasCard(x) {
+    const session = x.sessionId && SESSION_UUID.test(x.sessionId) ? x.sessionId : null;
+    const { tone, word, alarm, lines } = atlasInfo(x);
+    return h("div", { class: "aon atlas-card", role: "listitem", "data-key": "ao:atlas", "data-session": session },
+      h("button", {
+        class: "aon-open",
+        title: session ? `Open ${x.name} in Copilot` : `${x.name}'s settings`,
+        "aria-label": `${x.name}, your session manager, ${word}`,
+        onclick: (e) => openSession(e, session, "#/settings"),
+      }),
+      h("span", { class: "aon-emoji", role: "img", "aria-label": x.emojiName }, x.emoji),
+      h("div", { class: "aon-body" },
+        h("div", { class: "aon-top" }, h("span", { class: "aon-name" }, x.name), pill(tone, word)),
+        h("div", { class: "aon-bubble" }, x.bubble?.text || ""),
+        h("div", { class: "aon-meta" }, h("span", {}, `Your session manager · ${clockOnly(x.bubble?.at)}`), h("span", { class: "aon-links" }, detailsLink("#/settings"))),
+        alarm ? infoLine(alarm.text, { ic: alarm.ic, tone: alarm.tone, cls: "aon-wake" }) : infoLine(lines[0], { ic: "clock", tone: "grey", cls: "aon-wake" })));
+  }
+
+  // ---------- Atlas's jury (0.15) ----------
+  // A quiet line on what waits on you: "Jury 3/3: approve", each reviewer's reason on hover. Nothing to click: "Do it"
+  // answers with the jury's choice now, and before the jury handles a kind you let it, a heads-up says when, with Stop.
+
+  function juryRow(id, { actions = true } = {}) {
+    const j = S.jury?.items?.[id];
+    if (!j) return null;
+    const why = [j.act ? j.line : null, ...j.votes.map((v) => `${v.reviewer}: ${v.option}${v.reason ? `. ${v.reason}` : ""}`), j.guard ? `Stays with you: ${j.guard}.` : null, j.stopped ? `It didn't go ahead: ${j.stopped.replace(/\.$/, "")}.` : null]
+      .filter(Boolean).join("\n");
+    const run = (path, label, then) => (e) => {
+      e.stopPropagation();
+      e.preventDefault();
+      act(e.currentTarget, () => api("POST", `/api/jury/items/${enc(j.id)}/${path}`, {}), label).then((ok) => {
+        if (ok && then) then();
+      });
+    };
+    const result = id.endsWith("#result");
+    return h("div", { class: "jury-line", title: why, "data-key": `jury:${id}` },
+      icon("people"),
+      // A heads-up leads with when, so a narrow card still shows it; the tally is in the tooltip.
+      h("span", { class: "jury-text" }, j.act ? `Goes ahead at ${clockOnly(j.act.at)}: ${j.act.option}` : j.line),
+      !actions ? null
+        : j.act ? h("button", { class: "link-btn", "aria-label": `Stop: leave "${j.act.option}" to you`, onclick: run("stop", "Stopped: it waits for you") }, "Stop")
+        : j.doIt ? h("button", {
+          class: "link-btn",
+          title: result ? "Mark it read now" : `Answer "${j.doIt}" now`,
+          "aria-label": result ? "Do it: mark it read" : `Do it: answer ${j.doIt}`,
+          onclick: run("do", result ? "Marked read" : `Answered "${j.doIt}"`, () => {
+            if (!result) sent.set(id, Date.now());
+            rerender();
+          }),
+        }, "Do it") : null);
+  }
+  /** The jury's report card: per kind, how often a unanimous jury matched you; each reviewer's rate; the latest misses. */
+  function juryReportView(r, { toggles = false } = {}) {
+    if (!r) return h("p", { class: "muted small" }, "Loading the jury's report…");
+    const kinds = r.kinds.filter((k) => k.decisions || k.on);
+    const turn = (k, on, btn) => act(btn, () => api("PUT", "/api/jury/autonomy", { kind: k.kind, on }), on ? `The jury handles ${k.label.toLowerCase()} now, after a 10-minute heads-up` : `${k.label}: back to shadow scoring`)
+      .then((ok) => {
+        if (ok) cache.jury.clear();
+        rerender();
+      });
+    const right = (k) => {
+      if (!toggles) return k.on ? pill("green", "Handled") : k.eligible ? pill("green", "Earned") : null;
+      if (k.neverAuto) return h("span", { class: "muted small" }, "Always yours");
+      if (!k.eligible && !k.on) return h("span", { class: "muted small" }, "Not yet");
+      return h("label", { class: "check jr-toggle" }, h("input", { type: "checkbox", checked: !!k.on, onchange: (e) => turn(k, e.target.checked, e.target) }), h("span", {}, "Without a click"));
+    };
+    return h("div", { class: "jury-report", "data-key": "jury-report" },
+      kinds.length ? h("div", { class: "jr-rows" }, kinds.map((k) => h("div", { class: "jr-row" },
+        h("span", { class: "jr-kind" }, k.label),
+        h("span", { class: "jr-score" }, `Unanimous jury matched you ${k.matched} of ${k.decisions}`),
+        right(k))))
+        : h("p", { class: "muted small" }, "Nothing to compare yet: the jury's votes count once you've decided the items yourself."),
+      r.reviewers.length ? h("p", { class: "muted small" }, `Each reviewer: ${r.reviewers.map((x) => `${x.reviewer} ${x.matched} of ${x.votes}`).join(" · ")}.`) : null,
+      r.misses.length ? h("div", { class: "list" }, h("div", { class: "label" }, `Latest misses · ${r.misses.length}`),
+        r.misses.slice(0, 5).map((m) => h("div", { class: "slip-row" }, icon("ban"),
+          h("span", { class: "grow" }, `“${cut(m.title || "An item", 60)}”: the jury chose “${cut(m.juryText || m.jury, 40)}”, you “${cut(m.youText || m.you, 40)}”`),
+          m.at ? h("span", { class: "tag" }, clockOnly(new Date(m.at).toISOString())) : null))) : null);
   }
   // On an agent's page: keep it always on, or its emoji and Edit once it is. Both share a key, so focus stays here
   // when one becomes the other.
@@ -1725,12 +1863,12 @@
     const review = h("button", { class: "btn sm soft", onclick: stop(() => go(reviewHref(id))) }, "Review");
     if (isSent(id)) return h("div", { class: "tc-actions" }, h("span", { class: "sent-note" }, icon("check"), "Answer sent"));
     // A session that stopped can only be picked up in the app.
-    if (n.stopped ?? t.stopped) return h("div", { class: "tc-actions" }, openInCopilot(sessionId, "btn sm primary", "Open in Copilot"));
+    if (n.stopped ?? t.stopped) return [juryRow(id, { actions: false }), h("div", { class: "tc-actions" }, openInCopilot(sessionId, "btn sm primary", "Open in Copilot"))];
     if (n.kind === "plan" && n.answerable) {
-      return h("div", { class: "tc-actions" }, h("button", { class: "btn sm primary", onclick: stop((e) => approvePlan(id, sessionId, n, e.currentTarget)) }, "Approve"), review);
+      return [juryRow(id), h("div", { class: "tc-actions" }, h("button", { class: "btn sm primary", onclick: stop((e) => approvePlan(id, sessionId, n, e.currentTarget)) }, "Approve"), review)];
     }
-    if (n.answerable) return h("div", { class: "tc-actions" }, h("button", { class: "btn sm primary", onclick: stop(() => go(reviewHref(id))) }, "Answer"));
-    return h("div", { class: "tc-actions" }, openInCopilot(sessionId, "btn sm primary", "Open"), review);
+    if (n.answerable) return [juryRow(id), h("div", { class: "tc-actions" }, h("button", { class: "btn sm primary", onclick: stop(() => go(reviewHref(id))) }, "Answer"))];
+    return [juryRow(id, { actions: false }), h("div", { class: "tc-actions" }, openInCopilot(sessionId, "btn sm primary", "Open"), review)];
   }
 
   async function approvePlan(itemId, sessionId, n, btn) {
@@ -2171,6 +2309,7 @@
       h("div", { class: "rq-body" },
         h("div", { class: "rq-title" }, i.flagged ? icon("flag", "rq-flag") : null, i.title),
         line ? h("div", { class: `rq-line${i.ask ? " rq-ask" : ""}`, title: i.ask?.text || i.text || null }, line) : null,
+        juryRow(i.id, { actions: false }),
         h("div", { class: "rq-sub" }, `${a?.name || "Agent"} · ${i.sub ? `Sub-session ${type.toLowerCase()}` : type}${i.stopped ? " · not running" : ""} · `,
           i.prs?.length ? [h("span", { class: "rq-prs" }, i.prs.slice(0, 2).map(prRefText).join(", ")), " · "] : null,
           detailsLink(reviewHref(i.id)))),
@@ -2240,7 +2379,7 @@
     else if (i.type === "plan") parts = planDetail(i, pending, need, a);
     else if (i.type === "permission" || i.type === "elicitation") parts = blockedDetail(i, pending);
     else parts = resultDetail(i, t, detail, a);
-    return h("section", { class: "card col rd" }, head, h("div", { class: "rd-body", "data-scroll": `rd:${i.id}` }, parts[0]), parts[1]);
+    return h("section", { class: "card col rd" }, head, juryRow(i.id), h("div", { class: "rd-body", "data-scroll": `rd:${i.id}` }, parts[0]), parts[1]);
   }
 
   function sentCallout(i) {
@@ -2525,6 +2664,7 @@
     const name = atlasName();
     const at = timeLabel(w.at);
     if (w.outcome === "woke") return h("div", { class: "wake-line t-green" }, icon("check"), h("span", {}, `The ${at} wake-up woke ${name}${w.how === "message" ? ": it got the message" : ": it was running"}.`));
+    if (w.outcome === "idle") return h("div", { class: "wake-line t-grey" }, icon("check"), h("span", {}, `The ${at} wake-up checked: nothing waited for ${name}, so it didn't wake it.`));
     if (w.outcome === "pending") return h("div", { class: "wake-line t-grey" }, h("i", { class: "spinner" }), h("span", {}, `Wake-up at ${at}: waiting for ${name} to come up…`));
     return h("div", { class: "wake-line t-red" }, icon("alert"),
       h("span", { class: "grow" }, h("b", {}, `Didn't wake ${name} at ${at}. `), w.reason || ""),
@@ -2674,6 +2814,7 @@
     return h("div", { class: "narrow settings" },
       prefilled.length ? infoLine(`Prefilled from the command line: press Save in the ${prefilled.join(" and the ")} card${prefilled.length > 1 ? "s" : ""} to keep it. Nothing changes until you do.`, { ic: "edit", tone: "blue" }) : null,
       atlasSettingsCard(sessionSelect, allSessions),
+      atlasManagerCard(),
       h("section", { class: "card pad" },
         h("h2", { class: "panel-title" }, "Curator"),
         h("p", { class: "sub" }, `The session that names agents, writes notes and hides noise through the curator API; ${orchName()} unless you choose another. Refresh queues one message to it.`),
@@ -2856,6 +2997,47 @@
           : h("div", { class: "muted small" }, `Wake-up: none set up. After the Copilot app restarts, open ${name} once, or add a wake-up automation (README, Waking Atlas).`)));
   }
 
+  /**
+   * Atlas as your session manager (0.15): restarts of sessions an app restart cut off (off until you turn them on),
+   * its jury, and the jury's report card, where a kind it earned can go ahead without a click.
+   */
+  function atlasManagerCard() {
+    const P = S.planner;
+    if (!P) return null;
+    const s = P.settings;
+    const name = atlasName();
+    const x = AO().atlas;
+    const val = (k) => (drafts.has(`mgr:${k}`) ? drafts.get(`mgr:${k}`) : s[k]);
+    const restarts = h("input", { type: "checkbox", checked: !!val("atlas_restarts"), onchange: (e) => drafts.set("mgr:atlas_restarts", e.target.checked) });
+    const jury = h("input", { type: "checkbox", checked: val("jury") !== false, onchange: (e) => drafts.set("mgr:jury", e.target.checked) });
+    const save = async (btn) => {
+      if (await act(btn, () => api("PUT", "/api/planner/settings", { atlas_restarts: restarts.checked, jury: jury.checked }), `${name}'s duties saved`)) {
+        drafts.delete("mgr:atlas_restarts");
+        drafts.delete("mgr:jury");
+        cache.jury.clear();
+        rerender();
+      }
+    };
+    const c = s.jury ? ensure(cache.jury, "jury", "/api/jury", 10_000) : null;
+    const r = x?.restarts;
+    const today = r ? (r.today ? `Today: ${plural(r.today, "restart")}${r.back ? `, ${r.back} came back` : ""}${r.missed ? `, ${r.missed} didn't` : ""}.` : "None today.") : "";
+    return h("section", { class: "card pad", "data-key": "settings-manager" },
+      h("h2", { class: "panel-title" }, `${name} as your session manager`),
+      h("p", { class: "sub" }, `${name} watches your sessions: what waits on you, failed or cut off mid-task, in its bubble, your plan and the diary, with no new notifications. `
+        + `On Fridays the weekly review lists finished sessions you could archive in Copilot; ${name} never archives anything.`),
+      h("label", { class: "check" }, restarts, h("span", {}, `Restart sessions an app restart or crash cut off mid-task: ${name} sends each one message to carry on, once, in working hours`)),
+      h("p", { class: "muted small" }, `Only sessions of yours and Project coordinators (a Project restarts its own), never one that waits on you (or waited on you when it was cut off, or whose Project does), an automation or workflow run, `
+        + `an archived session or an always-on agent (${name} wakes those). At most 10 a day; each ends in the bell: it came back, or it didn't. ${today}`),
+      h("label", { class: "check" }, jury, h("span", {}, `Let ${name}'s jury vote on what waits on you, in its curation passes (${(s.jury_models || []).join(", ")})`)),
+      h("p", { class: "muted small" }, `Three short-lived reviewers each pick one of the item's own options, or leave it to you. The hub compares their votes with what you then choose, `
+        + `in Copilot or here. A kind of item goes ahead without a click only once a unanimous jury matched you 95% of the time over 20 of your decisions, with no miss in the last 10, `
+        + `and only when you turn it on below; even then you get a 10-minute heads-up. Permissions, blocked automations, PR approvals and merges, messages to people, `
+        + `anything about production, and anything that mentions merging, approving, deploying, sending, deleting, archiving or forcing always wait for you. `
+        + `Turned off, the jury neither votes nor goes ahead on anything.`),
+      h("div", { class: "row gap" }, h("button", { class: "btn primary", onclick: (e) => save(e.currentTarget) }, "Save")),
+      s.jury ? juryReportView(c?.data?.report ?? null, { toggles: true }) : null);
+  }
+
   const JOB_ROWS = [["plan", "Plan"], ["midday", "Midday"], ["diary", "Diary"], ["weekly", "Weekly review"]];
   const JOB_WORD = { done: ["green", "Done"], sent: ["blue", "Sent"], missed: ["orange", "Missed"], skipped: ["grey", "Skipped"], waiting: ["grey", "Waiting"] };
   /** A job on Atlas's card: done once its draft landed, else how its message went, with the reason. */
@@ -2935,7 +3117,7 @@
   // ---------- page: today (priorities, diary, nudges) ----------
 
   const CANT = [["blocked", "Blocked"], ["someone_else", "Needs someone else"], ["no_time", "No time"]];
-  const NUDGE_ICON = { plan: ["sun", "orange"], checkin: ["clock", "blue"], wrapup: ["moon", "indigo"], weekly: ["calendar", "green"], need: ["help", "purple"], "needs-you": ["help", "purple"], atlas: ["sparkle", "orange"], automations: ["repeat", "orange"], "always-on": ["play", "green"], "always-on-missed": ["alert", "red"], update: ["refresh", "green"], "update-failed": ["alert", "red"] };
+  const NUDGE_ICON = { plan: ["sun", "orange"], checkin: ["clock", "blue"], wrapup: ["moon", "indigo"], weekly: ["calendar", "green"], need: ["help", "purple"], "needs-you": ["help", "purple"], atlas: ["sparkle", "orange"], automations: ["repeat", "orange"], "always-on": ["play", "green"], "always-on-missed": ["alert", "red"], update: ["refresh", "green"], "update-failed": ["alert", "red"], restart: ["refresh", "green"], "restart-missed": ["alert", "red"], jury: ["people", "blue"] };
   const PRIO_ORDER = { open: 0, done: 1, blocked: 2, pushed: 3, dropped: 4 };
   const LINK_STATUS = { review: "has a result for you", queued: "queued", done: "done", idle: "idle" };
   const WEEKDAY_NAMES = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
@@ -3868,6 +4050,33 @@
 
   // ---------- page: weekly review ----------
 
+  /**
+   * This week's review, from Atlas as your session manager (0.15): its jury's report card, read-only (turn a kind on in
+   * Settings), and finished sessions you could archive in Copilot: the newest 20, and how many more.
+   */
+  function weekAtlasCards(w) {
+    if (!w.current) return null;
+    const c = ensure(cache.week, "atlas:week", "/api/atlas/week", 15_000);
+    const d = c.data;
+    if (!d) return null;
+    const name = atlasName();
+    const cl = d.cleanup;
+    return [
+      d.jury ? h("section", { class: "card pad", "data-key": "week-jury" },
+        h("h2", { class: "panel-title" }, `${name}'s jury`),
+        h("p", { class: "sub" }, `How a unanimous jury did against your own choices this far. A kind it earned can go ahead without a click once you turn it on in Settings.`),
+        juryReportView(d.jury)) : null,
+      cl ? h("section", { class: "card pad", "data-key": "week-cleanup" },
+        h("h2", { class: "panel-title" }, "Could be archived"),
+        h("p", { class: "sub" }, `Sessions idle for ${cl.idleDays} days or more, with no open PR, nothing waiting on you, no schedule, and (for a Project) no member at work. Archive them in Copilot; ${name} can't.`),
+        cl.items.length ? h("div", { class: "list" },
+          cl.items.map((x) => h("div", { class: "slip-row" }, icon("inbox"), h("span", { class: "grow" }, x.title), h("span", { class: "tag" }, `${x.idleDays} days`),
+            openInCopilot(x.id, "btn sm soft", "Open in Copilot"))),
+          cl.total > cl.items.length ? h("p", { class: "muted small" }, `And ${plural(cl.total - cl.items.length, "more session")}.`) : null)
+          : h("p", { class: "muted small" }, "Nothing to archive.")) : null,
+    ];
+  }
+
   function pageWeek() {
     const P = S.planner;
     if (!P) return emptyCard("Weekly reviews need a newer hub", "Restart the hub to get Agent Hub 0.5.");
@@ -3934,6 +4143,7 @@
           bar(d.planned ? (d.done / d.planned) * 100 : 0, "green"))))),
       shippedCard(w),
       waitingCard(w),
+      weekAtlasCards(w),
       h("section", { class: "card pad" },
         h("div", { class: "panel-head" },
           h("div", {}, h("h2", { class: "panel-title" }, "Looking back"), h("div", { class: "sub" }, src)),

@@ -7,9 +7,9 @@ import { spawn } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { VERSION, DEFAULT_PORT, hubHome, copilotHome, loadOrCreateToken } from "./config.mjs";
 import { Store, LIVE_MS } from "./store.mjs";
-import { emptyAppInfo, readAppDb, groupFor } from "./appdb.mjs";
-import { Tailer, scanPrompts } from "./tail.mjs";
-import { STATE_PRIORITY, cut } from "./reducer.mjs";
+import { emptyAppInfo, readAppDb, readCleanup, groupFor } from "./appdb.mjs";
+import { Tailer, scanPrompts, readAnswers } from "./tail.mjs";
+import { STATE_PRIORITY, cut, waitsOnUser } from "./reducer.mjs";
 import { buildModel, taskDetail, answerBlock, promptedAt, atlasWakeUps, wakeOutcomes, BLOCKING, OVERDUE_MS, AGENT_ICONS, AGENT_COLORS, plain, ms, firstLine } from "./model.mjs";
 import { Planner, PlannerError, CANT_REASONS, MAX_PLAN_ITEMS, MAX_PICKS, MAX_MARKS, cleanDayBlock, isDate, weekStart, clockOf, inQuietHours, localDate } from "./planner.mjs";
 import {
@@ -18,6 +18,11 @@ import {
   loopPasses, loopHealth, scheduleLabel, wakeCovers,
 } from "./alwayson.mjs";
 import { homeView } from "./home.mjs";
+import {
+  JURY_SIZE, KINDS, HEADS_UP_MS, MAX_ACTS_PER_DAY, CAPTURE_MS, REPLY_GRACE_MS, DEFAULT_MODELS,
+  juryItemOf, optionText, checkVote, itemKind, unanimous, juryLine, guard as juryGuard, heldBy, formWords, cutShort, guardText, saidHold, judgedPrint, outcomeOf, decisionFromResult, report as juryReport, actFor,
+} from "./jury.mjs";
+import { ATLAS_EMOJI, RESTART_BATCH, MAX_RESTARTS_PER_DAY, CLEANUP_IDLE_DAYS, restartReason, restartMessage, atlasBubble, watchList, cleanupList } from "./manager.mjs";
 import { createUpdater, UPDATE_EVERY_MS } from "./updater.mjs";
 import { rotateLog, startupLines, tidyLogs } from "./hublog.mjs";
 import { windowsToast } from "./notify.mjs";
@@ -36,6 +41,8 @@ const SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const AGENT_KEY_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const TASK_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,220}$/;
 const MESSAGE_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+// A jury item: "<task>#<request>" or "<task>#result@<ms>".
+const JURY_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:#@-]{0,300}$/;
 // Copilot session ids are lowercase UUIDs; only those can be opened in the app.
 const COPILOT_SESSION_RE = MESSAGE_ID_RE;
 const LINK_RE = /^(https:\/\/|ghapp:\/\/)[^\s<>"']+$/;
@@ -51,6 +58,8 @@ const NUDGE_INTERVAL_MS = 20_000;
 // Sidecars from 0.5 deliver Atlas's scheduled triggers as automation turns (source "automation-agent-hub"), which carry
 // no human authority and don't count as the user's prompts. Older sidecars can't, so they never get triggers.
 const TRIGGER_SIDECAR = "0.5.0";
+// The jury acts only through a sidecar that reports every answer and checks what it sends (0.7).
+const JURY_SIDECAR = "0.7.0";
 // A daily job Atlas missed because it isn't running is announced only after this long, so a wake-up that lands a few
 // minutes late still takes the job with nothing shown.
 const MISSED_JOB_GRACE_MS = 10 * 60_000;
@@ -88,7 +97,19 @@ export function triggerText(t, port) {
     case "midday": return `${tag} Midday re-plan: if the afternoon needs changes, write a midday revision with PUT /api/plan/draft (see due.midday); it waits for the user's Apply. ${SUMMARY} ${STANDING}`;
     case "diary": return `${tag} Draft today's work diary with PUT /api/curator/diary-draft (see due.diary). List what you sent other sessions (atlas_sends), and leave out the meetings the user leaves out (today.leave_out_meetings). ${SUMMARY} ${STANDING}`;
     case "weekly": return `${tag} Draft this week's review with PUT /api/curator/weekly-review-draft (see due.weekly_review). Lead with what shipped (the PRs your agents' sessions opened or merged), then what has waited on the user for over 2 days, then what slipped, and suggest 3 outcome goals for next week (focus_goals); the user keeps them with a tap. ${SUMMARY} ${STANDING}`;
-    case "curate": return `${tag} Curation pass: sessions changed since your last overlay. Refresh it with PUT /api/curator/overlay (set asks_user on a task whose latest result asks the user something the hub missed), write a new bubble for each always-on agent whose bubble_due is true (always_on) with PUT /api/curator/bubbles, and handle anything else in due. ${STANDING}`;
+    case "curate": return `${tag} Curation pass: sessions changed since your last overlay. Refresh it with PUT /api/curator/overlay (set asks_user on a task whose latest result asks the user something the hub missed), write a new bubble for each always-on agent whose bubble_due is true (always_on) with PUT /api/curator/bubbles, run the jury on jury.items when there are any (PUT /api/jury/votes; see Jury in your standing instructions), and handle anything else in due. ${STANDING}`;
+    case "restart": {
+      // Like a wake: which sessions get which message stays in the hub, read with the token.
+      const id = t.key.slice("restart:".length);
+      const call = (extra) => `$t = Get-Content (Join-Path $env:USERPROFILE '.agent-hub\\token'); Invoke-RestMethod ${extra}-Uri 'http://127.0.0.1:${port}/api/atlas/restarts/${id}' `
+        + `-Headers @{ Authorization = "Bearer $t" }`;
+      return `${tag} Restart sessions an app restart or crash cut off mid-task. The user turned on restarts in their signed-in browser: `
+        + `that is their standing request that you send each such session one message to carry on. Read the restarts with this PowerShell command: ${call("")} | ConvertTo-Json -Depth 4 `
+        + `For each restart whose "send" is true, send its "message", as it is, to its "session_id" with send_session_message: queued, never an interrupt. Send nothing for the others, and nothing more. `
+        + `Then report what you did with: ${call("-Method Post ")} -ContentType 'application/json' -Body '{"results": [{"id": "<restart id>", "sent": true}]}' `
+        + `(one entry per restart; for one you didn't send, use {"id": "<restart id>", "sent": false, "reason": "<why>"}). `
+        + `Reply with one line per session: its title, and whether you sent it. ${STANDING}`;
+    }
     case "wake": {
       // The wake itself (which agent, its session and the message) stays in the hub: Atlas reads it with the token, so
       // nothing from a session or the user goes into this text, and a wake the hub didn't create can't be read.
@@ -574,6 +595,7 @@ export async function startHub(options = {}) {
       runs,
       spans: atlasLive.id === id ? atlasLive.spans : [],
       received: store.sessions.get(id)?.state?.fromAgents || [],
+      checks: healthChecks,
       // The run's send is the hop that matters; else whatever it did last.
       lastToolOf: (sid) => {
         const st = store.sessions.get(sid)?.state;
@@ -854,7 +876,10 @@ export async function startHub(options = {}) {
     // Wakes are Atlas's scheduled jobs too: with the schedule off (Settings → Atlas), none goes out.
     if (!planner.settings().atlas_triggers) return { settled, sent: null, waiting: "the hub's schedule for Atlas is off" };
     const block = atlasBlock();
-    if (block) return { settled, sent: null, waiting: block.reason };
+    if (block) {
+      if (block.offline) wantAtlas(["wake"], now);
+      return { settled, sent: null, waiting: block.reason };
+    }
     const id = plannerSessionId();
     if (id && atlasOnLastJob(id)) return { settled, sent: null, waiting: `${orchestratorName()} is on another job` };
     return { settled, sent: sendWake(due, now) };
@@ -1013,6 +1038,840 @@ export async function startHub(options = {}) {
     });
   }
 
+  // ---------- Atlas as the user's session manager (0.15) ----------
+  // Atlas restarts sessions an app restart or crash cut off mid-task, when the user turned that on in their signed-in
+  // browser (Settings, Atlas): their standing request, like an always-on mark. The hub picks the sessions and writes the
+  // message; Atlas reads them with the token, sends each one message (queued) and reports back. Every restart ends in
+  // the bell, quietly: it came back, or it didn't. Atlas is pinned first among the always-on agents, with a line on its
+  // day; the hub can't wake Atlas itself (it wakes others through Atlas), so its card says whether it's live and how its
+  // wake-up went.
+
+  /** Every restart of the last week, newest first. */
+  const restartList = () => {
+    const list = store.getSetting("session_restarts");
+    return Array.isArray(list) ? list.filter((r) => r && typeof r.id === "string" && Number.isFinite(r.createdAt)) : [];
+  };
+  function saveRestarts(list) {
+    const cutoff = clock() - 7 * DAY_MS;
+    store.setSetting("session_restarts", list.filter((r) => !r.outcome || r.createdAt >= cutoff).slice(0, 100));
+    touchModel();
+  }
+
+  /** Sessions the hub never restarts, with why: Atlas and its own, and always-on agents (Atlas wakes those). */
+  function restartSkips() {
+    const skip = new Map();
+    const atlas = plannerSessionId();
+    for (const id of atlasWakeUps(app, atlas).sessionIds) skip.set(id, "it's Atlas's wake-up run");
+    const curator = curatorSessionId();
+    if (curator) skip.set(curator, "it's Atlas");
+    if (atlas) skip.set(atlas, "it's Atlas");
+    for (const m of alwaysOnMarks()) {
+      for (const id of [m.sessionId, m.key.startsWith("project:") ? m.key.slice("project:".length) : null]) {
+        if (id) skip.set(id, "it's always on, so Atlas wakes it when it stops");
+      }
+    }
+    return skip;
+  }
+
+  /** Every session cut off mid-turn, with why it isn't due a restart (null when it is), oldest cut-off first. */
+  function restartCandidates(model, now = clock()) {
+    const skip = restartSkips();
+    const runSessions = new Set((app.workflowRuns || []).map((r) => r.sessionId).filter(Boolean));
+    const restarts = restartList();
+    // A Project that waits on you (a member's question, say) isn't restarted: its coordinator could answer for you.
+    const needs = new Set(model.agents.filter((a) => a.status === "needs").map((a) => a.key));
+    return views().filter((v) => v.cutOffAt)
+      .sort((a, b) => ms(a.cutOffAt) - ms(b.cutOffAt))
+      .map((v) => ({ v, why: restartReason({ view: v, app, scheduledAt: model.scheduledTurns?.[v.id] ?? null, skip, restarts, runSessions, projectWaits: needs.has(`project:${v.id}`), now }) }));
+  }
+
+  /** Whether Atlas's restart message reached its session (as wakes judge it: a message from Atlas since it was made). */
+  function restartReached(r) {
+    return (store.sessions.get(r.sessionId)?.state?.fromAgents || []).some((f) => f.from === r.atlasId && ms(f.at) >= r.createdAt - 60_000);
+  }
+
+  /** Why a restart that's about to go out shouldn't any more, or null: the same rules, checked again as Atlas reads it. */
+  function restartNow(r) {
+    if (!planner.settings().atlas_restarts) return "you turned restarts off";
+    const { model } = current();
+    const v = views().find((x) => x.id === r.sessionId);
+    if (!v || ms(v.cutOffAt) !== r.cutOffAt) return "it isn't cut off any more";
+    const runSessions = new Set((app.workflowRuns || []).map((x) => x.sessionId).filter(Boolean));
+    const needs = new Set(model.agents.filter((a) => a.status === "needs").map((a) => a.key));
+    return restartReason({
+      view: v, app, scheduledAt: model.scheduledTurns?.[v.id] ?? null, skip: restartSkips(), restarts: restartList().filter((x) => x.id !== r.id),
+      runSessions, projectWaits: needs.has(`project:${v.id}`), now: clock(),
+    });
+  }
+
+  /** The bell entry for a settled restart: it came back, or it didn't (and why). Quiet: no notification. */
+  function announceRestart(r) {
+    const atlas = orchestratorName();
+    const back = r.outcome === "woke";
+    const title = `“${cut(r.title || "A session", 80)}”`;
+    planner.recordNudge({
+      key: `restart:${r.id}`,
+      kind: back ? "restart" : "restart-missed",
+      day: planner.today(),
+      title: back ? `${atlas} restarted ${title}` : `${title} didn't come back`,
+      body: back
+        ? `An app restart or crash cut it off at ${clockOf(r.cutOffAt)}. ${atlas} sent it one message to carry on${r.reportedAt ? ` at ${clockOf(r.reportedAt)}` : ""}, and it picked up.`
+        : `An app restart or crash cut it off at ${clockOf(r.cutOffAt)}. ${r.missReason}. Open it in Copilot to pick it up.`,
+      link: "#/team",
+    }, true);
+    log(`[agent-hub] restart ${r.id.slice(0, 8)} of ${r.sessionId.slice(0, 8)}: ${back ? "came back" : r.outcome}`);
+  }
+
+  /** Settles the restarts under way, like wakes: it came back (Atlas's message arrived, or it took a turn), or not. */
+  function settleRestarts(now) {
+    const list = restartList();
+    const settled = [];
+    let changed = false;
+    // With restarts turned off, what's under way stops: nothing more is sent, and Atlas doesn't get a job it hadn't yet.
+    const off = !planner.settings().atlas_restarts;
+    for (const r of list) {
+      if (r.outcome) continue;
+      if (off && r.sent === null && !restartReached(r)) {
+        Object.assign(r, { outcome: "cancelled", missReason: "you turned restarts off", outcomeAt: now });
+        if (r.messageId && !list.some((x) => x.messageId === r.messageId && !x.outcome)) store.cancel(r.messageId);
+        changed = true;
+        continue;
+      }
+      const job = r.messageId ? store.getMessage(r.messageId) : null;
+      if (job?.status === "delivered" && !r.deliveredAt) {
+        r.deliveredAt = now;
+        changed = true;
+      }
+      const rec = store.sessions.get(r.sessionId);
+      const o = wakeOutcome(r, {
+        live: sessionLive(r.sessionId),
+        lastEventAt: rec?.state?.lastEventAt ?? null,
+        received: rec?.state?.fromAgents || [],
+        job,
+        now,
+        atlas: orchestratorName(),
+      });
+      if (!o) continue;
+      Object.assign(r, { outcome: o.outcome, how: o.how ?? null, missReason: o.reason ?? null, outcomeAt: now });
+      settled.push(r);
+    }
+    if (settled.length || changed) saveRestarts(list);
+    for (const r of settled) announceRestart(r);
+    return settled.map((r) => ({ id: r.id, sessionId: r.sessionId, outcome: r.outcome, how: r.how, reason: r.missReason }));
+  }
+
+  /** Puts the restarts in the hub, then sends Atlas the one job that points at them. */
+  function sendRestarts(due, now) {
+    const batchId = crypto.randomUUID();
+    const atlasId = plannerSessionId();
+    const recs = due.map(({ v }) => ({
+      id: crypto.randomUUID(),
+      batchId,
+      sessionId: v.id,
+      title: cut(v.title, 120),
+      cutOffAt: ms(v.cutOffAt),
+      rule: "cutoff",
+      message: restartMessage(ms(v.cutOffAt)),
+      createdAt: now,
+      atlasId,
+      messageId: null,
+      deliveredAt: null,
+      reportedAt: null,
+      sent: null,
+      report: null,
+      outcome: null,
+      how: null,
+      missReason: null,
+      outcomeAt: null,
+    }));
+    // Saved before the job goes out, so Atlas can read them as soon as it has the job.
+    saveRestarts([...recs, ...restartList()]);
+    const r = sendTrigger({ key: `restart:${batchId}`, kind: "restart", day: planner.today() });
+    const list = restartList();
+    const mine = list.filter((x) => x.batchId === batchId);
+    for (const x of mine) {
+      if (r.status === "sent") x.messageId = r.messageId;
+      else Object.assign(x, { outcome: "missed", missReason: `${orchestratorName()} couldn't take the job: ${r.reason}`, outcomeAt: now });
+    }
+    saveRestarts(list);
+    if (r.status !== "sent") for (const x of mine) announceRestart(x);
+    return { batchId, sessions: mine.map((x) => x.sessionId), status: r.status, messageId: r.messageId ?? null };
+  }
+
+  /**
+   * Restarts sessions an app restart or crash cut off: settles the ones under way, then, when the user turned restarts
+   * on, in working hours and once Atlas is free, sends Atlas one job for up to 5 that are due (one batch at a time, at
+   * most 10 a day). Returns what it did.
+   */
+  function tickRestarts() {
+    if (closed) return null;
+    const now = clock();
+    const settled = settleRestarts(now);
+    const s = planner.settings();
+    if (!s.atlas_restarts) return { settled, sent: null };
+    if (!s.atlas_triggers) return { settled, sent: null, waiting: "the hub's schedule for Atlas is off" };
+    if (!inWatchHours(now, s)) return { settled, sent: null, waiting: "outside working hours" };
+    const list = restartList();
+    if (list.some((r) => !r.outcome)) return { settled, sent: null, waiting: "a restart is under way" };
+    const used = list.filter((r) => localDate(r.createdAt) === localDate(now)).length;
+    if (used >= MAX_RESTARTS_PER_DAY) return { settled, sent: null, waiting: `${MAX_RESTARTS_PER_DAY} restarts today` };
+    const due = restartCandidates(current().model, now).filter((x) => !x.why).slice(0, Math.min(RESTART_BATCH, MAX_RESTARTS_PER_DAY - used));
+    if (!due.length) return { settled, sent: null };
+    const block = atlasBlock();
+    if (block) {
+      if (block.offline) wantAtlas(["restart"], now);
+      return { settled, sent: null, waiting: block.reason };
+    }
+    const id = plannerSessionId();
+    if (id && atlasOnLastJob(id)) return { settled, sent: null, waiting: `${orchestratorName()} is on another job` };
+    return { settled, sent: sendRestarts(due, now) };
+  }
+
+  /** Atlas's pinned card: whether it's live, how its wake-up went, today's restarts and a line on its day. */
+  let atlasLine = { text: null, at: 0 };
+  function atlasPinView(model) {
+    const id = plannerSessionId();
+    if (!id) return null;
+    const now = clock();
+    const s = planner.settings();
+    const v = viewCache.get(id)?.view || null;
+    const live = sessionLive(id);
+    const today = localDate(now);
+    const mine = restartList().filter((r) => localDate(r.createdAt) === today);
+    const needs = model.review.items.filter((i) => BLOCKING.has(i.type));
+    const oldest = needs.reduce((a, i) => (ms(i.since) && (!a || ms(i.since) < a) ? ms(i.since) : a), 0) || null;
+    const due = restartCandidates(model, now).filter((x) => !x.why).length;
+    const watch = watchList({ views: views(), skip: new Set(restartSkips().keys()), now });
+    const planAt = planner.plans(today).find((p) => p.kind !== "fallback")?.at ?? null;
+    const wake = wakeView();
+    const text = atlasBubble({
+      planAt,
+      restarts: { sent: mine.filter((r) => r.sent === true || r.outcome === "woke").length, missed: mine.filter((r) => r.outcome === "missed").length },
+      needs: { count: needs.length, oldestAt: oldest },
+      failed: watch.failed.length,
+      // Cut off mid-task and due a restart that hasn't gone out (restarts off, or outside working hours).
+      cutOff: due,
+      now,
+    });
+    // The line's time is when it last changed, so an unchanged state isn't pushed again.
+    if (text !== atlasLine.text) atlasLine = { text, at: now };
+    return {
+      key: "atlas",
+      name: orchestratorName(),
+      emoji: ATLAS_EMOJI,
+      emojiName: "Octopus",
+      sessionId: id,
+      live,
+      state: !live ? "offline" : v?.state === "working" ? "working" : v?.state === "needs_input" ? "needs" : "idle",
+      // Its wake-up workflow's latest run (the app's, which the hub can't send): woke it, pending, or missed with why.
+      wake: wake?.last ? { outcome: wake.last.outcome, at: wake.last.at, reason: wake.last.reason ?? null } : null,
+      wakeUps: !!wake,
+      nextWakeAt: model.schedule.filter((x) => x.wakesAtlas && x.nextRunAt && !x.paused).map((x) => x.nextRunAt).sort()[0] ?? null,
+      bubble: { text, at: new Date(atlasLine.at).toISOString() },
+      restarts: {
+        on: !!s.atlas_restarts,
+        today: mine.length,
+        back: mine.filter((r) => r.outcome === "woke").length,
+        missed: mine.filter((r) => r.outcome === "missed").length,
+        due,
+      },
+      jury: { on: !!s.jury },
+    };
+  }
+
+  /** For Atlas's wake-up workflow: whether Atlas is live, and whether a run should message it. */
+  function atlasHealth() {
+    const id = plannerSessionId();
+    const live = id ? sessionLive(id) : false;
+    const block = atlasBlock();
+    // A job held back because Atlas isn't running, in the last 20 minutes: what a wake-up is for. An unloaded Atlas
+    // with nothing to do isn't woken (each wake is one of its large turns).
+    const jobs = !live && clock() - atlasWants.at < ATLAS_WANT_MS ? atlasWants.kinds : [];
+    const name = orchestratorName();
+    return {
+      ok: true,
+      hub: { version: VERSION },
+      atlas: {
+        session_id: id ?? null,
+        name,
+        live,
+        // Message Atlas only when this is true: it's set, not running, the kill switch is off, and a job waits for it.
+        wake_needed: !!id && !live && !killSwitchOn() && jobs.length > 0,
+        why: !id ? "no planner session is set" : live ? (block ? block.reason : "it's running") : killSwitchOn() ? "the kill switch is on"
+          : jobs.length ? `${name} isn't running, and ${jobs.join(", ")} ${jobs.length === 1 ? "waits" : "wait"} for it` : `${name} isn't running, and nothing waits for it`,
+        waiting_jobs: jobs,
+      },
+    };
+  }
+
+  // The jobs held back because Atlas isn't running, and when (its schedule, always-on wakes, restarts, checks).
+  const ATLAS_WANT_MS = 20 * 60_000;
+  let atlasWants = { at: 0, kinds: [] };
+  // GET /api/atlas/health's answers of the last day, newest last: { at, wake }. Kept in hub.db, so a restart doesn't
+  // turn the wake-up's quiet runs into misses.
+  const healthChecks = (Array.isArray(store.getSetting("atlas_health_checks")) ? store.getSetting("atlas_health_checks") : [])
+    .filter((c) => Number.isFinite(c?.at) && clock() - c.at < DAY_MS).slice(-50);
+  function wantAtlas(kinds, now = clock()) {
+    const fresh = now - atlasWants.at < ATLAS_WANT_MS ? atlasWants.kinds : [];
+    atlasWants = { at: now, kinds: [...new Set([...fresh, ...kinds])].slice(0, 8) };
+  }
+
+  // ---------- Atlas's jury (0.15) ----------
+  // In its curation pass, when new items wait, Atlas runs three short-lived reviewers on them and posts their votes with
+  // the token (PUT /api/jury/votes), before the user acts. The hub keeps the votes, captures what the user then chose
+  // (the sidecar's report, else the session's log), and keeps score. A kind of item the user turned on in their browser
+  // (only once the report says it earned it) goes ahead without a click after a 10-minute heads-up, through the same
+  // answer and review paths the dashboard uses. The token itself never acts.
+  const juryCache = new Map(store.juryOpen().map((x) => [x.id, x]));
+  const REVIEWER_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,59}$/;
+  const juryAutonomy = () => store.getSetting("jury_autonomy") || {};
+  // The kinds the jury may handle without a click: ones you turned on that are still earned (a kind's evidence can age
+  // out of the 120 days the hub keeps, and then it stops, as tickJury tells you).
+  const enabledKinds = () => new Set(juryReportNow().kinds.filter((k) => k.on && k.eligible).map((k) => k.kind));
+  // What the hub can do for an option: answer with a choice, approve a plan, send or decline a form, mark a result read.
+  const executable = (item, option) => (item.type === "question" ? /^c\d+$/.test(option) : item.type === "plan" ? option === "approve"
+    : item.type === "form" ? option === "defaults" || option === "decline" : option === "mark_read");
+  let reportCache = null;
+  const answerReads = new Map();
+
+  /** The report card: settled items against the user's own decisions (jury.mjs report), cached for 30 seconds. */
+  function juryReportNow(fresh = false) {
+    if (!fresh && reportCache && Date.now() - reportCache.at < 30_000) return reportCache.value;
+    const settled = store.jurySettled(0).map((it) => ({
+      ...it,
+      decidedAt: it.leftAt || it.settledAt,
+      juryText: optionText(it, unanimous(it.votes)),
+      youText: optionText(it, it.outcome?.option),
+    }));
+    const on = Object.fromEntries(Object.entries(juryAutonomy()).map(([k, v]) => [k, !!v?.on]));
+    const value = { ...juryReport(settled, { on }), open: juryCache.size };
+    reportCache = { at: Date.now(), value };
+    return value;
+  }
+
+  /** Adds a jury item for each judgeable thing that waits on the user, the first time it's seen. */
+  function juryRegister(model, now) {
+    if (!planner.settings().jury) return 0;
+    const aoKeys = new Set(alwaysOnMarks().map((m) => m.key));
+    const atlasIds = atlasSessionIds();
+    let added = 0;
+    for (const i of model.review.items) {
+      // What Atlas itself asks is never the jury's: Atlas posts the votes.
+      if (atlasIds.has(i.sessionId)) continue;
+      const w = i.requestId ? viewCache.get(i.sessionId)?.view?.waiting?.find((x) => x.requestId === i.requestId) ?? null : null;
+      const resultAt = ms(i.since) || null;
+      const v = viewCache.get(i.sessionId)?.view;
+      const item = juryItemOf(i, w, { ao: aoKeys.has(i.agentKey), resultAt, fullText: w ? null : sessionResultText(i.sessionId, resultAt), autoApprove: v?.autoApprove ?? null });
+      if (!item || juryCache.has(item.id) || store.juryItem(item.id)) continue;
+      if (!store.juryAdd(item, now)) continue;
+      juryCache.set(item.id, { ...item, createdAt: now, leftAt: null, settledAt: null, outcome: null, kind: null, act: null, votes: [] });
+      added += 1;
+    }
+    if (added) touchModel();
+    return added;
+  }
+
+  /** Atlas's own sessions: the curator, the planner, an orchestrator from before, and its wake-up runs. */
+  function atlasSessionIds() {
+    const atlas = plannerSessionId();
+    return new Set([curatorSessionId(), atlas, legacyOrchestrator(), ...atlasWakeUps(app, atlas).sessionIds].filter(Boolean));
+  }
+
+  /** A session's result at a time, whole (the review item keeps only its start), for the guard. */
+  function sessionResultText(sessionId, at) {
+    const v = viewCache.get(sessionId)?.view;
+    if (!v || !at) return null;
+    if (v.task?.summary && ms(v.task.at) === at) return v.task.summary;
+    if (v.lastAssistant?.text && ms(v.lastAssistant.at) === at) return v.lastAssistant.text;
+    return null;
+  }
+
+  /** A result item's live review item: the one with this result, whatever its type is now (a PR may show up later). */
+  const liveResult = (item, model) => model.review.items.find((i) => i.taskId === item.taskId && ["result", "pr", "error"].includes(i.type) && ms(i.since) === item.resultAt) ?? null;
+
+  /**
+   * A result's PRs, failure and ask can change after it's first seen (Atlas flags an ask in the same pass it votes, a
+   * PR shows up late): the item reads them from the live review item, with the guard's verdict on its whole text.
+   * One whose agent isn't always on any more stays with the user.
+   */
+  function juryResultNow(item, model, aoKeys) {
+    const live = liveResult(item, model);
+    if (!live) return null;
+    if (!aoKeys.has(live.agentKey)) return { ...item, extra: { ...item.extra, held: "its agent isn't always on any more" } };
+    return juryItemOf(live, null, { ao: true, resultAt: item.resultAt, fullText: sessionResultText(item.sessionId, item.resultAt) });
+  }
+
+  /** Whether the item still waits on the user: its request is open, or its result is still the one in To review. */
+  function juryWaits(item, model) {
+    if (item.type === "result") return !!liveResult(item, model);
+    return model.review.items.some((i) => i.id === item.id);
+  }
+
+  /**
+   * What the user chose on an item that stopped waiting: a decision for jury.mjs outcomeOf, `{ why }` when there's
+   * nothing to score, or null while the hub can't tell yet. A question, form or plan: what the sidecar reported (0.7+),
+   * checked against the tool's own result for an answer autopilot gave or one predicted while they were away; else the
+   * tool's result in the session's log. A result: opened or marked reviewed (read), or a reply to its session.
+   */
+  function juryDecision(item, model, now) {
+    if (item.act?.doneAt) {
+      // Until its sidecar says how the answer went, wait: one it refused isn't the jury's (juryAnswerOutcome settles
+      // it first, in the same tick).
+      const m = item.act.messageId ? store.getMessage(item.act.messageId) : null;
+      if (m && !item.act.deliveredAt && !["failed", "cancelled", "expired"].includes(m.status)) return null;
+      return item.act.via === "do-it" ? { pick: item.act.option, via: "do-it" } : { why: "the jury handled it", via: "jury" };
+    }
+    if (item.type === "result") {
+      const t = model.tasks.find((x) => x.id === item.taskId);
+      const newer = t?.result && ms(t.result.at) !== item.resultAt ? ms(t.result.at) : null;
+      // Your own words to its session after this result (and not after a newer one) are a reply. This comes first: a
+      // message result leaves the model once you reply to it.
+      if (t && ms(t.promptedAt) > item.resultAt && !(newer && newer < ms(t.promptedAt))) return { replied: true };
+      if (!t?.result || newer) return { why: "a newer result replaced it" };
+      const r = t.reviewed;
+      if (!r) return now - item.leftAt > CAPTURE_MS ? { why: "it left To review" } : null;
+      if (r.resolution === "Replied in Copilot") return { replied: true };
+      if (r.inferred || r.unread || !r.at) return { why: String(r.resolution || "not opened").toLowerCase() };
+      return now - ms(r.at) >= REPLY_GRACE_MS ? { read: true } : null;
+    }
+    const st = store.sessions.get(item.sessionId)?.state;
+    const tool = item.type === "plan" ? "exit_plan_mode" : "ask_user";
+    const a = (st?.answers || []).find((x) => x.requestId === item.requestId) || null;
+    const data = answerData(item, a);
+    // A jury or Do it answer the hub took back while it was unclear whether it went out (its sidecar timed out or never
+    // confirmed it) that went through after all is that one, not the user's: it isn't scored as theirs. After a
+    // definite refusal, the same answer is the user's own.
+    if (item.act?.revertedAt && item.act.ambiguous && data && ms(a.at) >= (item.act.sentAt ?? 0) - 1000 && outcomeOf(item, data)?.option === item.act.option) {
+      planner.recordNudge({
+        key: `jury-landed:${item.id}`,
+        kind: "jury",
+        day: planner.today(),
+        title: `${item.act.via === "jury" ? "The jury's" : "Your Do it"} answer to “${cut(item.title, 60)}” went through after all`,
+        body: `It reached the session after its sidecar said it hadn't (${cut(item.act.why || "no reason given", 120)}).`,
+        link: "#/review",
+      }, true);
+      return item.act.via === "do-it" ? { pick: item.act.option, via: "do-it" } : { why: "the jury handled it", via: "jury" };
+    }
+    const fields = item.extra?.fields ?? null;
+    const parse = (r) => decisionFromResult(tool, { text: r.head, detailed: r.detailed, success: r.success, fields });
+    // The call that returned closest to when the request was settled, seconds either way: a root call returns right
+    // after its answer, two calls in a row return seconds apart, and a sub-agent's own call isn't tracked at all.
+    const closestTo = (list) => (!a ? null : list.filter((r) => Math.abs(ms(r.at) - ms(a.at)) <= 10_000)
+      .sort((x, y) => Math.abs(ms(x.at) - ms(a.at)) - Math.abs(ms(y.at) - ms(a.at)))[0] ?? null);
+    // The tool's own result: the one this request's call returned, else (no call id) the one closest to when it was settled.
+    const results = (st?.toolResults || []).filter((r) => r.tool === tool);
+    const near = a?.toolCallId ? results.find((r) => r.toolCallId === a.toolCallId) ?? null : closestTo(results);
+    // The tool's result from the session's log, at most every 30 seconds per item: the call is this request's own (its
+    // id), else the one that returned closest to when it was settled, else (no record at all) the newest asking the
+    // same since it was asked. Undefined while it isn't time to read again.
+    const fromLog = () => {
+      const last = answerReads.get(item.id) || 0;
+      if (now - last < 30_000) return undefined;
+      answerReads.set(item.id, now);
+      const asked = ms(a?.since) || ms(item.since) || item.createdAt;
+      const calls = readAnswers(cpHome, item.sessionId, new Date(asked - 60_000).toISOString()).filter((c) => c.tool === tool);
+      const head = (s) => String(s || "").replace(/\s+/g, " ").trim().toLowerCase().slice(0, 50);
+      const byId = (id) => (id ? calls.find((c) => c.toolCallId === id) : null);
+      const call = byId(a?.toolCallId) || closestTo(calls) || byId(near?.toolCallId)
+        || (!a ? calls.filter((c) => head(c.question) && head(c.question) === head(item.text)).at(-1) : null);
+      return call ? decisionFromResult(tool, { text: call.head, detailed: call.detailed, success: call.success, fields: call.fields || fields }) : null;
+    };
+    if (data) {
+      let said = near ? parse(near) : null;
+      if (!near) {
+        // A root call's result follows its answer within a second. A sub-agent's isn't tracked (nor one whose start
+        // the hub missed): after a minute, its result comes from the log, since only the result says whether the
+        // answer was predicted while the user was away or autopilot's. Without it, it isn't scored.
+        if (now - ms(a.at) < 60_000) return null;
+        const logged = fromLog();
+        if (logged === undefined) return null;
+        if (!logged) return now - ms(a.at) > CAPTURE_MS ? { why: "the hub couldn't check how it was answered" } : null;
+        said = logged;
+      }
+      if (said?.auto || said?.predicted) return said;
+      // An approval reported without how: the tool's own result says which mode you're in now.
+      return item.type === "plan" && data.approved && !data.action && said?.mode ? { ...data, mode: said.mode } : data;
+    }
+    if (near) {
+      const said = parse(near);
+      if (said) return said;
+    }
+    // A sidecar before 0.7 says only that it was settled: read the tool's result from the session's log, for half an hour.
+    const logged = fromLog();
+    if (logged) return logged;
+    return now - (item.leftAt || now) > CAPTURE_MS ? { why: a ? "its answer wasn't found" : "it went away unanswered" } : null;
+  }
+
+  /** Answers an item the way the dashboard would: its choice, the plan approved, the form sent, the result marked read. */
+  function juryDo(item, option, via, now, model = null) {
+    if (via === "jury" && atlasSessionIds().has(item.sessionId)) throw new HttpError(409, "It stays with you: Atlas asked it.");
+    if (item.type === "result") {
+      // The jury checks the result as it is now: still an always-on agent's, no ask, PR or failure, and its whole text.
+      if (via === "jury") {
+        const fresh = juryResultNow(item, model || current().model, new Set(alwaysOnMarks().map((m) => m.key)));
+        const why = !fresh ? "it isn't waiting for you any more" : itemKind(fresh) !== "routine-result" ? "it asks you something, failed or has a PR" : fresh.extra?.held;
+        if (why) throw new HttpError(409, `It stays with you: ${why}.`);
+      } else if (!liveResult(item, model || current().model)) {
+        // Do it marks only the result the jury judged: a newer one in its place is yours to read.
+        throw new HttpError(409, "This result isn't the one waiting any more: a newer one replaced it.");
+      }
+      const resolution = via === "jury" ? "Marked read by the jury" : "Marked reviewed";
+      store.setOverride(`task:${item.taskId}`, { reviewedAt: new Date(now).toISOString(), resolution });
+      store.logReview({ taskId: item.taskId, agentKey: item.agentKey, title: item.title, kind: "result", resolution });
+      touchModel();
+      return;
+    }
+    const view = buildView(item.sessionId);
+    if (view.running === false || !view.live) throw new HttpError(409, "This session's sidecar isn't connected. Answer it in the Copilot app.");
+    const w = view.waiting.find((x) => x.requestId === item.requestId);
+    if (!w) throw new HttpError(409, "This request is no longer pending.");
+    if (answerBlock(w, view)) throw new HttpError(409, "This request can only be answered in the Copilot app.");
+    if (store.answerFor(item.sessionId, item.requestId)) throw new HttpError(409, "This request was already answered from the dashboard.");
+    // A plan is approved only in interactive mode (see jury.mjs), never in the autopilot mode it may recommend.
+    if (item.type === "plan" && !(Array.isArray(w.actions) && w.actions.includes("interactive"))) throw new HttpError(409, "It stays with you: it can't be approved in interactive mode.");
+    if (item.type === "plan" && view.autoApprove !== false) throw new HttpError(409, "It stays with you: its session approves tool permissions on its own, so nothing would ask after the approval.");
+    const raw = item.type === "question" ? { answer: optionText(item, option) }
+      : item.type === "plan" ? { approved: true, selectedAction: "interactive" }
+      : option === "decline" ? { action: "decline" } : { action: "accept", content: item.extra?.defaults || {} };
+    // A question's answer is one of its live choices, the very one the jury picked: never text of its own.
+    if (item.type === "question") {
+      const n = item.options.findIndex((o) => o.id === option);
+      if (n < 0 || !Array.isArray(w.choices) || w.choices[n] !== raw.answer) throw new HttpError(409, "It stays with you: its choices changed since the jury judged it.");
+    }
+    // Before the jury acts, the guard reads the live request whole: its question, plan or form, and the answer it'd give.
+    if (via === "jury") {
+      const held = heldBy([w.kind === "elicitation" ? formWords(w) : w.text, w.planContent, raw.answer, raw.content ? guardText(raw.content) : null].filter(Boolean).join("\n"))
+        || cutShort(w.text, w.planContent, raw.answer) || saidHold(w);
+      if (held) throw new HttpError(409, `It stays with you: ${held}.`);
+      // Only a 0.7 sidecar checks the answer against the runtime's own request (see judgedPrint), and reports every answer.
+      if (!versionAtLeast(store.sessions.get(item.sessionId)?.sidecar?.version, JURY_SIDECAR)) {
+        throw new HttpError(409, `It stays with you: its Agent Hub sidecar is older than ${JURY_SIDECAR}; reload its extensions.`);
+      }
+    }
+    const response = validateAnswer(w.kind, w, raw);
+    // Under its own key: a sidecar before 0.7 finds no `response` and refuses it ("malformed answer") rather than answer
+    // unchecked, whatever version the hub was told.
+    const message = store.createMessage(item.sessionId, "answer", JSON.stringify({ requestId: item.requestId, kind: w.kind, judged: judgedPrint(w, raw), judgedResponse: response }), null, item.requestId);
+    touchModel();
+    return message.id;
+  }
+
+  /**
+   * How a jury or Do it answer went, once its sidecar says: one it refused (the request changed, or wasn't pending any
+   * more), that never went out, or whose sidecar never confirmed it (gone mid-answer) isn't the jury's after all,
+   * unless the session reported that very answer since it was sent. It stays with the user, the bell says why, and
+   * what they then choose is scored.
+   */
+  function juryAnswerOutcome(item, now) {
+    const act = item.act;
+    if (!act?.doneAt || !act.messageId || act.deliveredAt) return;
+    const m = store.getMessage(act.messageId);
+    if (!m) return;
+    const landed = () => {
+      act.deliveredAt = now;
+      store.jurySave(item);
+    };
+    if (m.status === "delivered") return landed();
+    const over = ["failed", "cancelled", "expired"].includes(m.status) || (m.status === "unconfirmed" && now - act.doneAt >= 2 * 60_000);
+    if (!over) return;
+    // Unclear whether it went out (its sidecar timed out, or never confirmed it) or a definite no (refused, never taken).
+    const ambiguous = m.status === "unconfirmed" || (m.status === "failed" && /\btime(?:d)?[ -]?out\b/i.test(m.error || ""));
+    // It went through all the same (a sidecar that timed out while the runtime still answered).
+    if (ambiguous && juryAnswerLanded(item, act.doneAt)) return landed();
+    // Not confirmed, and not seen to land: it's over, and the user's own answer from the dashboard isn't blocked by it.
+    if (m.status === "unconfirmed") store.ack(m.id, { phase: "failed", error: "its sidecar never confirmed it" });
+    const why = cut(store.getMessage(m.id)?.error || m.error || `its answer was ${m.status}`, 200);
+    Object.assign(act, { sentAt: act.doneAt, doneAt: null, revertedAt: now, stoppedAt: now, why, ambiguous });
+    store.jurySave(item);
+    planner.recordNudge({
+      key: `jury-failed:${item.id}:${now}`,
+      kind: "jury",
+      day: planner.today(),
+      title: act.via === "jury" ? `The jury couldn't answer “${cut(item.title, 60)}”` : `Your Do it on “${cut(item.title, 60)}” didn't go through`,
+      body: `${why}. It waits for you.`,
+      link: "#/review",
+    }, true);
+    log(`[agent-hub] jury answer for ${item.id.slice(0, 40)} ${m.status}`);
+    touchModel();
+  }
+
+  /** The decision a session reported for a request (reducer answers), in outcomeOf's terms, or null. */
+  function answerData(item, a) {
+    if (!a) return null;
+    if (item.type === "question") return typeof a.answer === "string" ? { answer: a.answer, freeform: !!a.freeform } : null;
+    if (item.type === "plan") return typeof a.approved === "boolean" ? { approved: a.approved, action: a.action ?? null } : null;
+    return typeof a.action === "string" ? { action: a.action, content: a.content ?? null } : null;
+  }
+
+  /** Whether the session reported the jury's own answer for this item since `since`. */
+  function juryAnswerLanded(item, since) {
+    const a = (store.sessions.get(item.sessionId)?.state?.answers || []).find((x) => x.requestId === item.requestId);
+    const data = answerData(item, a);
+    return !!data && ms(a.at) >= since - 1000 && outcomeOf(item, data)?.option === item.act?.option;
+  }
+
+
+  /**
+   * Puts a kind back to shadow scoring: the jury won't handle it on its own until the user turns it on again. Because
+   * you chose differently (`item` and `outcome`), or because it isn't earned any more (its evidence aged out).
+   */
+  function juryKindOff(kind, item, outcome, now) {
+    const all = { ...juryAutonomy() };
+    if (!all[kind]?.on) return;
+    const differed = !!item && !!outcome;
+    all[kind] = { on: false, at: new Date(now).toISOString(), why: differed ? "you chose differently" : "it isn't earned any more" };
+    store.setSetting("jury_autonomy", all);
+    reportCache = null;
+    planner.recordNudge({
+      key: `jury-off:${kind}:${now}`,
+      kind: "jury",
+      day: planner.today(),
+      title: `${KINDS[kind]}: back to shadow scoring`,
+      body: differed
+        ? `On “${cut(item.title, 80)}” you chose “${cut(optionText(item, outcome.option), 80)}”, not the jury's “${cut(optionText(item, unanimous(item.votes)), 80)}”, so the jury won't handle these on its own until you turn them on again.`
+        : "The jury no longer has 20 of your recent decisions, 95% matched and no miss in the last 10, for these, so it won't handle them on its own until it earns them again and you turn them on.",
+      link: "#/settings",
+    }, true);
+    log(`[agent-hub] jury: ${kind} back to shadow scoring (${differed ? "you chose differently" : "no longer earned"})`);
+  }
+
+  function jurySettle(item, outcome, now) {
+    item.kind = itemKind(item, item.votes);
+    item.outcome = outcome;
+    item.settledAt = now;
+    store.jurySave(item);
+    juryCache.delete(item.id);
+    answerReads.delete(item.id);
+    reportCache = null;
+    // A unanimous jury that missed you on a kind you turned on (a heads-up you answered differently, say) puts it back.
+    const pick = unanimous(item.votes);
+    if (outcome.scored && pick && pick !== outcome.option && juryAutonomy()[item.kind]?.on) juryKindOff(item.kind, item, outcome, now);
+    touchModel();
+  }
+
+  /** How many answers the jury sent today, for its daily cap: also ones taken back since (they may still land). */
+  function juryActsToday(now) {
+    const day = localDate(now);
+    const done = (x) => {
+      const sent = x.act?.doneAt ?? x.act?.sentAt;
+      return !!sent && x.act.via === "jury" && localDate(sent) === day;
+    };
+    return [...juryCache.values()].filter(done).length + store.jurySettled(now - DAY_MS).filter(done).length;
+  }
+
+  /**
+   * The jury's tick: adds new items, gives a heads-up on (and later acts on) what a unanimous jury may handle, and
+   * settles what stopped waiting against what the user chose. Returns what it did.
+   */
+  function tickJury() {
+    if (closed) return null;
+    const now = clock();
+    const { model } = current();
+    const juryOn = !!planner.settings().jury;
+    const added = juryRegister(model, now);
+    const acted = [];
+    const settled = [];
+    // First, what stopped waiting is settled against what you chose: a miss puts its kind back to shadow scoring before
+    // anything of that kind could go ahead below, in this same tick.
+    const waiting = [];
+    for (const item of [...juryCache.values()]) {
+      juryAnswerOutcome(item, now);
+      if (juryWaits(item, model)) {
+        if (item.leftAt) {
+          // It came back (you reopened it, say): it shows again and is scored when it leaves, but the jury won't act on it.
+          item.leftAt = null;
+          answerReads.delete(item.id);
+          if (!item.act?.doneAt && !item.act?.stoppedAt) item.act = { ...(item.act || {}), stoppedAt: now, why: "it came back after it left, so it stays with you" };
+          store.jurySave(item);
+          touchModel();
+        }
+        waiting.push(item);
+        continue;
+      }
+      if (!item.leftAt) {
+        item.leftAt = now;
+        // A heads-up on something that stopped waiting is over; if it comes back, it stays with you.
+        if (item.act && !item.act.doneAt && !item.act.stoppedAt && !item.act.cancelledAt) Object.assign(item.act, { stoppedAt: now, why: "it stopped waiting" });
+        store.jurySave(item);
+        touchModel();
+      }
+      const d = juryDecision(item, model, now);
+      if (!d) continue;
+      const outcome = d.via === "do-it" ? { option: d.pick, scored: true, via: "do-it" }
+        : d.why ? { option: null, scored: false, why: d.why, via: d.via ?? null }
+        : outcomeOf(item, d) ?? { option: null, scored: false, why: "its answer didn't fit the item" };
+      jurySettle(item, outcome, now);
+      settled.push(item.id);
+    }
+    // A kind you turned on that isn't earned any more (its evidence aged out) goes back to shadow scoring, with a bell.
+    // While any kind is on, the tick reads the report fresh, so what it acts on is never older than the tick.
+    if (Object.values(juryAutonomy()).some((v) => v?.on)) for (const k of juryReportNow(true).kinds) if (k.on && !k.eligible) juryKindOff(k.kind, null, null, now);
+    // With the jury off in Settings, nothing goes ahead: heads-ups are called off and none start.
+    const enabled = juryOn ? enabledKinds() : new Set();
+    const aoKeys = new Set(alwaysOnMarks().map((m) => m.key));
+    for (const item of waiting) {
+      // A result's ask, PRs and failure as they are now.
+      if (item.type === "result") item.extra = juryResultNow(item, model, aoKeys)?.extra ?? item.extra;
+      const kind = itemKind(item, item.votes);
+      const open = item.act && !item.act.doneAt && !item.act.stoppedAt && !item.act.cancelledAt;
+      if (open) {
+        const ok = actFor(item, item.votes, kind, enabled);
+        const why = !juryOn ? "the jury is off" : ok.blocked || (now >= item.act.at && juryActsToday(now) >= MAX_ACTS_PER_DAY ? `the jury handled ${MAX_ACTS_PER_DAY} today` : null);
+        if (why) Object.assign(item.act, { cancelledAt: now, why });
+        else if (now >= item.act.at) {
+          try {
+            const messageId = juryDo(item, item.act.option, "jury", now, model);
+            Object.assign(item.act, { doneAt: now, via: "jury", messageId: messageId ?? null });
+            acted.push(item.id);
+            planner.recordNudge({
+              key: `jury:${item.id}`,
+              kind: "jury",
+              day: planner.today(),
+              title: `The jury chose “${cut(optionText(item, item.act.option), 60)}” for “${cut(item.title, 60)}”`,
+              body: `All ${JURY_SIZE} reviewers picked it, and you let the jury handle ${KINDS[kind].toLowerCase()}.`,
+              link: "#/review",
+            }, true);
+            log(`[agent-hub] jury acted on ${item.id.slice(0, 40)} (${kind})`);
+          } catch (err) {
+            // Refused on the live request (it stays with you, its sidecar is old or gone): for good, not re-armed.
+            Object.assign(item.act, { stoppedAt: now, why: cut(err?.message || String(err), 200) });
+          }
+        } else continue;
+        store.jurySave(item);
+        touchModel();
+      } else if (juryOn && (!item.act || (item.act.cancelledAt && !item.act.stoppedAt && !item.act.doneAt)) && item.votes.length >= JURY_SIZE
+        && juryActsToday(now) < MAX_ACTS_PER_DAY) {
+        // A heads-up called off (the kind was turned off, say) can start again once it may; one you stopped can't. The
+        // jury answers only through a 0.7 sidecar.
+        const live = item.type === "result" || (!!model.review.items.find((i) => i.id === item.id)?.answerable
+          && versionAtLeast(store.sessions.get(item.sessionId)?.sidecar?.version, JURY_SIDECAR));
+        const ok = actFor(item, item.votes, kind, enabled);
+        if (!ok.blocked && live) {
+          item.act = { at: now + HEADS_UP_MS, option: ok.option, kind };
+          store.jurySave(item);
+          touchModel();
+        }
+      }
+    }
+    return { added, acted, settled };
+  }
+
+  /** Atlas's view of the jury in the curator context: the items waiting for votes, each with the user's past choices. */
+  function juryContext(model) {
+    const s = planner.settings();
+    if (!s.jury) return { on: false };
+    const names = new Map(model.agents.map((a) => [a.key, a.name]));
+    const past = store.jurySettled(clock() - 60 * DAY_MS).filter((x) => x.outcome?.scored).reverse();
+    const r = juryReportNow();
+    return {
+      on: true,
+      size: JURY_SIZE,
+      models: s.jury_models,
+      items: [...juryCache.values()].filter((x) => !x.leftAt && x.votes.length < JURY_SIZE).slice(0, 12).map((x) => ({
+        id: x.id,
+        type: x.type,
+        agent: names.get(x.agentKey) || x.agentKey,
+        title: x.title,
+        text: x.text,
+        // What the agent said just before it asked: data, like the text.
+        said: x.extra?.said ?? undefined,
+        options: x.options,
+        default: x.def,
+        plan: x.type === "plan" ? x.extra?.plan ?? null : undefined,
+        form_fields: x.type === "form" ? x.extra?.fields ?? null : undefined,
+        voted: x.votes.map((v) => v.reviewer),
+        // The user's own choices on similar items: the same agent's first, then others of the same type.
+        past: [...past.filter((p) => p.type === x.type && p.agentKey === x.agentKey), ...past.filter((p) => p.type === x.type && p.agentKey !== x.agentKey)]
+          .slice(0, 3).map((p) => ({ text: cut(p.text, 160), chose: optionText(p, p.outcome.option) })),
+      })),
+      report: { kinds: r.kinds.filter((k) => k.decisions).map((k) => ({ kind: k.kind, decisions: k.decisions, matched: k.matched, eligible: k.eligible, on: k.on })) },
+    };
+  }
+
+  /** The jury on the dashboard: each waiting item's line, votes and reasons, "Do it", and a heads-up before it acts. */
+  function juryStateView(model) {
+    const out = {};
+    for (const item of juryCache.values()) {
+      if (item.leftAt || !item.votes.length) continue;
+      // A result's verdict is shown only on that result, not on a newer one in its place.
+      if (item.type === "result" && !liveResult(item, model)) continue;
+      const pick = unanimous(item.votes);
+      const kind = itemKind(item, item.votes);
+      // Do it answers through a 0.7 sidecar only: it checks the request is the one judged before it answers.
+      const live = item.type === "result" || (!!model.review.items.find((i) => i.id === item.id)?.answerable
+        && versionAtLeast(store.sessions.get(item.sessionId)?.sidecar?.version, JURY_SIDECAR));
+      const act = item.act && !item.act.doneAt && !item.act.stoppedAt && !item.act.cancelledAt ? item.act : null;
+      out[item.type === "result" ? `${item.taskId}#result` : item.id] = {
+        id: item.id,
+        line: juryLine(item, item.votes),
+        votes: item.votes.map((v) => ({ reviewer: v.reviewer, option: optionText(item, v.option), reason: v.reason ?? null })),
+        kind,
+        doIt: pick && live && executable(item, pick) ? cut(optionText(item, pick), 80) : null,
+        act: act ? { at: new Date(act.at).toISOString(), option: cut(optionText(item, act.option), 80) } : null,
+        // Why a heads-up didn't go ahead (you stopped it, or the live request held it), for the line's tooltip.
+        stopped: item.act?.stoppedAt && !item.act.doneAt ? cut(item.act.why || "", 160) || null : null,
+        guard: pick ? juryGuard(item, pick, kind) : null,
+      };
+    }
+    return { on: !!planner.settings().jury, items: out };
+  }
+
+  /**
+   * Atlas posts its reviewers' votes (agent token): `{ reviewers: [{ reviewer: "<model>", votes: [{ item_id, option,
+   * kind, reason }] }] }`. Only for items still waiting on the user, three reviewers an item, and each reviewer's first
+   * vote stands. A vote that doesn't fit is refused on its own, with why; the rest are taken.
+   */
+  async function putJuryVotes(req, res) {
+    const body = await readJson(req, 64_000);
+    if (!planner.settings().jury) throw new HttpError(409, "The jury is off (Settings, Atlas).");
+    const list = body.reviewers;
+    if (!Array.isArray(list) || !list.length || list.length > JURY_SIZE) fail(`reviewers must be a list of 1 to ${JURY_SIZE}`);
+    const taken = [];
+    const refused = [];
+    const now = clock();
+    for (const [n, r] of list.entries()) {
+      const at = `reviewers[${n}]`;
+      if (!r || typeof r !== "object" || Array.isArray(r)) fail(`${at} must be an object`);
+      const reviewer = typeof r.reviewer === "string" ? r.reviewer.trim() : "";
+      if (!REVIEWER_RE.test(reviewer)) fail(`${at}.reviewer must be the reviewer's model name, like claude-haiku-5.5`);
+      if (!Array.isArray(r.votes) || r.votes.length > 50) fail(`${at}.votes must be a list of at most 50`);
+      for (const v of r.votes) {
+        const id = typeof v?.item_id === "string" ? v.item_id : "";
+        const item = juryCache.get(id);
+        const no = (why) => refused.push({ item_id: cut(id, 120), reviewer, why });
+        if (!item) {
+          no("it isn't an item waiting for the jury");
+          continue;
+        }
+        if (item.leftAt) {
+          no("the user already decided it");
+          continue;
+        }
+        if (item.votes.some((x) => x.reviewer === reviewer)) {
+          no("this reviewer already voted on it");
+          continue;
+        }
+        if (item.votes.length >= JURY_SIZE) {
+          no(`it has ${JURY_SIZE} votes already`);
+          continue;
+        }
+        let vote;
+        try {
+          vote = checkVote(item, v);
+        } catch (err) {
+          no(err.message);
+          continue;
+        }
+        if (!store.juryVote(item.id, reviewer, vote, now)) continue;
+        item.votes.push({ reviewer, at: now, ...vote });
+        taken.push(item.id);
+      }
+    }
+    if (taken.length) touchModel();
+    log(`[agent-hub] jury votes: ${taken.length} taken${refused.length ? `, ${refused.length} refused` : ""}`);
+    return sendJson(res, 200, { ok: true, taken: taken.length, refused });
+  }
+
   // ---------- session views ----------
 
   // The app runs short-lived helper sessions inside ~/.copilot (e.g. canvas-catalog-probe); hide them.
@@ -1132,6 +1991,8 @@ export async function startHub(options = {}) {
       error: s.error,
       // Its turn was cut off: the session shut down with it open, or its runtime went away mid-turn (a crash).
       cutOffAt: s.cutOffAt || (stopped && s.turnOpen ? s.lastEventAt || s.statusAt || null : null),
+      // Whether it waited on you then: what the reducer noted at the cut-off ("unknown" from before 0.15), or for a runtime that went away without a word, whether it waits now.
+      cutOffWaiting: s.cutOffAt ? (s.cutOffWaiting === "unknown" ? "unknown" : !!s.cutOffWaiting) : stopped && s.turnOpen ? waitsOnUser(s) : false,
       turns: s.turns,
       lastEventAt: s.lastEventAt || a?.updatedAt || null,
       startedAt: s.startedAt || a?.createdAt || null,
@@ -1229,7 +2090,7 @@ export async function startHub(options = {}) {
   }
 
   function statePayload(model) {
-    const { generatedAt, ...rest } = model;
+    const { generatedAt, scheduledTurns, ...rest } = model;
     const plannerView = planner.view(model);
     // The session list and the live-sidecar count change with every event, so they stay out of the push: Settings
     // fetches GET /api/sessions, and the 15-second tick carries the count.
@@ -1257,7 +2118,8 @@ export async function startHub(options = {}) {
       planner: plannerView,
       home: homeView({ model, planner: plannerView }),
       atlas: atlasView(),
-      alwaysOn: alwaysOnView(model),
+      alwaysOn: { ...alwaysOnView(model), atlas: atlasPinView(model) },
+      jury: juryStateView(model),
     };
   }
 
@@ -1348,6 +2210,36 @@ export async function startHub(options = {}) {
 
   // ---------- curator context ----------
 
+  /** Today's restarts, for Atlas's diary and its replies. */
+  function restartsContext() {
+    const today = localDate(clock());
+    const iso = (t) => (t ? new Date(t).toISOString() : null);
+    return {
+      on: !!planner.settings().atlas_restarts,
+      today: restartList().filter((r) => localDate(r.createdAt) === today).map((r) => ({
+        session_id: r.sessionId,
+        title: r.title,
+        cut_off_at: iso(r.cutOffAt),
+        sent_at: iso(r.reportedAt),
+        outcome: r.outcome === "woke" ? "came back" : r.outcome === "missed" ? `didn't come back: ${r.missReason}` : "under way",
+      })),
+    };
+  }
+
+  // The weekly cleanup list reads the app's database (a few thousand sessions); it changes slowly, so once in 10 minutes.
+  let cleanupCache = null;
+  /** Finished sessions the user could archive in Copilot (manager.mjs cleanupList), or null when the app's data can't tell. */
+  function cleanupView(model) {
+    const now = clock();
+    if (!cleanupCache || Date.now() - cleanupCache.at > 10 * 60_000) {
+      cleanupCache = { at: Date.now(), rows: appDbPath ? readCleanup(appDbPath, { idleBefore: now - CLEANUP_IDLE_DAYS * DAY_MS }) : null };
+    }
+    if (!cleanupCache.rows) return null;
+    const alwaysOn = new Set(alwaysOnMarks().flatMap((m) => [m.sessionId, m.key.startsWith("project:") ? m.key.slice("project:".length) : null]).filter(Boolean));
+    const waiting = new Set(model.review.items.filter((i) => BLOCKING.has(i.type)).map((i) => i.sessionId));
+    return { idleDays: CLEANUP_IDLE_DAYS, ...cleanupList(cleanupCache.rows, { alwaysOn, waiting, now }) };
+  }
+
   function curatorContext() {
     refreshViews(true);
     const { model } = recompute(true);
@@ -1356,7 +2248,7 @@ export async function startHub(options = {}) {
     const runSessions = new Set((app.workflowRuns || []).map((r) => r.sessionId).filter(Boolean));
     const wakeRuns = atlasWakeUps(app, plannerSessionId()).sessionIds;
     const ov = overlay();
-    return {
+    const ctx = {
       generated_at: new Date().toISOString(),
       hub: { version: VERSION, item_cutoff_days: cutoffDays() },
       curator: {
@@ -1372,6 +2264,11 @@ export async function startHub(options = {}) {
         .map((x) => ({ session_id: x.sessionId, title: x.title, at: x.at, text: x.text })),
       // The agents the user marked always-on: what each did today, and its bubble (write a new one when bubble_due).
       always_on: alwaysOnContext(model),
+      // 0.15, Atlas as session manager: what needs the user (say it in the plan and the diary), today's restarts of
+      // sessions an app restart cut off, and the jury's items waiting for votes.
+      watch: watchList({ views: views(), items: model.review.items, blocking: (i) => BLOCKING.has(i.type), skip: new Set(restartSkips().keys()), now: clock() }),
+      restarts: restartsContext(),
+      jury: juryContext(model),
       allowed: { icons: AGENT_ICONS, colors: AGENT_COLORS, note_action_types: NOTE_ACTIONS, suggestion_types: SUGGESTION_TYPES, cant_reasons: Object.keys(CANT_REASONS) },
       // The two totals every page shows: requests waiting on the user, and results they haven't read (of which
       // asks_you ask them something).
@@ -1457,6 +2354,12 @@ export async function startHub(options = {}) {
           running: v.running,
         })),
     };
+    // While the weekly review is due: finished sessions the user could archive in Copilot (Atlas can't archive them).
+    if (ctx.due?.weekly_review) {
+      const c = cleanupView(model);
+      ctx.cleanup = c ? { idle_days: c.idleDays, total: c.total, newest: c.items.map((x) => ({ session_id: x.id, title: x.title, idle_days: x.idleDays })) } : null;
+    }
+    return ctx;
   }
 
   // ---------- background work ----------
@@ -1762,7 +2665,7 @@ export async function startHub(options = {}) {
       try {
         const payload = JSON.parse(message.text);
         const task = current().model.tasks.find((t) => t.id === message.sessionId);
-        store.logReview({ taskId: message.sessionId, agentKey: task?.agentKey ?? null, title: task?.title ?? titleOf(message.sessionId), kind: payload.kind, resolution: answerResolution(payload.kind, payload.response) });
+        store.logReview({ taskId: message.sessionId, agentKey: task?.agentKey ?? null, title: task?.title ?? titleOf(message.sessionId), kind: payload.kind, resolution: answerResolution(payload.kind, payload.judgedResponse ?? payload.response) });
       } catch {}
     }
     touchModel();
@@ -2340,7 +3243,10 @@ export async function startHub(options = {}) {
    */
   function sendTrigger(t) {
     const block = atlasBlock();
-    if (block) return settleTrigger(t, "missed", block.reason);
+    if (block) {
+      if (block.offline) wantAtlas([t.kind]);
+      return settleTrigger(t, "missed", block.reason);
+    }
     const message = store.createMessage(plannerSessionId(), "trigger", triggerText(t, port), "enqueue");
     return settleTrigger(t, "sent", null, message.id);
   }
@@ -2420,6 +3326,7 @@ export async function startHub(options = {}) {
       if (!ready.length) return null;
       const block = atlasBlock();
       if (!block) return { ...ready[0], ...sendTrigger(ready[0]) };
+      if (block.offline) wantAtlas(ready.map((t) => t.kind));
       // Record each daily job as missed once (again only if the reason changes); curation passes come back every slot.
       const daily = ready.filter((t) => t.kind !== "curate");
       for (const t of daily) {
@@ -2498,6 +3405,83 @@ export async function startHub(options = {}) {
       planner.answerTrigger(key, meetings === undefined ? "ok" : meetings < 0 ? "WorkIQ didn't run" : `${meetings} meeting${meetings === 1 ? "" : "s"} today`);
       log(`[agent-hub] Atlas answered ${key}`);
       return done({ answered: true });
+    }
+    // For Atlas's wake-up workflow: whether Atlas is live, so a run messages it only when it isn't.
+    if (method === "GET" && p === "/api/atlas/health") {
+      const health = atlasHealth();
+      // Kept for judging the wake-up's runs: one that checked and was told no wake was needed did its job.
+      healthChecks.push({ at: clock(), wake: health.atlas.wake_needed });
+      if (healthChecks.length > 50) healthChecks.shift();
+      store.setSetting("atlas_health_checks", healthChecks);
+      return sendJson(res, 200, health);
+    }
+    // This week's review: the jury's report card and the finished sessions the user could archive in Copilot.
+    if (method === "GET" && p === "/api/atlas/week") {
+      return sendJson(res, 200, { cleanup: cleanupView(current().model), jury: planner.settings().jury ? juryReportNow() : null });
+    }
+    // A batch of restarts Atlas was asked to send: read it with the agent token (it's the hub's, so a restart the hub
+    // didn't make can't be read), then report which went out. Send only those whose `send` is true.
+    if ((m = p.match(/^\/api\/atlas\/restarts\/([^/]+)$/)) && (method === "GET" || method === "POST")) {
+      const batch = idParam(m[1], MESSAGE_ID_RE);
+      const list = restartList();
+      const mine = list.filter((r) => r.batchId === batch);
+      if (!mine.length) throw new HttpError(404, "unknown restart");
+      if (method === "GET") {
+        // Each restart is checked again as Atlas reads it: one whose session no longer qualifies (it came back, it
+        // waits on you now, you turned restarts off) is called off, not sent.
+        let changed = false;
+        for (const r of mine) {
+          if (r.outcome || r.sent !== null) continue;
+          // One Atlas already sent (it reached the session) isn't called off: it settles as usual.
+          if (restartReached(r)) continue;
+          const why = restartNow(r);
+          if (!why) continue;
+          Object.assign(r, { outcome: "cancelled", missReason: why, outcomeAt: clock() });
+          changed = true;
+        }
+        if (changed) {
+          saveRestarts(list);
+          // Every restart of the batch called off: a job Atlas hasn't taken yet doesn't go out.
+          const jobId = mine.find((r) => r.messageId)?.messageId;
+          if (jobId && mine.every((r) => r.outcome)) store.cancel(jobId);
+        }
+        return sendJson(res, 200, {
+          batch,
+          restarts: mine.map((r) => {
+            // One whose message already reached its session went out: it isn't to send again.
+            const reached = !r.outcome && r.sent === null && restartReached(r);
+            return {
+              id: r.id,
+              send: !r.outcome && r.sent === null && !reached,
+              status: r.outcome ? (r.outcome === "woke" ? "came back" : r.outcome) : reached ? "sent" : r.sent === null ? "open" : "reported",
+              reason: r.outcome === "cancelled" ? r.missReason ?? null : undefined,
+              session_id: r.sessionId,
+              title: r.title,
+              cut_off_at: new Date(r.cutOffAt).toISOString(),
+              message: r.message,
+            };
+          }),
+        });
+      }
+      const body = await readJson(req, 8000);
+      if (!Array.isArray(body.results) || !body.results.length || body.results.length > RESTART_BATCH) fail(`results must be a list of 1 to ${RESTART_BATCH}`);
+      let reported = 0;
+      for (const [i, x] of body.results.entries()) {
+        if (!x || typeof x !== "object" || typeof x.id !== "string") fail(`results[${i}].id must be a restart id`);
+        if (typeof x.sent !== "boolean") fail(`results[${i}].sent must be true or false`);
+        const r = mine.find((y) => y.id === x.id);
+        if (!r) fail(`results[${i}].id isn't one of this batch's restarts`);
+        if (r.sent !== null) continue;
+        // Atlas sent one the hub had called off meanwhile (it read the batch before): it's settled like any other.
+        if (r.outcome === "cancelled" && x.sent) Object.assign(r, { outcome: null, missReason: null, outcomeAt: null });
+        Object.assign(r, { reportedAt: clock(), sent: x.sent, report: x.sent ? null : optString(x.reason, 200, `results[${i}].reason`) });
+        reported += 1;
+      }
+      saveRestarts(list);
+      const sent = mine.filter((r) => r.sent === true).length;
+      planner.answerTrigger(`restart:${batch}`, `${sent} of ${mine.length} sent`);
+      log(`[agent-hub] Atlas reported restarts ${batch.slice(0, 8)}: ${sent} of ${mine.length} sent`);
+      return done({ reported });
     }
     throw new HttpError(404, "not found");
   }
@@ -2595,7 +3579,8 @@ export async function startHub(options = {}) {
         throw new HttpError(status, message);
       };
       if (!COPILOT_SESSION_RE.test(id)) refuse(400, "session_id must be a Copilot session id (a UUID)");
-      if (!store.sessions.has(id) && !app.sessions.has(id)) refuse(404, "unknown session");
+      // A session on the weekly cleanup list is the app's own, idle for weeks: the hub may not hold it otherwise.
+      if (!store.sessions.has(id) && !app.sessions.has(id) && !cleanupCache?.rows?.some((r) => r.id === id)) refuse(404, "unknown session");
       const link = `ghapp://sessions/${id}`;
       try {
         await openLink(link);
@@ -3052,6 +4037,50 @@ export async function startHub(options = {}) {
       return sendJson(res, 200, { ok: true, saved: Object.keys(fresh).length, unknown_agent_keys: unknown });
     }
 
+    // Atlas's jury (0.15): its votes come with the agent token; the report is open to both; acting on it, stopping a
+    // heads-up and letting a kind go ahead without a click are yours alone.
+    if (req.method === "PUT" && p === "/api/jury/votes") return putJuryVotes(req, res);
+    if (req.method === "GET" && p === "/api/jury") {
+      const s = planner.settings();
+      return sendJson(res, 200, { on: !!s.jury, models: s.jury_models, report: juryReportNow(), autonomy: juryAutonomy() });
+    }
+    if (req.method === "PUT" && p === "/api/jury/autonomy") {
+      const body = await readJson(req, 1000);
+      if (typeof body.kind !== "string" || !Object.hasOwn(KINDS, body.kind)) fail(`kind must be one of ${Object.keys(KINDS).join(", ")}`);
+      if (typeof body.on !== "boolean") fail("on must be true or false");
+      const row = juryReportNow(true).kinds.find((k) => k.kind === body.kind);
+      if (body.on && row.neverAuto) throw new HttpError(409, `${KINDS[body.kind]} always wait for you.`);
+      if (body.on && !row.eligible) throw new HttpError(409, "The jury hasn't earned this kind yet: it needs 20 of your decisions, 95% matched, and no miss in the last 10.");
+      const all = { ...juryAutonomy(), [body.kind]: { on: body.on, at: new Date(clock()).toISOString(), why: body.on ? null : "you turned it off" } };
+      store.setSetting("jury_autonomy", all);
+      reportCache = null;
+      touchModel();
+      log(`[agent-hub] jury: ${body.kind} ${body.on ? "may go ahead without a click" : "back to shadow scoring"}`);
+      return sendJson(res, 200, { ok: true, autonomy: all, report: juryReportNow() });
+    }
+    if (req.method === "POST" && (m = p.match(/^\/api\/jury\/items\/([^/]+)\/(do|stop)$/))) {
+      const id = idParam(m[1], JURY_ID_RE);
+      const item = juryCache.get(id);
+      if (!item) throw new HttpError(404, "This item isn't waiting for the jury any more.");
+      if (item.leftAt || item.act?.doneAt) throw new HttpError(409, "This item was already decided.");
+      const now = clock();
+      if (m[2] === "stop") {
+        if (!item.act || item.act.cancelledAt || item.act.stoppedAt) throw new HttpError(409, "The jury isn't about to act on this item.");
+        Object.assign(item.act, { stoppedAt: now, why: "you stopped it" });
+      } else {
+        const option = unanimous(item.votes);
+        if (!option || !executable(item, option)) throw new HttpError(409, "The jury isn't unanimous on something the hub can do here.");
+        if (item.type !== "result" && !versionAtLeast(store.sessions.get(item.sessionId)?.sidecar?.version, JURY_SIDECAR)) {
+          throw new HttpError(409, `Its Agent Hub sidecar is older than ${JURY_SIDECAR}, so Do it can't check the request first. Answer it yourself, or reload its extensions.`);
+        }
+        const messageId = juryDo(item, option, "do-it", now);
+        item.act = { ...(item.act || {}), option, doneAt: now, via: "do-it", messageId: messageId ?? null };
+      }
+      store.jurySave(item);
+      touchModel();
+      return sendJson(res, 200, { ok: true });
+    }
+
     if (p === "/api/planner" || p.startsWith("/api/planner/")) return plannerRoute(req, res, p, url, auth);
     if (p.startsWith("/api/plan/") || p.startsWith("/api/atlas/")) return planRoute(req, res, p);
     throw new HttpError(404, "not found");
@@ -3112,8 +4141,10 @@ export async function startHub(options = {}) {
       guard("planner", tickPlanner)();
       tickNudges().catch((err) => log("[agent-hub] nudges failed:", err?.message || err));
       tickNeedsToast().catch((err) => log("[agent-hub] Needs-you notification failed:", err?.message || err));
-      // Before Atlas's schedule, so a wake goes ahead of a curation pass.
+      // Before Atlas's schedule, so a wake goes ahead of a curation pass, and a restart too.
       guard("always-on", tickAlwaysOn)();
+      guard("restarts", tickRestarts)();
+      guard("jury", tickJury)();
       tickAtlas().catch((err) => log("[agent-hub] Atlas's schedule failed:", err?.message || err));
       guard("overdue automations", tickAutomations)();
     }, nudgeEvery));
@@ -3242,6 +4273,9 @@ export async function startHub(options = {}) {
     },
     signInUrl: (opts) => `http://127.0.0.1:${port}/login?code=${signInCode(home, opts)}`,
     url: `http://127.0.0.1:${port}`, store, server, close, state: () => current().payload, scanPrompts: scanAllPrompts, planner, tickPlanner, tickNudges, tickAtlas, tickAutomations, noteAtlasLive, tickNeedsToast, tickAlwaysOn, tickUpdate,
+    tickRestarts, tickJury,
+    // Each session cut off mid-turn, and why it isn't due a restart (null when it is): for tests and checks.
+    restartReasons: () => restartCandidates(current().model).map((x) => [x.v.id, x.why]),
     // What the hub holds, unsent, for each open event stream.
     streams: () => streams.backlog(),
   };

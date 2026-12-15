@@ -42,6 +42,11 @@ export const DEFAULT_SETTINGS = Object.freeze({
   leave_out_meetings: Object.freeze([]),
   // The hub updates itself from the team's main (its checkout's upstream) once the tests pass on it (updater.mjs).
   auto_update: true,
+  // 0.15: Atlas restarts sessions an app restart or crash cut off mid-task (off until the user turns it on), and its
+  // jury votes on what waits on the user in its curation passes, with these reviewer models.
+  atlas_restarts: false,
+  jury: true,
+  jury_models: Object.freeze(["claude-haiku-5.5", "gpt-5.6-luna", "gemini-4-neon"]),
 });
 // Nudges never fire at night, not even one that was missed while the hub was down.
 export const QUIET_FROM = "21:00";
@@ -50,8 +55,8 @@ export const CANT_REASONS = Object.freeze({ blocked: "Blocked", someone_else: "N
 export const WEEKDAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 // Atlas's scheduled jobs, how far ahead of the user's own times they run (minutes), and the user's checks of Atlas
 // (one shell call to the hub; one read-only WorkIQ call, reported back the same way). A wake asks Atlas to wake one of
-// the user's always-on agents (0.13).
-export const TRIGGER_KINDS = ["plan", "midday", "diary", "weekly", "curate", "check", "check_workiq", "wake"];
+// the user's always-on agents (0.13); a restart, to restart sessions an app restart cut off (0.15).
+export const TRIGGER_KINDS = ["plan", "midday", "diary", "weekly", "curate", "check", "check_workiq", "wake", "restart"];
 export const TRIGGER_LEAD_MIN = 30;
 const BLOCKING = new Set(["question", "plan", "permission", "elicitation", "automation"]);
 const RANK = { needs: 0, working: 1, review: 2, queued: 3, done: 4, idle: 5 };
@@ -192,10 +197,17 @@ export function validateSettings(patch, current) {
     if (!Number.isInteger(patch.weekly_day) || patch.weekly_day < 0 || patch.weekly_day > 6) bad("weekly_day must be 0 (Sunday) to 6 (Saturday)");
     next.weekly_day = patch.weekly_day;
   }
-  for (const k of ["notifications", "atlas_triggers", "auto_update"]) {
+  for (const k of ["notifications", "atlas_triggers", "auto_update", "atlas_restarts", "jury"]) {
     if (!(k in patch)) continue;
     if (typeof patch[k] !== "boolean") bad(`${k} must be true or false`);
     next[k] = patch[k];
+  }
+  if ("jury_models" in patch) {
+    const list = patch.jury_models;
+    if (!Array.isArray(list) || list.length !== 3 || list.some((m) => typeof m !== "string" || !/^[a-z0-9][a-z0-9._-]{1,59}$/i.test(m))) {
+      bad("jury_models must be a list of 3 model names, like claude-haiku-5.5");
+    }
+    next.jury_models = list.map((m) => m.toLowerCase());
   }
   if ("curate_every" in patch) {
     if (!Number.isInteger(patch.curate_every) || patch.curate_every < 15 || patch.curate_every > 240) bad("curate_every must be 15 to 240 minutes");

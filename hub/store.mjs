@@ -2,12 +2,14 @@ import { DatabaseSync } from "node:sqlite";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { newSessionState, applyEvent, activityLine } from "./reducer.mjs";
+import { newSessionState, restoreState, applyEvent, activityLine } from "./reducer.mjs";
 
 // hub.db's schema version (PRAGMA user_version). Raise it with every change to the tables here or in planner.mjs; an
 // existing hub.db from before is copied to backups/ first. 0 is every hub.db before Agent Hub 0.8; 2 adds signed-in
-// browsers and used sign-in links (0.10).
-export const SCHEMA_VERSION = 2;
+// browsers and used sign-in links (0.10); 3 adds Atlas's jury: what it judged, its votes and what you chose (0.15).
+export const SCHEMA_VERSION = 3;
+// The jury's items (and their votes) are kept this long, for the report card.
+const JURY_KEEP_MS = 120 * 24 * 3600_000;
 
 /** "20261207-091500" in local time, for backup names. */
 function stamp(t = Date.now()) {
@@ -136,6 +138,26 @@ export class Store {
         nonce TEXT PRIMARY KEY,
         expires_at INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS jury_items (
+        id TEXT PRIMARY KEY,
+        created_at INTEGER NOT NULL,
+        data_json TEXT NOT NULL,
+        left_at INTEGER,
+        settled_at INTEGER,
+        outcome_json TEXT,
+        kind TEXT,
+        act_json TEXT
+      );
+      CREATE INDEX IF NOT EXISTS jury_items_by_settled ON jury_items(settled_at);
+      CREATE TABLE IF NOT EXISTS jury_votes (
+        item_id TEXT NOT NULL,
+        reviewer TEXT NOT NULL,
+        at INTEGER NOT NULL,
+        option TEXT NOT NULL,
+        kind TEXT,
+        reason TEXT,
+        PRIMARY KEY (item_id, reviewer)
+      );
     `);
     // Columns added after v0.2; ALTER is a no-op error when they already exist.
     for (const sql of ["ALTER TABLE activity ADD COLUMN kind TEXT", "ALTER TABLE outbox ADD COLUMN ref TEXT"]) {
@@ -199,6 +221,17 @@ export class Store {
       dropBrowser: this.db.prepare("DELETE FROM browser_sessions WHERE hash = ?"),
       useSignIn: this.db.prepare("INSERT OR IGNORE INTO signin_used (nonce, expires_at) VALUES (?, ?)"),
       pruneSignIns: this.db.prepare("DELETE FROM signin_used WHERE expires_at < ?"),
+      juryAdd: this.db.prepare("INSERT OR IGNORE INTO jury_items (id, created_at, data_json) VALUES (?, ?, ?)"),
+      juryGet: this.db.prepare("SELECT * FROM jury_items WHERE id = ?"),
+      juryOpen: this.db.prepare("SELECT * FROM jury_items WHERE settled_at IS NULL ORDER BY created_at LIMIT 500"),
+      jurySettled: this.db.prepare("SELECT * FROM jury_items WHERE settled_at IS NOT NULL AND settled_at >= ? ORDER BY settled_at"),
+      juryUpdate: this.db.prepare("UPDATE jury_items SET left_at = ?, settled_at = ?, outcome_json = ?, kind = ?, act_json = ? WHERE id = ?"),
+      juryVote: this.db.prepare("INSERT OR IGNORE INTO jury_votes (item_id, reviewer, at, option, kind, reason) VALUES (?, ?, ?, ?, ?, ?)"),
+      juryVotes: this.db.prepare("SELECT reviewer, at, option, kind, reason FROM jury_votes WHERE item_id = ? ORDER BY at, reviewer"),
+      juryVotesSince: this.db.prepare(
+        "SELECT v.item_id, v.reviewer, v.at, v.option, v.kind, v.reason FROM jury_votes v JOIN jury_items i ON i.id = v.item_id WHERE i.created_at >= ? ORDER BY v.at, v.reviewer"),
+      juryPruneVotes: this.db.prepare("DELETE FROM jury_votes WHERE item_id IN (SELECT id FROM jury_items WHERE created_at < ?)"),
+      juryPrune: this.db.prepare("DELETE FROM jury_items WHERE created_at < ?"),
     };
     // Signed-in browsers, by the hash of their cookie (the cookie itself is never stored).
     this.browsers = new Map(this.db.prepare("SELECT hash, created_at, last_seen, agent FROM browser_sessions").all()
@@ -214,7 +247,7 @@ export class Store {
     this.listeners = new Set();
     this.waiters = new Map();
     for (const row of this.q.allSessions.all()) {
-      const rec = this._newRecord(row.id, { ...newSessionState(row.id), ...parse(row.state_json, {}) });
+      const rec = this._newRecord(row.id, restoreState(row.id, parse(row.state_json, {})));
       rec.sidecar = parse(row.sidecar_json, null);
       rec.source = row.source ?? null;
       rec.flags = parse(row.flags_json, {}) || {};
@@ -627,6 +660,60 @@ export class Store {
   pruneActivity() {
     this.q.pruneActivity.run(ACTIVITY_KEEP);
     this.q.pruneReviews.run(new Date(Date.now() - 14 * 24 * 3600_000).toISOString());
+    const juryCutoff = Date.now() - JURY_KEEP_MS;
+    this.q.juryPruneVotes.run(juryCutoff);
+    this.q.juryPrune.run(juryCutoff);
+  }
+
+  // ----- Atlas's jury (0.15): what it judged, its votes, and what you chose -----
+
+  _juryRow(r) {
+    if (!r) return null;
+    return {
+      ...parse(r.data_json, {}),
+      id: r.id,
+      createdAt: r.created_at,
+      leftAt: r.left_at ?? null,
+      settledAt: r.settled_at ?? null,
+      outcome: parse(r.outcome_json, null),
+      kind: r.kind ?? null,
+      act: parse(r.act_json, null),
+    };
+  }
+  /** Adds an item the jury may judge, once: the first time it's seen. Returns whether it's new. */
+  juryAdd(item, now = Date.now()) {
+    const { id, ...data } = item;
+    return this.q.juryAdd.run(id, now, JSON.stringify(data)).changes > 0;
+  }
+  juryItem(id) {
+    return this._juryRow(this.q.juryGet.get(id));
+  }
+  /** The items not settled yet, oldest first, each with its votes. */
+  juryOpen() {
+    return this.q.juryOpen.all().map((r) => ({ ...this._juryRow(r), votes: this.juryVotes(r.id) }));
+  }
+  /** The items settled since a time, oldest first, each with its votes. */
+  jurySettled(sinceMs = 0) {
+    const rows = this.q.jurySettled.all(sinceMs);
+    if (!rows.length) return [];
+    const votes = new Map();
+    for (const v of this.q.juryVotesSince.all(Math.min(...rows.map((r) => r.created_at)))) {
+      if (!votes.has(v.item_id)) votes.set(v.item_id, []);
+      votes.get(v.item_id).push({ reviewer: v.reviewer, at: v.at, option: v.option, kind: v.kind, reason: v.reason });
+    }
+    return rows.map((r) => ({ ...this._juryRow(r), votes: votes.get(r.id) || [] }));
+  }
+  juryVotes(id) {
+    return this.q.juryVotes.all(id);
+  }
+  /** One reviewer's vote; its first vote on an item stands. Returns whether it was taken. */
+  juryVote(itemId, reviewer, v, now = Date.now()) {
+    return this.q.juryVote.run(itemId, reviewer, now, v.option, v.kind ?? null, v.reason ?? null).changes > 0;
+  }
+  /** Saves an item's progress: when it left, when it was settled and how, its kind, and an action the jury may take. */
+  jurySave(item) {
+    this.q.juryUpdate.run(item.leftAt ?? null, item.settledAt ?? null, item.outcome ? JSON.stringify(item.outcome) : null, item.kind ?? null,
+      item.act ? JSON.stringify(item.act) : null, item.id);
   }
 
   /** Records the schema version once every table is up to date (the planner calls this after its own changes). */

@@ -1,5 +1,6 @@
 // Pure event -> session-state reducer. Shared by the live sidecar feed and the
 // events.jsonl backfill, so it must tolerate both slimmed and raw SDK events.
+import { heldBy, cutShort, guardText } from "./guardwords.mjs";
 
 export const STATE_PRIORITY = { needs_input: 0, error: 1, done: 2, working: 3, idle: 4, offline: 5 };
 
@@ -36,6 +37,14 @@ export function newSessionState(id) {
     usageByDay: {},
     usageSeen: [],
     callNames: {},
+    // ask_user and exit_plan_mode calls running in the current turn: { toolCallId: startedAt }. A new turn, a shutdown
+    // or a new runtime ends them (a call its runtime lost never completes).
+    blockingCalls: {},
+    // What the agent said since the user's last prompt, newest last (at most 2, each cut at 4000), and the guard's first
+    // verdict on any of it (guardwords.mjs), which stays until their next prompt: a question, form or plan it then
+    // raises keeps both (`said`, `saidHeld`), since a bare "Go ahead?" is about what it said before.
+    saidSinceUser: [],
+    saidHeld: null,
     lastType: null,
     lastEventAt: null,
     startedAt: null,
@@ -43,7 +52,12 @@ export function newSessionState(id) {
     // A top-level turn is under way (from its start until it ends, goes idle, completes, aborts or fails), and when one
     // was cut off: the session shut down with its turn still open (the app restarting, say). A new turn clears it.
     turnOpen: false,
+    // When the current (or last) top-level turn began.
+    turnStartAt: null,
     cutOffAt: null,
+    // It was cut off while it waited on the user (a question, form, plan or permission open, or ask_user running in
+    // that turn): true, false, or "unknown" for a cut-off saved before the hub could tell (0.14).
+    cutOffWaiting: false,
     prompts: newPromptRecord(),
     // Messages other sessions sent here, newest last: [{ from: sessionId, at, text }].
     fromAgents: [],
@@ -57,9 +71,35 @@ export function newSessionState(id) {
     appSubagents: [],
     // The last send_session_message this session made: { at, ok, result } (what the app said about it).
     lastSend: null,
+    // How the user settled its questions, forms and plans, newest last (Atlas's jury compares them with its votes):
+    // [{ requestId, toolCallId, kind, at, answer, freeform, approved, action, feedback, content }], where the sidecar
+    // reported the answer (0.7+); older sidecars report only that it was settled.
+    answers: [],
+    // What ask_user and exit_plan_mode returned, newest last: [{ toolCallId, tool, at, success, head, detailed }].
+    toolResults: [],
     // The newest event applied (lastEventAt is the newest work): the log tail's watermark.
     appliedAt: null,
   };
+}
+
+/**
+ * A saved session state brought up to date: defaults for what's new, and for a state saved before 0.15, what the hub
+ * couldn't know then. Its cut-off says nothing about whether it waited on the user, so that's "unknown" (never
+ * restarted); an ask_user or exit_plan_mode call it saw start in an open turn still counts as running.
+ */
+export function restoreState(id, saved) {
+  const old = saved && typeof saved === "object" ? saved : {};
+  const s = { ...newSessionState(id), ...old };
+  if (old.cutOffAt && !("cutOffWaiting" in old)) s.cutOffWaiting = "unknown";
+  // What the agent said before this hub checked it is unknown: it stays held until the user's next prompt.
+  if (!("saidHeld" in old) && old.lastAssistant) s.saidHeld = "the hub didn't see everything the agent said before it asked";
+  if (!("blockingCalls" in old) && old.turnOpen) {
+    for (const [callId, name] of Object.entries(old.callNames || {})) if (name === "ask_user" || name === "exit_plan_mode") s.blockingCalls[callId] = null;
+    // 0.14 didn't track these calls by id; its last tool, still running, says the same.
+    const t = old.lastTool;
+    if (t?.running && t.callId && (t.name === "ask_user" || t.name === "exit_plan_mode")) s.blockingCalls[t.callId] = t.at ?? null;
+  }
+  return s;
 }
 
 // A message another session sent through the app ("agent-<its session id>"), such as Atlas acting on the user's request.
@@ -208,8 +248,10 @@ export function describeTool(args, max = 160) {
 // Tools that block on the user; keep their question long enough to show it in full.
 const BLOCKING_TOOLS = new Set(["ask_user", "exit_plan_mode"]);
 const EDIT_TOOLS = new Set(["edit", "create", "apply_patch", "write", "str_replace_editor", "write_file"]);
-// Tool calls whose results we read to link work: new sessions (handoffs) and pull requests.
-const TRACKED_TOOLS = new Set(["create_session", "create_pull_request", "send_session_message"]);
+// Tool calls whose results we read to link work: new sessions (handoffs) and pull requests; and how the user answered
+// a question or plan (for Atlas's jury).
+const TRACKED_TOOLS = new Set(["create_session", "create_pull_request", "send_session_message", "ask_user", "exit_plan_mode"]);
+const ANSWER_KEEP = 20;
 
 function argsObject(args) {
   if (args && typeof args === "object") return args;
@@ -294,6 +336,7 @@ function pendingEntry(kind, d, ts, subagent) {
       text: cut(d.question, 2000) || "Question",
       choices: Array.isArray(d.choices) ? d.choices.slice(0, 12).map((c) => cut(String(c), 300)) : null,
       allowFreeform: d.allowFreeform !== false,
+      toolCallId: typeof d.toolCallId === "string" ? d.toolCallId : null,
     };
   }
   if (kind === "elicitation") {
@@ -304,6 +347,7 @@ function pendingEntry(kind, d, ts, subagent) {
       schema: schemaOf(d.requestedSchema),
       source: typeof d.elicitationSource === "string" ? cut(d.elicitationSource, 80) : null,
       url: typeof d.url === "string" ? cut(d.url, 500) : null,
+      toolCallId: typeof d.toolCallId === "string" ? d.toolCallId : null,
     };
   }
   return {
@@ -332,6 +376,56 @@ function rememberCall(s, callId, name) {
   s.callNames[callId] = name;
   const keys = Object.keys(s.callNames);
   if (keys.length > 30) delete s.callNames[keys[0]];
+}
+
+/** A form's answer, small: string values cut, at most 20 fields. */
+function smallContent(c) {
+  if (!c || typeof c !== "object" || Array.isArray(c)) return null;
+  const out = {};
+  for (const [k, v] of Object.entries(c).slice(0, 20)) {
+    out[cut(k, 80)] = typeof v === "string" ? cut(v, 300) : Array.isArray(v) ? v.slice(0, 20).map((x) => cut(String(x), 120)) : typeof v === "number" || typeof v === "boolean" ? v : null;
+  }
+  return out;
+}
+
+/**
+ * Whether a session waits on the user: a request is open, or ask_user or exit_plan_mode is running in this turn. A
+ * request from before this turn began is one a lost runtime left behind (a turn that waits can't start another), so it
+ * doesn't count.
+ */
+export function waitsOnUser(s) {
+  const start = Date.parse(s.turnStartAt);
+  return Object.values(s.pending || {}).some((p) => !(Date.parse(p?.since) < start)) || Object.keys(s.blockingCalls || {}).length > 0;
+}
+
+/**
+ * Feeds words the user or the agent said into the session's sticky verdict (`saidHeld`): the guard's first reason to
+ * keep what the agent asks next with the user, until their next prompt.
+ */
+function noteWords(s, words, { whole = true } = {}) {
+  const list = words.filter((x) => typeof x === "string" && x);
+  // A copy the sidecar cut short on purpose (a tool call's arguments) is checked for its words only: the request
+  // event carries the whole text.
+  if (list.length) s.saidHeld ??= heldBy(list.join("\n")) || (whole ? cutShort(...list) : null);
+}
+
+/** A request's own words: its question and choices, message, form schema, plan, or a permission's command. */
+const requestWords = (p) => [p?.text, ...(Array.isArray(p?.choices) ? p.choices : []), p?.planContent, p?.schema ? guardText(p.schema) : null];
+
+/**
+ * Notes how a question, form or plan was settled: what the user answered when the sidecar says (0.7+), else only that
+ * it was settled (the hub then reads the tool's result from the log).
+ */
+function noteAnswer(s, type, d, pending, ts) {
+  const kind = type === "user_input.completed" ? "question" : type === "elicitation.completed" ? "elicitation" : "plan";
+  const a = { requestId: d.requestId, toolCallId: pending?.toolCallId ?? null, kind, at: ts, since: pending?.since ?? null };
+  if (kind === "question" && typeof d.answer === "string") Object.assign(a, { answer: cut(d.answer, 500), freeform: d.wasFreeform === true });
+  if (kind === "plan" && typeof d.approved === "boolean") {
+    Object.assign(a, { approved: d.approved, action: typeof d.selectedAction === "string" ? cut(d.selectedAction, 40) : null, feedback: typeof d.feedback === "string" ? cut(d.feedback, 300) : null });
+  }
+  if (kind === "elicitation" && typeof d.action === "string") Object.assign(a, { action: cut(d.action, 20), content: smallContent(d.content) });
+  (s.answers ??= []).push(a);
+  if (s.answers.length > ANSWER_KEEP) s.answers.shift();
 }
 
 function addPr(s, url, at) {
@@ -392,7 +486,16 @@ export function applyEvent(s, ev) {
       const add = (kind, list) => {
         for (const item of Array.isArray(list) ? list : []) {
           if (!item?.requestId) continue;
-          const entry = pendingEntry(kind, item, s.pending[item.requestId]?.since ?? ts, false);
+          const prev = s.pending[item.requestId];
+          const entry = pendingEntry(kind, item, prev?.since ?? ts, false);
+          // The snapshot may not carry the tool call the request came with, whose it was, or what the agent said
+          // before it: keep what its event gave. One first seen here has no `said`: the hub didn't see it.
+          if (!entry.toolCallId && prev?.toolCallId) entry.toolCallId = prev.toolCallId;
+          if (prev?.subagent) entry.subagent = true;
+          if (prev && "said" in prev) entry.said = prev.said;
+          if (prev && "saidHeld" in prev) entry.saidHeld = prev.saidHeld;
+          // A request first seen here: its words count for what the agent asks next, as from its event.
+          if (!prev) noteWords(s, requestWords(entry));
           next[item.requestId] = entry;
         }
       };
@@ -415,9 +518,14 @@ export function applyEvent(s, ev) {
       // itself, its next message clears this.
       if (s.turnOpen) {
         s.cutOffAt = ts;
+        s.cutOffWaiting = waitsOnUser(s);
         s.turnOpen = false;
         if (s.status === "working") setStatus("idle");
       }
+      // A new runtime: no call of the old one is still waiting, and its permission prompts went with it (the new one
+      // asks again). Its questions, forms and plans come back in the new sidecar's snapshot, if they're still open.
+      s.blockingCalls = {};
+      for (const [id, p] of Object.entries(s.pending || {})) if (p?.kind === "permission") delete s.pending[id];
       applyContext(s, d.context);
       if (s.status === "offline") setStatus("idle");
       break;
@@ -437,6 +545,18 @@ export function applyEvent(s, ev) {
         break;
       }
       notePrompt((s.prompts ??= newPromptRecord()), ev);
+      // Only the user's own prompt starts over: not an autopilot continuation, the app's resume message, or another
+      // session's (a coordinator's, or Atlas's restart).
+      // The prompt itself counts too: a bare "Ready to push?" can be about what the user asked for.
+      if (isUserPrompt(d)) {
+        const asked = String(d.content ?? "");
+        s.saidSinceUser = [];
+        s.saidHeld = heldBy(asked) || cutShort(asked);
+      } else if (!d.isAutopilotContinuation && !RESUME_MESSAGE.test(String(d.content ?? "").trim())) {
+        // An instruction from another session or an automation ("Merge #12 once CI is green") counts too, without
+        // starting over.
+        noteWords(s, [String(d.content ?? "")]);
+      }
       s.lastUser = {
         text: cut(oneLine(d.content), 600),
         at: ts,
@@ -468,6 +588,7 @@ export function applyEvent(s, ev) {
       s.error = null;
       s.shutdownAt = null;
       s.cutOffAt = null;
+      s.cutOffWaiting = false;
       setStatus("working");
       break;
     case "assistant.turn_start":
@@ -477,7 +598,11 @@ export function applyEvent(s, ev) {
       }
       s.turns += 1;
       s.turnOpen = true;
+      s.turnStartAt = ts;
       s.cutOffAt = null;
+      s.cutOffWaiting = false;
+      // A new turn: the last one's calls are done, or went with a runtime that's gone.
+      s.blockingCalls = {};
       if (typeof d.model === "string") s.model = d.model;
       if (s.status !== "working") {
         woke();
@@ -530,6 +655,11 @@ export function applyEvent(s, ev) {
         }
       }
       if (TRACKED_TOOLS.has(name)) rememberCall(s, d.toolCallId, name);
+      if (name === "ask_user" || name === "exit_plan_mode") {
+        if (d.toolCallId) (s.blockingCalls ??= {})[d.toolCallId] = ts;
+        // What it asks, from the call itself (the log has no request events): it counts for what it asks next.
+        noteWords(s, [args.question, ...(Array.isArray(args.choices) ? args.choices.map(String) : []), args.message, args.summary], { whole: false });
+      }
       if (name === "create_session") {
         s.spawned.push({ name: cut(oneLine(args.name || describeTool(args) || "new session"), 120), at: ts, callId: d.toolCallId ?? null, sessionId: null });
         if (s.spawned.length > 30) s.spawned.shift();
@@ -542,6 +672,7 @@ export function applyEvent(s, ev) {
     }
     case "tool.execution_complete": {
       const tracked = d.toolCallId ? s.callNames[d.toolCallId] : null;
+      if (d.toolCallId && s.blockingCalls) delete s.blockingCalls[d.toolCallId];
       // What a tool said, in one line: one that "worked" can still report that nothing happened (a refused send).
       const said = () => {
         const text = d.success === false ? String(d.error?.message ?? (typeof d.error === "string" ? d.error : "")) || resultText(d) : resultText(d);
@@ -559,6 +690,17 @@ export function applyEvent(s, ev) {
         } else if (tracked === "send_session_message") {
           // A wake-up run's send is the hop that matters, whatever the run does after it.
           s.lastSend = { at: ts, ok: d.success !== false, result: said() };
+        } else if (tracked === "ask_user" || tracked === "exit_plan_mode") {
+          // How the user answered, in the tool's own words (the 0.7 sidecar sends its start; the log has it whole).
+          const detailed = typeof d.decisionDetail === "string" ? d.decisionDetail : typeof d.result?.detailedContent === "string" ? d.result.detailedContent : "";
+          // The user's own words in it (an answer, a plan's feedback) count for what the agent asks next.
+          const result = typeof d.decisionHead === "string" ? d.decisionHead : resultText(d);
+          noteWords(s, [/^\s*User (?:responded|selected):\s*([\s\S]*)$/i.exec(result)?.[1] ?? /User feedback:\s*([\s\S]*)$/i.exec(result)?.[1] ?? null]);
+          (s.toolResults ??= []).push({
+            toolCallId: d.toolCallId, tool: tracked, at: ts, success: d.success !== false,
+            head: cut(typeof d.decisionHead === "string" ? d.decisionHead : resultText(d), 600), detailed: cut(detailed, 200),
+          });
+          if (s.toolResults.length > ANSWER_KEEP) s.toolResults.shift();
         }
       }
       if (!s.lastTool || !d.toolCallId || s.lastTool.callId !== d.toolCallId) {
@@ -577,6 +719,9 @@ export function applyEvent(s, ev) {
         break;
       }
       s.lastAssistant = { text: cut(text, 4000), at: ts, originatingMessageId: d.originatingMessageId ?? null };
+      (s.saidSinceUser ??= []).push(cut(text, 4000));
+      if (s.saidSinceUser.length > 2) s.saidSinceUser.shift();
+      noteWords(s, [text]);
       if (typeof d.originatingMessageId === "string") {
         s.replies[d.originatingMessageId] = { text: cut(text, 4000), at: ts };
         const keys = Object.keys(s.replies);
@@ -646,18 +791,50 @@ export function applyEvent(s, ev) {
         changed = false;
         break;
       }
-      s.pending[d.requestId] = pendingEntry(WAITING_KIND[ev.type], d, ts, !root);
+      {
+        const prev = s.pending[d.requestId];
+        const entry = pendingEntry(WAITING_KIND[ev.type], d, ts, !root);
+        s.pending[d.requestId] = entry;
+        if (prev) {
+          // The same request sent again keeps what was known of it, never loosened: whose it was, when it came, and what
+          // was said before it (a request first seen in a snapshot stays one whose words the hub didn't see).
+          if (prev.subagent) entry.subagent = true;
+          if (!entry.toolCallId && prev.toolCallId) entry.toolCallId = prev.toolCallId;
+          if (prev.since) entry.since = prev.since;
+          if ("said" in prev) Object.assign(entry, { said: prev.said, saidHeld: prev.saidHeld ?? null });
+        } else if (root) {
+          // What the agent said before it asked (a sub-agent's words aren't kept).
+          Object.assign(entry, { said: [...(s.saidSinceUser || [])], saidHeld: s.saidHeld ?? null });
+        }
+      }
+      // Its own words count for what it asks next ("Same for the next one?"); a form too big to send can't be read.
+      noteWords(s, requestWords(s.pending[d.requestId]));
+      if (s.pending[d.requestId].kind === "elicitation" && s.pending[d.requestId].mode !== "url" && !s.pending[d.requestId].schema) s.saidHeld ??= "the hub didn't see the whole form";
       break;
     case "permission.completed":
     case "user_input.completed":
     case "elicitation.completed":
-    case "exit_plan_mode.completed":
-      if (!d.requestId || !s.pending[d.requestId]) {
-        changed = false;
+    case "exit_plan_mode.completed": {
+      const p = d.requestId ? s.pending[d.requestId] : null;
+      const noted = !!d.requestId && ev.type !== "permission.completed";
+      if (noted) noteAnswer(s, ev.type, d, p, ts);
+      // The user's own words in their answer (a freeform answer, a plan's feedback, a form's values) count too, and an
+      // answer the hub didn't see (an older sidecar's bare completion, a form's values too big to send) holds until
+      // the user's next prompt.
+      if (noted) {
+        noteWords(s, [d.answer, d.feedback, d.content && typeof d.content === "object" ? guardText(d.content) : null]);
+        const seen = ev.type === "user_input.completed" ? typeof d.answer === "string"
+          : ev.type === "exit_plan_mode.completed" ? typeof d.approved === "boolean"
+          : typeof d.action === "string" && (d.action !== "accept" || (!!d.content && typeof d.content === "object"));
+        if (!seen) s.saidHeld ??= "the hub didn't see how you answered";
+      }
+      if (!p) {
+        changed = noted;
         break;
       }
       delete s.pending[d.requestId];
       break;
+    }
     case "subagent.started":
       s.subagents[d.toolCallId || ev.id || String(Date.now())] = {
         name: cut(String(d.agentDisplayName || d.agentName || "agent"), 60),
@@ -686,8 +863,10 @@ export function applyEvent(s, ev) {
       delete s.subagents[d.toolCallId];
       break;
     case "session.shutdown":
+      if (s.turnOpen) s.cutOffWaiting = waitsOnUser(s);
       s.pending = {};
       s.subagents = {};
+      s.blockingCalls = {};
       if (s.lastTool) s.lastTool.running = false;
       s.shutdownAt = ts;
       // Shut down with its turn still open: cut off (the app restarting or closing), not a turn that ended.

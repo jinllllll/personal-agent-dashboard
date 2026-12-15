@@ -357,6 +357,74 @@ function normalize(r) {
   };
 }
 
+// The kinds of session the app lists for the user: repository sessions, chats, Projects and folders. Workflow runs and
+// headless CLI runs aren't among them.
+const LISTED_TYPES = ["project", "general_chat", "agent", "workspace"];
+
+/**
+ * Finished sessions the user could archive (0.15, the weekly cleanup list), newest first: sessions the app lists for
+ * them, not archived and not running, idle since `idleBefore`, that aren't a Project's member or a workflow run, have no
+ * schedule attached and no open or draft PR, and (for a Project) no member still at work. Read-only; tables or columns
+ * this app version lacks are skipped. Returns `[{ id, title, type, updatedAt }]`, or null when it can't read them.
+ */
+export function readCleanup(dbPath, { idleBefore, limit = 5000 } = {}) {
+  if (!dbPath || !fs.existsSync(dbPath)) return null;
+  let db;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true, timeout: 1500 });
+    const columns = (table) => {
+      try {
+        return new Set(db.prepare(`PRAGMA table_info(${table})`).all().map((r) => r.name));
+      } catch {
+        return new Set();
+      }
+    };
+    const sc = columns("sessions");
+    if (!["id", "updated_at", "archived_at", "session_type"].every((c) => sc.has(c))) return null;
+    const since = new Date(idleBefore).toISOString();
+    const params = [since];
+    const where = ["s.archived_at IS NULL", "s.updated_at < ?", `s.session_type IN (${LISTED_TYPES.map((t) => `'${t}'`).join(", ")})`];
+    const active = `(m.archived_at IS NULL AND (m.updated_at >= ?${sc.has("is_running") ? " OR m.is_running = 1" : ""}))`;
+    if (sc.has("is_running")) where.push("(s.is_running IS NULL OR s.is_running = 0)");
+    const cpl = columns("chat_parent_links");
+    if (cpl.has("session_id")) {
+      where.push("NOT EXISTS (SELECT 1 FROM chat_parent_links l WHERE l.session_id = s.id)");
+      const parent = cpl.has("coordinating_creator_session_id") && cpl.has("parent_session_id") ? "COALESCE(l.coordinating_creator_session_id, l.parent_session_id)"
+        : cpl.has("parent_session_id") ? "l.parent_session_id" : cpl.has("coordinating_creator_session_id") ? "l.coordinating_creator_session_id" : null;
+      if (parent) {
+        where.push(`NOT EXISTS (SELECT 1 FROM chat_parent_links l JOIN sessions m ON m.id = l.session_id WHERE ${parent} = s.id AND ${active})`);
+        params.push(since);
+      }
+    }
+    const ppa = columns("persistent_project_assignments");
+    if (ppa.has("child_session_id") && ppa.has("coordinator_session_id")) {
+      where.push("NOT EXISTS (SELECT 1 FROM persistent_project_assignments p WHERE p.child_session_id = s.id)");
+      where.push(`NOT EXISTS (SELECT 1 FROM persistent_project_assignments p JOIN sessions m ON m.id = p.child_session_id WHERE p.coordinator_session_id = s.id AND ${active})`);
+      params.push(since);
+    }
+    if (columns("workflow_runs").has("session_id")) where.push("NOT EXISTS (SELECT 1 FROM workflow_runs r WHERE r.session_id = s.id)");
+    if (columns("session_automations").has("session_id")) where.push("NOT EXISTS (SELECT 1 FROM session_automations a WHERE a.session_id = s.id)");
+    const ws = columns("workspaces");
+    if (ws.has("session_id")) {
+      if (ws.has("created_pr_state")) where.push("NOT EXISTS (SELECT 1 FROM workspaces w WHERE w.session_id = s.id AND w.created_pr_state IN ('open', 'draft'))");
+      if (ws.has("archived_at")) where.push("NOT EXISTS (SELECT 1 FROM workspaces w WHERE w.session_id = s.id AND w.archived_at IS NOT NULL)");
+      if (ws.has("coordinating_creator_session_id")) {
+        where.push("NOT EXISTS (SELECT 1 FROM workspaces w WHERE w.session_id = s.id AND w.coordinating_creator_session_id IS NOT NULL AND w.coordinating_creator_session_id <> s.id)");
+      }
+    }
+    const title = sc.has("title") ? "s.title" : "NULL";
+    const rows = db.prepare(`SELECT s.id, ${title} AS title, s.session_type AS type, s.updated_at FROM sessions s WHERE ${where.join(" AND ")} ORDER BY s.updated_at DESC LIMIT ?`)
+      .all(...params, limit);
+    return rows.map((r) => ({ id: r.id, title: r.title ?? null, type: r.type ?? null, updatedAt: iso(r.updated_at) }));
+  } catch {
+    return null;
+  } finally {
+    try {
+      db?.close();
+    } catch {}
+  }
+}
+
 /** Group a session under its Project coordinator, else its repository, else "Other". */
 export function groupFor(id, app) {
   if (app.coordinators.has(id)) return { id, kind: "project", coordinatorId: id };

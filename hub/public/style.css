@@ -1290,3 +1290,27 @@ a.ref-chip:hover { border-color: var(--muted); }
 .team-agents { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
 .team-agents-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
 .sec-label { margin: 0; font-size: 13px; font-weight: 600; color: var(--text-2); }
+
+/* ---------- 0.15: Atlas as your session manager, and its jury ---------- */
+/* Atlas leads the always-on row. Its card is the others' card; a faint ring says it manages them. */
+.atlas-pin, .atlas-card { border-color: color-mix(in srgb, var(--blue) 22%, var(--line)); }
+/* The jury's quiet line on what waits on you: its tally, the reviewers' reasons on hover, and Do it or Stop. */
+.jury-line {
+  display: flex; align-items: center; gap: 6px; min-width: 0; margin-top: 4px; font-size: 12px; color: var(--muted);
+}
+.jury-line > .ic { width: 13px; height: 13px; flex: none; color: var(--faint); }
+.jury-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.jury-line .link-btn { margin-left: auto; flex: none; position: relative; z-index: 1; }
+.tcard .jury-line, .aon-pin .jury-line { grid-column: 1 / -1; }
+.rd > .jury-line { margin: -4px 0 10px; }
+/* The report card: one row per kind of item, how a unanimous jury did against your own choices. */
+.jury-report { margin-top: 14px; }
+.jr-rows { display: flex; flex-direction: column; }
+.jr-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 4px 14px; padding: 8px 0; border-top: 1px solid var(--line); font-size: 13px; }
+.jr-kind { font-weight: 500; }
+.jr-score { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.jr-toggle { font-size: 12px; }
+@media (max-width: 640px) {
+  .jr-row { grid-template-columns: minmax(0, 1fr) auto; }
+  .jr-score { grid-column: 1; }
+}
