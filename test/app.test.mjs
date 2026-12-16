@@ -6,14 +6,24 @@ import path from "node:path";
 import { EventEmitter } from "node:events";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { LOCK_STALE_MS, WINDOW_CODE_MS, acquireLock, findEdge, hubPort, lockHeld, openWindow, run, spawnHub, windowUrl } from "../app/launch.mjs";
+import { LOCK_STALE_MS, WINDOW_CODE_MS, acquireLock, chromiumAppId, edgeProfile, findEdge, hubPort, lockHeld, openWindow, run, spawnHub, windowAppId, windowUrl } from "../app/launch.mjs";
 import { readSignInCode } from "../hub/auth.mjs";
 import { appOf, homeId, readLaunch, startedByOf, tasksRunHere, writeLaunch } from "../hub/winapp.mjs";
-import { commandLine, launcherCommand, ownsSidecar, pathProblem, taskNames, taskUser, taskXml } from "../scripts/setup.mjs";
+import { commandLine, chooseProfile, createShortcut, launcherCommand, ownsSidecar, pathProblem, psErrorText, taskNames, taskUser, taskXml } from "../scripts/setup.mjs";
 import { launchCopilotHome, launchPort } from "../scripts/install-extension.mjs";
 
 function tempHome() {
   return fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-app-test-"));
+}
+// A stand-in for Edge's User Data folder: what's in it, and which of those are profiles (they have their Preferences).
+function fakeUserData(userData, profiles, others = []) {
+  return {
+    readdir: (dir) => {
+      if (dir !== userData) throw Object.assign(new Error("no such folder"), { code: "ENOENT" });
+      return [...profiles, ...others];
+    },
+    exists: (p) => p === userData || profiles.some((name) => p === path.join(userData, name, "Preferences")),
+  };
 }
 // A launch.json whose Node and hub are there: this Node, and a stand-in hub/server.mjs.
 function setUp(home, extra = {}) {
@@ -80,6 +90,11 @@ test("at sign-in the launcher starts the hub once, under the sidecars' lock, and
     const menu = fakes();
     const opened = await run("open", { home, route: "#/review", deps: menu.deps });
     assert.deepEqual([opened.started, opened.opened, menu.calls.spawned.length, menu.calls.windows[0].route], [false, true, 0, "#/review"]);
+    assert.equal(menu.calls.windows[0].profile, "Default", "Edge's Default profile when setup recorded none");
+    writeLaunch(home, { app: { profile: "Profile 2" } });
+    const other = fakes();
+    await run("open", { home, deps: other.deps });
+    assert.equal(other.calls.windows[0].profile, "Profile 2", "the profile setup recorded");
     // The start task (sidecars, the hub's own restart) never opens a window.
     const task = fakes({ upAt: 2 });
     assert.deepEqual([(await run("start", { home, deps: task.deps })).started, task.calls.windows.length], [true, 0]);
@@ -203,19 +218,98 @@ test("the window opens at a single-use sign-in link that goes on to a page of th
   try {
     let seen;
     const before = Date.now();
-    openWindow({ home, base: "http://127.0.0.1:7788", route: "#/review", edge: "C:\\Edge\\msedge.exe", spawnFn: (cmd, args, opts) => ((seen = { cmd, args, opts }), { unref() {} }) });
+    const userData = path.join("C:\\L", "Microsoft", "Edge", "User Data");
+    const edgeHere = { env: { LOCALAPPDATA: "C:\\L" }, ...fakeUserData(userData, ["Default", "Profile 3"], ["Crashpad"]) };
+    openWindow({ home, base: "http://127.0.0.1:7788", route: "#/review", edge: "C:\\Edge\\msedge.exe", ...edgeHere, spawnFn: (cmd, args, opts) => ((seen = { cmd, args, opts }), { unref() {} }) });
     assert.equal(seen.cmd, "C:\\Edge\\msedge.exe");
     assert.equal(seen.opts.windowsHide, undefined, "the window shows");
-    const url = new URL(seen.args[0].replace(/^--app=/, ""));
+    assert.equal(seen.args[0], "--profile-directory=Default", "a named profile, so its taskbar identity doesn't follow the last one used");
+    const url = new URL(seen.args.find((a) => a.startsWith("--app=")).replace(/^--app=/, ""));
     assert.deepEqual([url.origin, url.pathname, url.searchParams.get("next")], ["http://127.0.0.1:7788", "/login", "#/review"]);
     const code = readSignInCode(home, url.searchParams.get("code"));
     assert.ok(code.ok && code.exp - before <= WINDOW_CODE_MS + 1000, "a short-lived code");
     assert.equal(windowUrl("http://h", "c", "https://evil.example/"), "http://h/login?code=c");
     assert.equal(windowUrl("http://h", "c", "#/x\r\nSet-Cookie: a"), "http://h/login?code=c");
     assert.equal(windowUrl("http://h", "c", null), "http://h/login?code=c");
+    const profiles = [];
+    const open = (profile, where = edgeHere) => openWindow({ home, base: "http://127.0.0.1:7788", edge: "C:\\Edge\\msedge.exe", profile, ...where, spawnFn: (cmd, args) => (profiles.push(args.length > 1 ? args[0] : "(none)"), { unref() {} }) });
+    // As Edge spells the folder; and a profile removed in Edge since, or a folder that isn't one, isn't asked for:
+    // Edge would make it, empty.
+    for (const profile of ["Profile 3", "profile 3", "..\\..\\x", "--app=https://evil.example/", "Profile 4", "Crashpad"]) open(profile);
+    open("Default", { env: {}, ...fakeUserData(userData, ["Default"]) });
+    assert.deepEqual(profiles, ["--profile-directory=Profile 3", "--profile-directory=Profile 3", "--profile-directory=Default", "--profile-directory=Default", "(none)", "(none)", "(none)"]);
+    assert.deepEqual([edgeProfile(null), edgeProfile({ app: { profile: "Profile 1" } }), edgeProfile({ app: { profile: "a/b" } })], ["Default", "Profile 1", "Default"]);
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
+});
+
+test("the Start menu entry gets the AppUserModelID Edge gives the window, so the taskbar shows it as Agent Hub", () => {
+  const env = { "ProgramFiles(x86)": "C:\\Program Files (x86)", ProgramFiles: "C:\\Program Files", LOCALAPPDATA: "C:\\Users\\u\\AppData\\Local" };
+  const edge = "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
+  // Read off a real taskbar: the window in Edge's Default profile.
+  assert.equal(windowAppId({ edge, env }), "MSEdge.127.0.0.1_/login");
+  assert.equal(windowAppId({ edge: edge.toUpperCase(), profile: "Default", env }), "MSEdge.127.0.0.1_/login");
+  assert.equal(windowAppId({ edge: "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe", profile: "Profile 1", env }), "MSEdge.127.0.0.1_/login.UserData.Profile1");
+  // Chromium's cut, as read off a real taskbar too: three parts get 20 characters each, kept from both ends.
+  assert.equal(chromiumAppId(["MSEdge", "127.0.0.1_/aumid-test", "ahaumidud.Default"]), "MSEdge.127.0.0.1_aumid-test.ahaumidud.Default");
+  assert.ok(chromiumAppId(["MSEdge", "x".repeat(100), "y".repeat(100)]).length <= 64);
+  // An Edge whose ID this can't tell: installed for one user, a preview channel, or none.
+  assert.equal(windowAppId({ edge: "C:\\Users\\u\\AppData\\Local\\Microsoft\\Edge\\Application\\msedge.exe", env }), null);
+  assert.equal(windowAppId({ edge: "C:\\Program Files (x86)\\Microsoft\\Edge Beta\\Application\\msedge.exe", env }), null);
+  assert.equal(windowAppId({ edge: null, env }), null);
+  assert.equal(windowAppId({ edge, profile: "a/b", env }), null);
+});
+
+test("the window's Edge profile is Default, or the one --edge-profile picked, and running setup again keeps it", () => {
+  const userData = path.join("C:\\L", "Microsoft", "Edge", "User Data");
+  const edge = fakeUserData(userData, ["Default", "Profile 1", "Guest Profile"], ["Crashpad"]);
+  const pick = (asked, recorded, where = edge) => chooseProfile({ asked, recorded, userData, ...where });
+  assert.deepEqual(pick(null, null), { profile: "Default", matches: true, problem: null });
+  assert.deepEqual(pick("Profile 1", null), { profile: "Profile 1", matches: true, problem: null });
+  assert.deepEqual(pick("profile 1", null), { profile: "Profile 1", matches: true, problem: null }, "as Edge spells it: as typed, Edge would add a second profile on that folder");
+  assert.deepEqual(pick(null, "Profile 1"), { profile: "Profile 1", matches: true, problem: null }, "kept, so a taskbar pin keeps matching");
+  assert.deepEqual(pick(null, "Profile 7"), { profile: "Default", matches: true, problem: null }, "a recorded one that's gone");
+  for (const asked of ["Profile 7", "Guest Profile", "Crashpad", "..\\Other", ""]) {
+    const r = pick(asked, "Profile 1");
+    assert.deepEqual([r.profile, r.matches], ["Profile 1", true], `${asked}: the window stays where it was`);
+    assert.match(r.problem, /Edge has no profile/);
+  }
+  // Edge without a Default profile (removed, others kept): the window's ID can't be told, and setup says how to pick one.
+  const noDefault = pick(null, null, fakeUserData(userData, ["Profile 1"]));
+  assert.deepEqual([noDefault.profile, noDefault.matches], ["Default", false]);
+  assert.match(noDefault.problem, /no Default profile.*--edge-profile/);
+  const neither = pick("Profile 7", null, fakeUserData(userData, ["Profile 1"]));
+  assert.equal(neither.matches, false);
+  assert.match(neither.problem, /no profile "Profile 7".*no Default profile/);
+  assert.doesNotMatch(neither.problem, /stays in/, "the window doesn't stay in a Default that isn't there");
+  // Edge not run yet: the first profile it makes is Default.
+  const fresh = { readdir: () => { throw Object.assign(new Error("no such folder"), { code: "ENOENT" }); }, exists: () => false };
+  assert.deepEqual(pick(null, null, fresh), { profile: "Default", matches: true, problem: null });
+  assert.deepEqual(pick("default", null, fresh), { profile: "Default", matches: true, problem: null }, "asked for the one Edge will make");
+  assert.match(pick("Profile 1", null, fresh).problem, /no profile "Profile 1".*stays in "Default"/);
+});
+
+test("setup's Start menu entry carries the taskbar ID it was given, read back from the shortcut", { skip: process.platform !== "win32" }, () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-lnk-test-"));
+  try {
+    const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+    const base = { command: process.execPath, args: ["--version"], icon: path.join(repo, "app", "agent-hub.ico"), description: "Agent Hub test" };
+    const stamped = createShortcut({ ...base, lnk: path.join(dir, "With id.lnk"), appId: "AgentHub.Test.127.0.0.1_/login" });
+    assert.deepEqual([stamped.ok, stamped.appId, stamped.appIdError], [true, "AgentHub.Test.127.0.0.1_/login", null]);
+    const plain = createShortcut({ ...base, lnk: path.join(dir, "Without.lnk") });
+    assert.deepEqual([plain.ok, plain.appId, plain.appIdError], [true, null, null]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("what went wrong in a PowerShell run reads as its message, not the CLIXML Windows PowerShell writes to stderr", () => {
+  const clixml = "#< CLIXML\r\n<Objs Version=\"1.1.0.1\" xmlns=\"http://schemas.microsoft.com/powershell/2004/04\"><S S=\"Error\">New-Item : Access to the path &apos;C:\\x&apos; is denied._x000D__x000A_</S><S S=\"Error\">At line:4 char:1_x000D__x000A_</S></Objs>";
+  assert.equal(psErrorText(clixml), "New-Item : Access to the path 'C:\\x' is denied.");
+  assert.equal(psErrorText("#< CLIXML\r\n<Objs Version=\"1.1.0.1\"></Objs>"), "", "no error record in it");
+  assert.equal(psErrorText("plain text\r\nmore"), "plain text");
+  assert.equal(psErrorText(null), "");
 });
 
 test("Edge is the one setup found, else where Windows installs it", () => {
@@ -296,14 +390,15 @@ test("hidden.js hands a program the arguments Task Scheduler gave Windows Script
     const wscript = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "wscript.exe");
     const reporter = path.join(dir, "report.cjs");
     const out = path.join(dir, "argv.json");
-    fs.writeFileSync(reporter, "require('fs').writeFileSync(process.env.AGENT_HUB_TEST_OUT, JSON.stringify(process.argv.slice(2)));\n");
+    // Written whole, then renamed: on a busy machine the test could read a file that's there but still empty.
+    fs.writeFileSync(reporter, "const fs = require('fs'); const out = process.env.AGENT_HUB_TEST_OUT; fs.writeFileSync(out + '.tmp', JSON.stringify(process.argv.slice(2))); fs.renameSync(out + '.tmp', out);\n");
     const hidden = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "app", "hidden.js");
     const sent = ["D:\\Agent Hub", "a&b c", "plain", "--home", "C:\\x y\\z"];
     // The command line exactly as a task or shortcut passes it on: verbatim, quoted by setup.
     const r = spawnSync(wscript, [commandLine(["//B", "//Nologo", "//E:jscript", hidden, process.execPath, reporter, ...sent])],
       { windowsVerbatimArguments: true, env: { ...process.env, AGENT_HUB_TEST_OUT: out }, timeout: 20_000 });
     if (r.status !== 0) return; // Windows Script Host is off here: setup then runs Node directly.
-    for (let i = 0; i < 100 && !fs.existsSync(out); i++) await new Promise((res) => setTimeout(res, 100));
+    for (let i = 0; i < 300 && !fs.existsSync(out); i++) await new Promise((res) => setTimeout(res, 100));
     assert.deepEqual(JSON.parse(fs.readFileSync(out, "utf8")), sent);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 });

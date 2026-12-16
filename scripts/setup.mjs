@@ -6,10 +6,14 @@
 //     and opens its window; "Agent Hub start (<you>)" starts the hub when a session's sidecar finds it down, or when
 //     the hub restarts after an update. Either way the hub runs outside every Copilot session, so it doesn't stop
 //     when one does.
-//   - A Start menu entry, Agent Hub, that opens the window: Microsoft Edge's app window, in your default Edge profile.
+//   - A Start menu entry, Agent Hub, that opens the window: Microsoft Edge's app window, in your Default Edge profile
+//     or the one --edge-profile picked. The entry carries the window's taskbar identity, so the taskbar shows the
+//     window as Agent Hub, and pinning either one pins the entry.
 // Then it opens the window (starting the hub), and prints a single-use sign-in link for another browser.
 //   npm run setup -- --no-window-at-sign-in   the hub still starts at sign-in, the window doesn't
 //   npm run setup -- --window-at-sign-in      the window opens at sign-in again (the default)
+//   npm run setup -- --edge-profile "Profile 1"   the window opens in that Edge profile (a folder in Edge's User Data);
+//                                             setup keeps it when it runs again
 //   npm run setup -- --no-open                doesn't open the window now (it starts the hub)
 //   npm run setup -- --no-link                prints no sign-in link
 //   npm run uninstall                         removes all of the above; your data in ~/.agent-hub stays
@@ -20,7 +24,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { READY_MS, findEdge, health, hubPort } from "../app/launch.mjs";
+import { READY_MS, edgeProfileFolder, edgeUserData, findEdge, health, hubPort, windowAppId } from "../app/launch.mjs";
 import { loadOrCreateSignInKey, signInCode } from "../hub/auth.mjs";
 import { DEFAULT_PORT, VERSION, hubHome, loadOrCreateToken } from "../hub/config.mjs";
 import { SCHTASKS, appOf, readLaunch, runTask, writeLaunch } from "../hub/winapp.mjs";
@@ -53,6 +57,29 @@ export function taskNames(user = taskUser(), suffix = "") {
 export function startMenuShortcut(env = process.env, suffix = "") {
   if (!env.APPDATA) return null;
   return path.join(env.APPDATA, "Microsoft", "Windows", "Start Menu", "Programs", `Agent Hub${suffix ? ` (${suffix})` : ""}.lnk`);
+}
+
+/**
+ * The Edge profile the window opens in: the one asked for (--edge-profile), else the one setup recorded before, so
+ * running setup again doesn't move the window (and its taskbar pin), else Default; each as Edge spells its folder.
+ * `matches`: the window will have that profile's taskbar ID, because the launcher names a profile that's there, or
+ * Edge has no profiles yet and makes Default first. { profile, matches, problem }
+ */
+export function chooseProfile({ asked = null, recorded = null, userData = edgeUserData(), readdir, exists = fs.existsSync } = {}) {
+  const find = (name) => edgeProfileFolder(userData, name, { readdir, exists });
+  const kept = find(recorded) || find("Default");
+  const fresh = !userData || !exists(userData);
+  const fallback = kept
+    ? { profile: kept, matches: true, problem: null }
+    : fresh
+      ? { profile: "Default", matches: true, problem: null }
+      : { profile: "Default", matches: false, problem: "Edge has no Default profile here, so the window opens in the profile you used last, and its taskbar button may read Microsoft Edge. Pick one: npm run setup -- --edge-profile \"Profile 1\"" };
+  if (asked === null || asked === undefined) return fallback;
+  // Before Edge has made any profile, Default is the one it makes first.
+  const got = find(asked) || (fresh && String(asked).toLowerCase() === "default" ? "Default" : null);
+  if (got) return { profile: got, matches: true, problem: null };
+  const missing = `Edge has no profile "${asked}" (a folder with its Preferences in ${userData || "Edge's User Data"})`;
+  return { ...fallback, problem: fallback.matches ? `${missing}, so the window stays in "${fallback.profile}"` : `${missing}. ${fallback.problem}` };
 }
 
 /**
@@ -169,20 +196,119 @@ function deleteTask(name) {
   return spawnSync(SCHTASKS, ["/Delete", "/TN", name, "/F"], { windowsHide: true, stdio: "ignore" }).status === 0;
 }
 
-/** Writes a shortcut through PowerShell's WScript.Shell; the values travel base64-encoded, so nothing needs quoting. */
-function createShortcut({ lnk, command, args, icon, description }) {
-  const values = Buffer.from(JSON.stringify({ lnk, command, args: commandLine(args), cwd: root, icon: `${icon},0`, description }), "utf8").toString("base64");
-  const script = [
-    "$ErrorActionPreference = 'Stop'",
-    `$v = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${values}')) | ConvertFrom-Json`,
+// Sets and reads back a shortcut's System.AppUserModel.ID through the shell's property store for it.
+const SHORTCUT_APP_ID_CS = `using System;
+using System.Runtime.InteropServices;
+public static class AgentHubShortcut {
+  [StructLayout(LayoutKind.Sequential, Pack = 4)] struct PROPERTYKEY { public Guid fmtid; public uint pid; }
+  [StructLayout(LayoutKind.Explicit, Size = 24)] struct PROPVARIANT { [FieldOffset(0)] public ushort vt; [FieldOffset(8)] public IntPtr p; }
+  [ComImport, Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  interface IPropertyStore {
+    [PreserveSig] int GetCount(out uint c);
+    [PreserveSig] int GetAt(uint i, out PROPERTYKEY k);
+    [PreserveSig] int GetValue(ref PROPERTYKEY k, out PROPVARIANT v);
+    [PreserveSig] int SetValue(ref PROPERTYKEY k, ref PROPVARIANT v);
+    [PreserveSig] int Commit();
+  }
+  [DllImport("shell32.dll", CharSet = CharSet.Unicode, PreserveSig = false)]
+  static extern void SHGetPropertyStoreFromParsingName(string path, IntPtr bc, int flags, ref Guid iid, [MarshalAs(UnmanagedType.Interface)] out IPropertyStore store);
+  [DllImport("ole32.dll")] static extern int PropVariantClear(ref PROPVARIANT v);
+  static PROPERTYKEY AppIdKey() { return new PROPERTYKEY { fmtid = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"), pid = 5 }; }
+  static IPropertyStore Open(string lnk, int flags) {
+    var iid = new Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99");
+    IPropertyStore store;
+    SHGetPropertyStoreFromParsingName(lnk, IntPtr.Zero, flags, ref iid, out store);
+    return store;
+  }
+  public static string SetAppId(string lnk, string id) {
+    var store = Open(lnk, 2);
+    var key = AppIdKey();
+    var value = new PROPVARIANT { vt = 31, p = Marshal.StringToCoTaskMemUni(id) };
+    try {
+      Marshal.ThrowExceptionForHR(store.SetValue(ref key, ref value));
+      Marshal.ThrowExceptionForHR(store.Commit());
+    } finally {
+      PropVariantClear(ref value);
+      Marshal.ReleaseComObject(store);
+    }
+    store = Open(lnk, 0);
+    try {
+      PROPVARIANT read;
+      Marshal.ThrowExceptionForHR(store.GetValue(ref key, out read));
+      string got = read.vt == 31 ? Marshal.PtrToStringUni(read.p) : null;
+      PropVariantClear(ref read);
+      return got;
+    } finally {
+      Marshal.ReleaseComObject(store);
+    }
+  }
+}`;
+
+/** Runs a PowerShell script (Windows PowerShell, so it's there on every Windows) and returns spawnSync's result. */
+function powershell(lines, timeout) {
+  // No progress records: redirected, Windows PowerShell writes them to stderr, as it does its errors.
+  return spawnSync(sys32("WindowsPowerShell", "v1.0", "powershell.exe"), ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand",
+    Buffer.from(["$ProgressPreference = 'SilentlyContinue'", ...lines].join("\n"), "utf16le").toString("base64")], { encoding: "utf8", windowsHide: true, timeout });
+}
+
+/**
+ * What a PowerShell run said went wrong, from its stderr, when its script couldn't say so itself: redirected, Windows
+ * PowerShell writes CLIXML there, and its first error record is the error's first line as a console shows it (its
+ * newlines encoded as _x000D__x000A_); other output's first line.
+ */
+export function psErrorText(stderr) {
+  const s = String(stderr || "").trim();
+  if (!s.startsWith("#< CLIXML")) return s.split(/\r?\n/)[0] || "";
+  const first = /<S S="Error">([\s\S]*?)<\/S>/.exec(s)?.[1] ?? "";
+  const entities = { lt: "<", gt: ">", quot: '"', apos: "'", amp: "&" };
+  return first.replace(/_x([0-9A-Fa-f]{4})_/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
+    .replace(/&(lt|gt|quot|apos|amp);/g, (_, name) => entities[name]).replace(/\s+/g, " ").trim();
+}
+
+const encoded = (value) => Buffer.from(JSON.stringify(value), "utf8").toString("base64");
+
+/**
+ * A script whose errors come back whole, as one stdout line after `marker`: what Windows PowerShell writes to stderr
+ * is wrapped at a console's width.
+ */
+const reporting = (marker, lines) => ["$ErrorActionPreference = 'Stop'", "try {", ...lines.map((l) => `  ${l}`), `} catch { '${marker}' + ($_.Exception.Message -replace '\\s+', ' '); exit 1 }`];
+const reported = (stdout, marker) => new RegExp(`^${marker}(.*)$`, "m").exec(String(stdout || ""))?.[1]?.trim() || null;
+// spawnSync's timeout is the one thing that kills it.
+const spawnProblem = (r) => (r.error ? (r.signal ? "PowerShell took too long" : r.error.message) : null);
+
+/**
+ * Writes a shortcut through PowerShell's WScript.Shell; the values travel base64-encoded, so nothing needs quoting.
+ * With `appId`, it then gives the shortcut that AppUserModelID (the window's, windowAppId), which only names the
+ * window's taskbar button: if that fails the shortcut still works, and `appIdError` says why. Returns
+ * { ok, out, appId, appIdError }, `appId` being the one the shortcut reads back with, when it's the one given.
+ */
+export function createShortcut({ lnk, command, args, icon, description, appId = null }) {
+  const r = powershell(reporting("shortcut-error:", [
+    `$v = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${encoded({ lnk, command, args: commandLine(args), cwd: root, icon: `${icon},0`, description })}')) | ConvertFrom-Json`,
     "New-Item -ItemType Directory -Force -Path (Split-Path $v.lnk) | Out-Null",
     "$l = (New-Object -ComObject WScript.Shell).CreateShortcut($v.lnk)",
     "$l.TargetPath = $v.command; $l.Arguments = $v.args; $l.WorkingDirectory = $v.cwd; $l.IconLocation = $v.icon; $l.Description = $v.description",
     "$l.Save()",
-  ].join("\n");
-  const r = spawnSync(sys32("WindowsPowerShell", "v1.0", "powershell.exe"), ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand",
-    Buffer.from(script, "utf16le").toString("base64")], { encoding: "utf8", windowsHide: true, timeout: 60_000 });
-  return { ok: r.status === 0 && fs.existsSync(lnk), out: String(r.stderr || r.error?.message || "").trim() };
+  ]), 60_000);
+  const ok = r.status === 0 && fs.existsSync(lnk);
+  const made = { ok, out: ok ? "" : reported(r.stdout, "shortcut-error:") || spawnProblem(r) || psErrorText(r.stderr), appId: null, appIdError: null };
+  return ok && appId ? { ...made, ...stampAppId(lnk, appId) } : made;
+}
+
+/**
+ * Gives a shortcut an AppUserModelID and reads it back, in a PowerShell run of its own: compiling the C# takes it a
+ * few seconds, longer on a busy machine, and the shortcut is made either way. { appId, appIdError }
+ */
+export function stampAppId(lnk, appId, timeout = 180_000) {
+  const r = powershell(reporting("appid-error:", [
+    `$v = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${encoded({ lnk, appId })}')) | ConvertFrom-Json`,
+    `$cs = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${Buffer.from(SHORTCUT_APP_ID_CS, "utf8").toString("base64")}'))`,
+    "Add-Type -TypeDefinition $cs",
+    "'appid:' + [AgentHubShortcut]::SetAppId($v.lnk, $v.appId)",
+  ]), timeout);
+  const stamped = reported(r.stdout, "appid:");
+  if (stamped === appId) return { appId, appIdError: null };
+  return { appId: null, appIdError: reported(r.stdout, "appid-error:") || spawnProblem(r) || psErrorText(r.stderr) || `it reads back as ${stamped || "nothing"}` };
 }
 
 async function waitReady(base, ms) {
@@ -197,7 +323,8 @@ async function waitReady(base, ms) {
 function parseArgs(argv) {
   const has = (f) => argv.includes(f);
   const atSignIn = has("--no-window-at-sign-in") ? false : has("--window-at-sign-in") ? true : undefined;
-  return { uninstall: has("--uninstall"), atSignIn, open: !has("--no-open"), link: !has("--no-link") };
+  const at = argv.indexOf("--edge-profile");
+  return { uninstall: has("--uninstall"), atSignIn, open: !has("--no-open"), link: !has("--no-link"), edgeProfile: at >= 0 ? String(argv[at + 1] ?? "") : null };
 }
 
 async function setup(opts) {
@@ -220,6 +347,8 @@ async function setup(opts) {
   if (ownsSidecar(home)) say(`- Sidecar: ${installSidecar()} (loads into every new Copilot session; running ones pick it up when they restart or reload extensions)`);
   else say(`- Sidecar: left as it is (${sidecarDir()}): every Copilot session loads it, and it reports to the usual hub, not ${home}. Set COPILOT_HOME to give this hub one of its own.`);
   const before = appOf(readLaunch(home));
+  const recordedProfile = readLaunch(home)?.app?.profile ?? null;
+  const recordedAppId = readLaunch(home)?.app?.appId ?? null;
   writeLaunchFor({ autostart: readLaunch(home)?.autostart !== false });
 
   if (process.platform !== "win32") {
@@ -254,20 +383,27 @@ async function setup(opts) {
       : `- Task "${name}" couldn't be made: ${r.out || "schtasks failed"}. Sidecars still start the hub, inside their session.`);
   }
 
+  const edge = findEdge(null);
+  const { profile, matches: idMatches, problem: profileProblem } = chooseProfile({ asked: opts.edgeProfile, recorded: recordedProfile });
+  // A second hub home's window gets the usual one's ID (the port isn't part of it), so only the usual entry carries it.
+  const appId = edge && !suffix && idMatches ? windowAppId({ edge, profile }) : null;
   const lnk = startMenuShortcut(process.env, suffix);
   const { command, args } = launcherCommand({ mode: "open", node, hidden, home: forHome });
   const shortcut = lnk
-    ? createShortcut({ lnk, command, args, icon: path.join(root, "app", "agent-hub.ico"), description: "Open Agent Hub, your Copilot sessions' dashboard" })
+    ? createShortcut({ lnk, command, args, icon: path.join(root, "app", "agent-hub.ico"), description: "Open Agent Hub, your Copilot sessions' dashboard", appId })
     : { ok: false, out: "%APPDATA% isn't set, so there's no Start menu folder to put it in" };
-  say(shortcut.ok ? `- Start menu: Agent Hub (${lnk})` : `- The Start menu entry couldn't be made: ${shortcut.out || "PowerShell failed"}.`);
+  say(shortcut.ok ? `- Start menu: Agent Hub (${lnk})${shortcut.appId ? ": the taskbar shows its window as Agent Hub" : ""}` : `- The Start menu entry couldn't be made: ${shortcut.out || "PowerShell failed"}.`);
+  if (shortcut.ok && shortcut.appIdError) say(`  Its window's taskbar button may read Microsoft Edge: the entry's taskbar ID couldn't be set (${shortcut.appIdError}).`);
 
-  const edge = findEdge(null);
   writeLaunch(home, {
     app: {
       atSignIn,
       tasks: { signin: made.signin ? names.signin : undefined, start: made.start ? names.start : undefined },
       shortcut: shortcut.ok ? lnk : undefined,
       edge: edge ?? undefined,
+      profile,
+      // The taskbar ID the Start menu entry carries, as read back from it: a pin made before it changed lacks it.
+      appId: shortcut.appId ?? undefined,
       hidden,
       root,
       node,
@@ -275,7 +411,12 @@ async function setup(opts) {
     },
   });
   say(`- launch.json: ${path.join(home, "launch.json")} (the window ${atSignIn ? "opens" : "doesn't open"} when you sign in: Settings → Hub changes that)`);
-  if (!edge) say("  Microsoft Edge wasn't found: the window needs it. The dashboard still works in any browser.");
+  if (edge) {
+    if (profileProblem) say(`  ${profileProblem}.`);
+    if (idMatches) say(`  The window opens in your Edge profile "${profile}". To use another one: npm run setup -- --edge-profile "Profile 1" (its folder's name in Edge's User Data).`);
+    // A pin is a copy of the entry from when it was made: one from before the entry had this ID opens a button of its own.
+    if (shortcut.appId && before && shortcut.appId !== recordedAppId) say("  If you pinned Agent Hub to the taskbar before, unpin it and pin it again, so the pin and the window share one button.");
+  } else say("  Microsoft Edge wasn't found: the window needs it. The dashboard still works in any browser.");
 
   const base = `http://127.0.0.1:${hubPort(home, readLaunch(home))}`;
   if (fs.existsSync(path.join(home, "disabled"))) {

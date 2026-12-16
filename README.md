@@ -32,8 +32,10 @@ npm run setup               # the sidecar, the start at sign-in and the Agent Hu
   sign in to Windows and opens its window; **Agent Hub start (*your user name*)** starts the hub when
   a session's sidecar finds it down, or after an update. Either way the hub runs outside every
   Copilot session, so it doesn't stop when one does.
-- **Agent Hub in the Start menu,** which opens the window: Microsoft Edge's app window, with a
-  taskbar button of its own, in your default Edge profile. The window signs itself in.
+- **Agent Hub in the Start menu,** which opens the window: Microsoft Edge's app window, in your
+  Default Edge profile (`npm run setup -- --edge-profile "Profile 1"` picks another). The taskbar
+  shows it as **Agent Hub**, with a button and icon of its own: right-click it and choose **Pin to
+  taskbar** to keep it there. The window signs itself in.
 
 Then it opens the window. To sign in another browser, open the single-use link setup prints in it
 (it works once, within 15 minutes; `npm run url` prints a new one). To keep the window from opening
@@ -840,7 +842,9 @@ the sidecar finds it down.
   the Node path, the absolute path of `hub/server.mjs`, the port, and `COPILOT_HOME` when you set
   one (a hub the tasks start gets only your saved environment). Running either again keeps the port
   unless `AGENT_HUB_PORT` names another. Setup adds an `app` section:
-  its two tasks, what they run, the Start menu entry, Edge, and whether the window opens at sign-in.
+  its two tasks, what they run, the Start menu entry, Edge and the Edge profile the window opens in
+  (Default, or the profile folder `--edge-profile` names; running setup again keeps it), and
+  whether the window opens at sign-in.
   A second hub (another `AGENT_HUB_HOME`) gets tasks and a Start menu entry of its own, and needs a
   port of its own (`AGENT_HUB_PORT`); it leaves the one sidecar every session loads alone, unless
   it has a `COPILOT_HOME` of its own too.
@@ -850,6 +854,15 @@ the sidecar finds it down.
   the window: always from the Start menu, at sign-in unless you turned that off, and never for the
   start task. It notes what it did in `~/.agent-hub/launch.log`. A hub that doesn't come up within
   a few minutes gets a notification that says so, never a window on an error page.
+- **The taskbar:** Windows groups and names a window by its AppUserModelID. Edge gives its app
+  window one made from the address it opened at and its profile (`MSEdge.127.0.0.1_/login` in the
+  Default profile), so setup gives the Start menu entry the same one: the window's button is
+  **Agent Hub**'s, and pinning it pins the entry, which starts the hub before it opens the window.
+  That works for the Edge Windows installs (in Program Files); with another one, the button reads
+  Microsoft Edge. A profile removed in Edge since setup isn't asked for (Edge would make it again,
+  empty): the window opens in the last one used, and its button may read Microsoft Edge. Edge's
+  profile names are case-sensitive and Windows' folders aren't, so setup and the launcher go by
+  the folder's own spelling, and only a folder with Edge's `Preferences` in it counts as one.
 - **The tasks:** **Agent Hub (*your user name*)** runs the launcher 10 seconds after you sign in,
   and **Agent Hub start (*your user name*)** when asked. Both run as you, with your normal rights,
   only while you're signed in, on battery too, with no time limit. Task Scheduler starts them, so
@@ -1492,7 +1505,7 @@ The `response` shape depends on `kind`:
 | Kill switch | `npm run disable` creates `~/.agent-hub/disabled`. Within about 15s, sidecars stop reporting, delivering and auto-starting, and neither Windows sign-in nor the Start menu starts the hub. `npm run enable` turns them back on. |
 | Keep the window from opening at sign-in | Clear **Open the Agent Hub window when I sign in to Windows** in **Settings → Hub**, or `npm run setup -- --no-window-at-sign-in` (`--window-at-sign-in` undoes it). The hub still starts. |
 | Turn off auto-start by sidecars only | `npm run install-extension -- --no-autostart` |
-| Remove the app | `npm run uninstall`: the two tasks, the Start menu entry, the sidecar and `launch.json`, and it stops the hub. Your data in `~/.agent-hub` stays. |
+| Remove the app | `npm run uninstall`: the two tasks, the Start menu entry, the sidecar and `launch.json`, and it stops the hub. Your data in `~/.agent-hub` stays. If you pinned Agent Hub to the taskbar, unpin it there (right-click, **Unpin from taskbar**). |
 | Uninstall the sidecar only | `npm run uninstall-extension`, or `Remove-Item -Recurse -Force "$HOME\.copilot\extensions\agent-hub"`. It keeps `launch.json` while the app uses it. |
 | Remove all hub data | Delete `~/.agent-hub`. This removes the token and sign-in key, `hub.db`, overrides, curator data and logs. |
 
@@ -1655,7 +1668,12 @@ and `hub.db` read-only, to know what not to publish.
   take its own links, and the window is Edge's app window, which needs no install click. If the
   browser a notification opens isn't signed in, open Agent Hub from the Start menu instead.
 - **Pinning is yours to do.** Windows doesn't let a program pin itself: right-click **Agent Hub** in
-  the Start menu and choose **Pin to taskbar**. Each time you open it, a new window opens.
+  the Start menu, or its taskbar button while the window is open, and choose **Pin to taskbar**.
+  The Start menu entry opens a new window each time; the pinned button brings an open one forward.
+  After `--edge-profile` moves the window to another profile, unpin it and pin it again, and the
+  same for a pin from 0.16.0, before the entry had the window's ID: it opens a button of its own.
+- **The title bar is Edge's.** Edge colors a window's title bar from the page only for a site you
+  installed as an app, and Agent Hub's window needs no install, so its title bar keeps Edge's color.
 - **Delivery needs a running session.** A message, task or curator **Refresh** to a session that
   isn't running waits until it runs again with the sidecar, or expires after 24 hours.
 - **Atlas and the curator are just sessions.** Ask Atlas replies come from whatever session you set

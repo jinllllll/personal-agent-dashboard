@@ -566,7 +566,8 @@
     if (t !== "system") return t;
     return window.matchMedia?.("(prefers-color-scheme: dark)").matches ? "dark" : "light";
   }
-  // The theme on the page, and in the Agent Hub window's title bar (its theme-color is the page's background).
+  // The theme on the page, and its theme-color: the page's background, which Edge uses for the title bar only of a site
+  // installed as an app (the Agent Hub window, Edge's plain app window, keeps Edge's own).
   function applyTheme() {
     const t = effectiveTheme();
     document.documentElement.dataset.theme = t;

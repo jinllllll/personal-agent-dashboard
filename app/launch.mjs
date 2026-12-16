@@ -7,8 +7,9 @@
 //                                      (Settings → Hub, or `npm run setup -- --no-window-at-sign-in`).
 //   node app/launch.mjs open [#/page]  the same from the Start menu, then opens the window.
 // `--home <folder>` names a hub home other than the usual ~/.agent-hub (setup passes it for a second hub or a test).
-// The window is Microsoft Edge's app window (msedge --app) in your default Edge profile, so it shares that profile's
-// sign-in. It opens only once the hub answers, at a single-use sign-in link that signs it in if it isn't already.
+// The window is Microsoft Edge's app window (msedge --app) in the Edge profile setup recorded (Default unless you
+// picked another), so it shares that profile's sign-in, and the taskbar shows it as Agent Hub (windowAppId). It
+// opens only once the hub answers, at a single-use sign-in link that signs it in if it isn't already.
 // The kill switch (~/.agent-hub/disabled) stops all three from starting the hub: at sign-in nothing opens.
 import { spawn } from "node:child_process";
 import fs from "node:fs";
@@ -26,6 +27,12 @@ export const LOCK_STALE_MS = 10_000;
 export const READY_MS = { start: 90_000, signin: 180_000, open: 60_000 };
 // The window's sign-in link is used at once, so it's short-lived.
 export const WINDOW_CODE_MS = 2 * 60_000;
+// Where the window opens. Its identity on the taskbar comes from this path (windowAppId).
+export const WINDOW_PATH = "/login";
+// An Edge profile's folder name under User Data: "Default", "Profile 1" and so on.
+export const EDGE_PROFILE_RE = /^[A-Za-z0-9][A-Za-z0-9 _-]{0,39}$/;
+// Windows' limit on an AppUserModelID, as Chromium counts it.
+const APP_ID_MAX = 64;
 const LOG_MAX_BYTES = 256 * 1024;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -177,13 +184,73 @@ export function findEdge(launch, env = process.env, exists = fs.existsSync) {
 
 /** The address the window opens: a single-use sign-in link, which goes on to `route` (a signed-in window just goes). */
 export function windowUrl(base, code, route = null) {
-  return `${base}/login?code=${encodeURIComponent(code)}${route && ROUTE_RE.test(route) ? `&next=${encodeURIComponent(route)}` : ""}`;
+  return `${base}${WINDOW_PATH}?code=${encodeURIComponent(code)}${route && ROUTE_RE.test(route) ? `&next=${encodeURIComponent(route)}` : ""}`;
 }
 
-/** Opens Edge's app window on the dashboard. */
-export function openWindow({ home, base, route = null, edge, spawnFn = spawn }) {
+/** The Edge profile the window opens in: the one setup recorded, else Default. */
+export function edgeProfile(launch) {
+  const profile = launch?.app?.profile;
+  return typeof profile === "string" && EDGE_PROFILE_RE.test(profile) ? profile : "Default";
+}
+
+/** Edge's User Data folder, where its profiles are; null without %LOCALAPPDATA%. */
+export function edgeUserData(env = process.env) {
+  return env.LOCALAPPDATA ? path.join(env.LOCALAPPDATA, "Microsoft", "Edge", "User Data") : null;
+}
+
+/**
+ * Edge profile `name`'s folder as Edge spells it, or null: a profile is a folder in User Data with its Preferences in
+ * it (and not the profile picker's or a guest one). Edge's names are case-sensitive and Windows' folders aren't, so a
+ * name in another case comes back as the folder is spelled: asked for as typed, Edge would add a second profile on
+ * the same folder.
+ */
+export function edgeProfileFolder(userData, name, { readdir = (dir) => fs.readdirSync(dir), exists = fs.existsSync } = {}) {
+  if (!userData || typeof name !== "string" || !EDGE_PROFILE_RE.test(name) || /^(System|Guest) Profile$/i.test(name)) return null;
+  let entries;
+  try {
+    entries = readdir(userData);
+  } catch {
+    return null;
+  }
+  const folder = entries.find((e) => e === name) ?? entries.find((e) => typeof e === "string" && e.toLowerCase() === name.toLowerCase());
+  return folder && EDGE_PROFILE_RE.test(folder) && exists(path.join(userData, folder, "Preferences")) ? folder : null;
+}
+
+/**
+ * Chromium's AppUserModelID from its parts (shell_integration_win.cc): dotted, at most 64 characters, each part longer
+ * than its share cut to its first and last halves, spaces as underscores.
+ */
+export function chromiumAppId(parts) {
+  const share = Math.floor((APP_ID_MAX - (parts.length - 1)) / parts.length);
+  return parts.map((p) => (p.length > share ? p.slice(0, Math.floor(share / 2)) + p.slice(p.length - Math.ceil(share / 2)) : p)).join(".").replace(/ /g, "_");
+}
+
+/**
+ * The AppUserModelID Edge gives the window, which the taskbar groups and names it by: Edge's own ("MSEdge", for the
+ * Edge Windows installs), the app's name (the host and path it opened at, `${host}_${path}`), and for a profile other
+ * than Default its User Data and profile folder names. Setup gives the Start menu entry the same one, so the window's
+ * button is Agent Hub's, with its name and icon, and pinning either pins the entry. Null when Edge is another one (an
+ * install for one user, a preview channel), whose ID this can't tell.
+ */
+export function windowAppId({ edge, profile = "Default", env = process.env }) {
+  const installed = [env["ProgramFiles(x86)"], env.ProgramFiles].filter(Boolean)
+    .map((dir) => path.win32.join(dir, "Microsoft", "Edge", "Application", "msedge.exe").toLowerCase());
+  if (typeof edge !== "string" || !installed.includes(path.win32.resolve(edge).toLowerCase()) || !EDGE_PROFILE_RE.test(profile)) return null;
+  // The launcher's address is always on 127.0.0.1; the port isn't part of it.
+  const parts = ["MSEdge", `127.0.0.1_${WINDOW_PATH}`];
+  if (profile !== "Default") parts.push(`User Data.${profile}`.replace(/[^A-Za-z0-9.]/g, ""));
+  return chromiumAppId(parts);
+}
+
+/**
+ * Opens Edge's app window on the dashboard, in a named profile: without one Edge picks the last one used, and the
+ * window's taskbar identity (windowAppId) would change with it. A profile that isn't there (removed in Edge since)
+ * isn't named, or Edge would make it, empty: the window opens in the last one used instead.
+ */
+export function openWindow({ home, base, route = null, edge, profile = "Default", env = process.env, readdir, exists, spawnFn = spawn }) {
   const url = windowUrl(base, signInCode(home, { ttlMs: WINDOW_CODE_MS }), route);
-  const child = spawnFn(edge, [`--app=${url}`], { detached: true, stdio: "ignore" });
+  const folder = edgeProfileFolder(edgeUserData(env), EDGE_PROFILE_RE.test(profile) ? profile : "Default", { readdir, exists });
+  const child = spawnFn(edge, [...(folder ? [`--profile-directory=${folder}`] : []), `--app=${url}`], { detached: true, stdio: "ignore" });
   child.unref?.();
   return child;
 }
@@ -309,7 +376,7 @@ export async function run(mode, { home = hubHome(), route = null, deps = {} } = 
     await say("Agent Hub is running", "Microsoft Edge wasn't found to open its window: open the dashboard in your browser.", `${base}/`);
     return done({ ready: true, opened: false, why: "Microsoft Edge wasn't found" });
   }
-  d.openWindow({ home, base, route: page, edge });
+  d.openWindow({ home, base, route: page, edge, profile: edgeProfile(launch) });
   log(`opened the window${page ? ` at ${page}` : ""}`);
   return done({ ready: true, opened: true, why: null });
 }
