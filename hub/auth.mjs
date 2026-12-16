@@ -51,17 +51,44 @@ export function safeEqual(a, b) {
   return x.length === y.length && crypto.timingSafeEqual(x, y);
 }
 
-/** The key that signs sign-in links. It stays in the hub's home and is never a credential by itself. */
+/**
+ * The key that signs sign-in links. It stays in the hub's home and is never a credential by itself. Made once, by
+ * whoever needs it first: of two processes making it at the same moment (setup and the window's launcher, say), the
+ * one that creates the file wins, and the other uses its key, so both sign with the same one.
+ */
 export function loadOrCreateSignInKey(home) {
-  fs.mkdirSync(home, { recursive: true });
-  const file = path.join(home, "signin.key");
+  return loadOrCreateSecret(path.join(home, "signin.key"));
+}
+
+/** A secret file of at least 32 characters, read, or made with an exclusive create (see loadOrCreateSignInKey). */
+export function loadOrCreateSecret(file) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const read = () => {
+    try {
+      const text = fs.readFileSync(file, "utf8").trim();
+      return text.length >= 32 ? text : null;
+    } catch {
+      return null;
+    }
+  };
+  const existing = read();
+  if (existing) return existing;
+  const fresh = crypto.randomBytes(32).toString("base64url");
   try {
-    const existing = fs.readFileSync(file, "utf8").trim();
-    if (existing.length >= 32) return existing;
-  } catch {}
-  const key = crypto.randomBytes(32).toString("base64url");
-  fs.writeFileSync(file, `${key}\n`, { mode: 0o600 });
-  return key;
+    fs.writeFileSync(file, `${fresh}\n`, { mode: 0o600, flag: "wx" });
+    return fresh;
+  } catch (err) {
+    if (err?.code !== "EEXIST") throw err;
+  }
+  // Another process made it a moment ago, and may still be writing it.
+  for (let i = 0; i < 40; i++) {
+    const theirs = read();
+    if (theirs) return theirs;
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+  }
+  // A file that stays too short is broken: replace it, as before.
+  fs.writeFileSync(file, `${fresh}\n`, { mode: 0o600 });
+  return fresh;
 }
 
 const sign = (key, text) => crypto.createHmac("sha256", key).update(text).digest("base64url");

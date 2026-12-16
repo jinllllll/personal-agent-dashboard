@@ -11,6 +11,8 @@
   "scripts": {
     "start": "node hub/server.mjs",
     "url": "node hub/server.mjs --print-url",
+    "setup": "node scripts/setup.mjs",
+    "uninstall": "node scripts/setup.mjs --uninstall",
     "install-extension": "node scripts/install-extension.mjs",
     "uninstall-extension": "node scripts/install-extension.mjs --uninstall",
     "disable": "node scripts/kill-switch.mjs on",

@@ -553,7 +553,7 @@
   const drafts = new Map(); // text typed into inputs, kept across re-renders
   const prefillsApplied = new Set(); // Settings choices prefilled from a command-line link, each applied once
   const sent = new Map(); // review item id -> time an answer was posted from this page
-  const cache = { task: new Map(), activity: new Map(), week: new Map(), sessions: new Map(), access: new Map(), jury: new Map() };
+  const cache = { task: new Map(), activity: new Map(), week: new Map(), sessions: new Map(), access: new Map(), jury: new Map(), app: new Map() };
   const overlays = []; // close functions, topmost last
 
   const orchName = () => S?.settings?.orchestrator_name || S?.orchestrator?.name || "Atlas";
@@ -565,6 +565,14 @@
     const t = theme();
     if (t !== "system") return t;
     return window.matchMedia?.("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  }
+  // The theme on the page, and in the Agent Hub window's title bar (its theme-color is the page's background).
+  function applyTheme() {
+    const t = effectiveTheme();
+    document.documentElement.dataset.theme = t;
+    const bar = document.querySelector('meta[name="theme-color"]');
+    const color = t === "dark" ? "#08090b" : "#e6e7eb";
+    if (bar && bar.getAttribute("content") !== color) bar.setAttribute("content", color);
   }
 
   function setState(payload) {
@@ -803,7 +811,7 @@
       }
     }
     deferredSince = 0;
-    document.documentElement.dataset.theme = effectiveTheme();
+    applyTheme();
     if (!S || !conn.auth) {
       lastSig = "";
       app.replaceChildren(bootScreen());
@@ -1195,11 +1203,12 @@
     const logo = h("span", { class: "logo big" }, icon("logo"));
     if (!conn.auth) {
       return h("div", { class: "boot" }, h("div", { class: "boot-card" }, logo, h("h1", {}, "Sign in to Agent Hub"),
-        h("p", {}, "This browser isn't signed in. In the agent-hub folder run ", h("code", {}, "npm run url"), " and open the link it prints: it works once, for 15 minutes.")));
+        h("p", {}, "This browser isn't signed in. Open Agent Hub from the Start menu or the taskbar: its window signs in by itself."),
+        h("p", { class: "muted small" }, "Without the app, run ", h("code", {}, "npm run url"), " in the agent-hub folder and open the link it prints here: it works once, for 15 minutes.")));
     }
     if (conn.online === false) {
       return h("div", { class: "boot" }, h("div", { class: "boot-card" }, logo, h("h1", {}, "Agent Hub is offline"),
-        h("p", {}, "A running Copilot session's Agent Hub sidecar restarts the hub within a minute. You can also run ", h("code", {}, "npm start"), " in the agent-hub folder."),
+        h("p", {}, "It starts again by itself when a Copilot session's sidecar finds it down, or when you open Agent Hub from the Start menu. You can also run ", h("code", {}, "npm start"), " in the agent-hub folder."),
         h("button", { class: "btn primary", onclick: probe }, icon("refresh"), "Try again")));
     }
     return h("div", { class: "boot" }, h("div", { class: "boot-card" }, logo, h("h1", {}, "Connecting to Agent Hub…")));
@@ -2860,12 +2869,21 @@
         h("h2", { class: "panel-title" }, "Hub"),
         h("div", { class: "kvs" },
           row("Version", `${S.hub.version} · pid ${S.hub.pid}`),
-          row("Running since", `${timeLabel(S.hub.startedAt)} (${agoText(S.hub.startedAt)})`),
+          row("Running since", `${timeLabel(S.hub.startedAt)} (${agoText(S.hub.startedAt)})${STARTED_BY[S.hub.startedBy] ? `, ${STARTED_BY[S.hub.startedBy]}` : ""}`),
           row("Live sidecars", h("span", { id: "live-sidecars" }, beat.data ? String(beat.data.liveSidecars) : "…")),
-          row("Auto-start", S.hub.autostart ? "On: a sidecar restarts the hub when it's down" : "Off (run npm run install-extension to turn it on)"),
-          row("Kill switch", S.hub.killSwitch ? "On: sidecars are inert (npm run enable)" : "Off (npm run disable turns it on)"),
+          row("Starts", hubStartLine()),
+          row("App window", appWindowLine()),
+          row("Kill switch", S.hub.killSwitch ? "On: sidecars are inert and nothing starts the hub (npm run enable)" : "Off (npm run disable turns it on)"),
           row("Updates", hubUpdateLine()),
           row("Copilot app data", S.hub.appDb?.ok ? "Readable (read-only)" : `Unavailable${S.hub.appDb?.error ? `: ${cut(S.hub.appDb.error, 80)}` : ""}`)),
+        S.hub.app?.signInTask ? h("label", { class: "check" }, h("input", {
+          type: "checkbox",
+          checked: S.hub.app.atSignIn !== false,
+          onchange: (e) => {
+            const on = e.currentTarget.checked;
+            act(e.currentTarget, () => api("PUT", "/api/app", { atSignIn: on }), on ? "The window opens when you sign in to Windows" : "The window won't open at sign-in: the hub still starts").then(() => cache.app.clear());
+          },
+        }), h("span", {}, "Open the Agent Hub window when I sign in to Windows (the hub starts then either way)")) : null,
         S.hub.update ? h("label", { class: "check" }, h("input", {
           type: "checkbox",
           checked: S.planner?.settings?.auto_update !== false,
@@ -2874,6 +2892,35 @@
             act(e.currentTarget, () => api("PUT", "/api/planner/settings", { auto_update: on }), on ? "The hub updates itself again" : "The hub won't update itself");
           },
         }), h("span", {}, "Update from the team's main once its tests pass here (every 15 minutes in working hours, fast-forward only, then a restart)")) : null));
+  }
+  // How the hub was started (winapp.mjs startedByOf).
+  const STARTED_BY = {
+    signin: "started at Windows sign-in",
+    start: "started by its start task",
+    open: "started from the Start menu",
+    sidecar: "started by a session's sidecar, so it stops when that session does",
+    hand: "started by hand",
+  };
+  // When the hub starts by itself: through the app's tasks (`npm run setup`), or a session's sidecar.
+  function hubStartLine() {
+    const a = S.hub.app;
+    if (a?.signInTask && a?.startTask) return "At Windows sign-in, and when a session's sidecar finds it down: Task Scheduler starts it, outside every Copilot session";
+    if (a?.startTask) return "When a session's sidecar finds it down: Task Scheduler starts it, outside every Copilot session";
+    if (S.hub.autostart) return "When a session's sidecar finds it down, and then it stops with that session (npm run setup starts it at Windows sign-in, outside every session)";
+    return "Only by hand: npm start (npm run setup starts it at Windows sign-in)";
+  }
+  // The Agent Hub window (`npm run setup`): its Start menu entry, and whether it opens at sign-in. What Task Scheduler
+  // has is GET /api/app's to say.
+  function appWindowLine() {
+    const a = S.hub.app;
+    if (!a) return "Not set up: npm run setup adds Agent Hub to the Start menu, as its own window (Windows)";
+    const now = ensure(cache.app, "me", "/api/app", 30_000).data?.app;
+    const gone = now?.setUp ? [now.tasks?.signin, now.tasks?.start].filter((t) => t?.name && !t.exists).map((t) => `“${t.name}”`) : [];
+    if (gone.length) return `Task Scheduler doesn't have ${gone.join(" or ")} any more: run npm run setup again`;
+    if (now?.setUp && now.runsHere === false) return "Its tasks start another folder's Agent Hub, or a Node that isn't there any more: run npm run setup again here";
+    if (now?.setUp && !now.startMenu) return "Its Start menu entry is gone: run npm run setup again";
+    if (!a.signInTask) return "Agent Hub in the Start menu, but setup couldn't make its sign-in task, so nothing opens or starts when you sign in: run npm run setup again";
+    return `Agent Hub in the Start menu${a.atSignIn !== false ? ", and it opens when you sign in to Windows" : ""}`;
   }
   // How the hub's self-update stands: its last update, or the commit whose tests failed.
   function hubUpdateLine() {
@@ -2891,7 +2938,7 @@
     const c = ensure(cache.access, "me", "/api/access", 10_000);
     const a = c.data;
     const head = [h("h2", { class: "panel-title" }, "Access"),
-      h("p", { class: "sub" }, "A browser signs in with a single-use link from ", h("code", {}, "npm run url"), ". The sidecars and Atlas use the agent token in ",
+      h("p", { class: "sub" }, "The Agent Hub window signs in by itself. Another browser signs in with a single-use link from ", h("code", {}, "npm run url"), ". The sidecars and Atlas use the agent token in ",
         h("code", {}, "~/.agent-hub/token"), ": it can report in, deliver messages, write Atlas's drafts and add to your list, but it can't answer, approve, message sessions or change settings.")];
     if (!a) return h("section", { class: "card pad" }, head, h("p", { class: "muted small" }, c.error ? cut(c.error.message, 160) : "Loading…"));
     const others = a.browsers.filter((b) => !b.current).length;
@@ -4920,7 +4967,7 @@
     }
     paintFresh();
   }, 5000);
-  document.documentElement.dataset.theme = effectiveTheme();
+  applyTheme();
   render(true);
   probe().then(() => {
     if (conn.auth && (!stream || stream.readyState === EventSource.CLOSED)) connect();

@@ -12,6 +12,7 @@ import { Store } from "../hub/store.mjs";
 import { toastXml } from "../hub/notify.mjs";
 import { readAppDb } from "../hub/appdb.mjs";
 import { sha256 as hashOf, signInCode } from "../hub/auth.mjs";
+import { homeId } from "../hub/winapp.mjs";
 
 function request(port, { method = "GET", path: p, headers = {}, body } = {}) {
   return new Promise((resolve, reject) => {
@@ -168,6 +169,55 @@ test("sign-in: a link works once, for 15 minutes; each new browser is announced;
     assert.equal(await otherStream.ended, "ended", "and its open stream ends with it");
     assert.equal((await request(port, { path: "/api/state", headers: mine })).status, 200);
   }, { notify: async (n) => notes.push(n) });
+});
+
+test("the Agent Hub window's sign-in: a signed-in browser just goes on to its page, and the link is spent all the same", async () => {
+  const notes = [];
+  await withHub(async ({ hub, home, port, browser }) => {
+    const go = (p, headers = {}) => request(port, { path: p, headers });
+    const code = signInCode(home);
+    const back = await go(`/login?code=${code}&next=${encodeURIComponent("#/review")}`, { Cookie: browser.Cookie });
+    assert.deepEqual([back.status, back.headers.location, back.headers["set-cookie"]], [302, "/#/review", undefined]);
+    assert.equal(hub.store.browsers.size, 1, "no second browser");
+    assert.equal((await go(`/login?code=${code}`)).status, 401, "the link is spent: it can't sign in another browser");
+    assert.equal((await go(`/login?code=${code}`, { Cookie: browser.Cookie })).status, 302, "a spent link still lets a signed-in window through");
+    // A new browser goes on to the page it asked for, and only to a page of the dashboard.
+    const fresh = await go(`/login?code=${signInCode(home)}&next=${encodeURIComponent("#/settings")}`);
+    assert.deepEqual([fresh.status, fresh.headers.location], [302, "/#/settings"]);
+    assert.equal((await go(`/login?code=${signInCode(home)}&next=${encodeURIComponent("https://evil.example/")}`)).headers.location, "/");
+    assert.equal((await go(`/login?code=${signInCode(home)}&next=${encodeURIComponent("#/x\r\nSet-Cookie: a=b")}`)).headers.location, "/");
+    assert.equal(notes.length, 3, "only new browsers are announced");
+    // Wherever the hub says how to sign in, it says to open Agent Hub, with `npm run url` as the way without the app.
+    assert.match((await go("/login?code=nope")).text, /Open Agent Hub from the Start menu or the taskbar[\s\S]*npm run url/);
+    assert.match((await go("/api/state")).json.error, /^Sign in first\. Open Agent Hub from the Start menu/);
+  }, { notify: async (n) => notes.push(n) });
+});
+
+test("the Agent Hub app: what setup made, as Task Scheduler says, and the window at sign-in, which only your browser changes", async () => {
+  const asked = [];
+  await withHub(async ({ home, port, bearer, browser, state }) => {
+    const get = async () => (await request(port, { path: "/api/app", headers: browser })).json.app;
+    const put = (headers, body) => request(port, { method: "PUT", path: "/api/app", headers, body });
+    assert.equal((await request(port, { path: "/healthz" })).json.home, homeId(home), "the hub says which home it serves");
+    assert.deepEqual([(await get()).setUp, (await state()).hub.app], [false, null]);
+    assert.equal((await put(browser, { atSignIn: false })).status, 409, "nothing to change before setup");
+    fs.writeFileSync(path.join(home, "launch.json"), JSON.stringify({
+      node: process.execPath, script: "C:\\x\\hub\\server.mjs",
+      app: { atSignIn: true, tasks: { signin: "Agent Hub (numbat)", start: "Agent Hub start (numbat)" }, shortcut: path.join(home, "Agent Hub.lnk") },
+    }));
+    const app = await get();
+    assert.deepEqual([app.setUp, app.atSignIn, app.tasks.signin, app.tasks.start, app.startMenu],
+      [true, true, { name: "Agent Hub (numbat)", exists: true }, { name: "Agent Hub start (numbat)", exists: false }, false]);
+    assert.deepEqual(asked.sort(), ["Agent Hub (numbat)", "Agent Hub start (numbat)"]);
+    assert.equal((await put(bearer, { atSignIn: false })).status, 403, "not the agent token");
+    assert.equal((await put(browser, { atSignIn: "no" })).status, 400);
+    const off = await put(browser, { atSignIn: false });
+    assert.deepEqual([off.status, off.json.app.atSignIn], [200, false]);
+    const saved = JSON.parse(fs.readFileSync(path.join(home, "launch.json"), "utf8"));
+    assert.deepEqual([saved.app.atSignIn, saved.app.tasks.start, saved.node], [false, "Agent Hub start (numbat)", process.execPath], "only atSignIn changes");
+    assert.deepEqual((await state()).hub.app, { atSignIn: false, startTask: true, signInTask: true, startMenu: true });
+    assert.equal(asked.length, 2, "Task Scheduler is asked at most every 30 seconds");
+  }, { app: { taskExists: async (name) => (asked.push(name), name === "Agent Hub (numbat)") } });
 });
 
 test("rotating the agent token: the new one works at once, the previous one for an hour, and browsers stay signed in", async () => {
@@ -585,6 +635,38 @@ test("Open in Copilot: the hub opens ghapp://sessions/<id> only for a session id
   }, { openLink, log: (...a) => logs.push(a.join(" ")) });
 });
 
+test("Open in Copilot links a session in a workspace by the workspace's id, which the app switches to; a chat or Project by its own", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-appdb-"));
+  // Made-up ids: a Project's coordinated session (like Atlas), its workspace, and the Project itself.
+  const sid = "4d5e6f70-8192-4a3b-9c4d-5e6f708192a3";
+  const ws = "5e6f7081-92a3-4b4c-8d5e-6f708192a3b4";
+  const project = "6f708192-a3b4-4c5d-9e6f-708192a3b4c5";
+  const file = path.join(dir, "data.db");
+  const db = new DatabaseSync(file);
+  db.exec(`
+    CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT, session_type TEXT, updated_at TEXT);
+    CREATE TABLE workspaces (id TEXT PRIMARY KEY, session_id TEXT, project_id TEXT, name TEXT, coordinating_creator_session_id TEXT);
+  `);
+  db.prepare("INSERT INTO sessions VALUES (?, ?, ?, ?)").run(sid, "Numbat curator", "project", new Date().toISOString());
+  db.prepare("INSERT INTO sessions VALUES (?, ?, ?, ?)").run(project, "Bilby Project", "agent", new Date().toISOString());
+  db.prepare("INSERT INTO workspaces VALUES (?, ?, ?, ?, ?)").run(ws, sid, "p1", "Numbat curator", project);
+  db.close();
+  const opened = [];
+  try {
+    await withHub(async ({ port, bearer, browser }) => {
+      await ingest(port, bearer, sid, []);
+      await ingest(port, bearer, project, []);
+      const open = (session_id) => request(port, { method: "POST", path: "/api/open-in-copilot", headers: browser, body: { session_id } });
+      assert.deepEqual([(await open(sid)).json.url, (await open(project)).json.url], [`ghapp://sessions/${ws}`, `ghapp://sessions/${project}`]);
+      // The app's own references can name the workspace: it opens the same session, and reads its result.
+      const named = await open(ws);
+      assert.deepEqual([named.status, named.json.url], [200, `ghapp://sessions/${ws}`]);
+      assert.deepEqual(opened, [ws, project, ws].map((x) => `ghapp://sessions/${x}`));
+    }, { appDbPath: file, openLink: async (url) => opened.push(url) });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
 test("opening a session from any hub page reads its result; Reopen brings it back, past a later prompt", async () => {
   const sid = "2b3c4d5e-6f70-4182-9a3b-4c5d6e7f8091";
   const pause = () => new Promise((r) => setTimeout(r, 5));

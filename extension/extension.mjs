@@ -19,6 +19,9 @@
 //   with backoff. Nothing is ever written to stdout (it carries JSON-RPC).
 // - Kill switch: if ~/.agent-hub/disabled exists the sidecar stays inert and
 //   never starts the hub. Uninstall: delete ~/.copilot/extensions/agent-hub.
+// - Since 0.8, when the Agent Hub app is set up (`npm run setup`), the sidecar
+//   starts the hub through the app's start task: Task Scheduler runs it outside
+//   this session, so the hub doesn't stop when this session does.
 import { joinSession } from "@github/copilot-sdk/extension";
 import { spawn } from "node:child_process";
 import crypto from "node:crypto";
@@ -26,7 +29,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-const VERSION = "0.7.0";
+const VERSION = "0.8.0";
 const TRIGGER_SOURCE = "automation-agent-hub";
 const HOME = process.env.AGENT_HUB_HOME || path.join(os.homedir(), ".agent-hub");
 const FILES = {
@@ -151,6 +154,45 @@ const AUTOSTART_RETRY_MS = 5_000; // after an attempt that started nothing
 // start the hub, and others take over at once when the host's process is gone.
 const AUTOSTART_MIN_UPTIME_MS = 20_000;
 const LOCK_STALE_MS = 10_000;
+// The app's start task (`npm run setup`, see app/launch.mjs and hub/winapp.mjs): its name as setup makes it, and how
+// long after asking Task Scheduler to run it the sidecar starts the hub itself instead, if the hub is still down.
+const TASK_NAME_RE = /^[\w .()-]{1,120}$/;
+const SCHTASKS = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "schtasks.exe");
+const TASK_RETRY_MS = 2 * 60_000;
+let taskRunAt = 0;
+
+/** The app's start task named in launch.json, on Windows; null without one. */
+function startTask(launch) {
+  const name = launch?.app?.tasks?.start;
+  return process.platform === "win32" && typeof name === "string" && TASK_NAME_RE.test(name) ? name : null;
+}
+
+/** Asks Task Scheduler to run the start task now; resolves whether it took it. */
+function runStartTask(name) {
+  return new Promise((resolve) => {
+    let child;
+    try {
+      child = spawn(SCHTASKS, ["/Run", "/TN", name], { windowsHide: true, stdio: "ignore" });
+    } catch {
+      resolve(false);
+      return;
+    }
+    const timer = setTimeout(() => {
+      try {
+        child.kill();
+      } catch {}
+      resolve(false);
+    }, 10_000);
+    child.on("error", () => {
+      clearTimeout(timer);
+      resolve(false);
+    });
+    child.on("exit", (code) => {
+      clearTimeout(timer);
+      resolve(code === 0);
+    });
+  });
+}
 
 const isConnectionError = (err) => {
   const code = err?.cause?.code || err?.code;
@@ -221,9 +263,10 @@ async function releaseLockWhenUp() {
 }
 
 /**
- * Starts the hub (detached) when it is unreachable. launch.json is written by the
- * install script. A lock file keeps concurrent sessions from racing, and the hub
- * itself refuses to start twice because only one process can bind its port.
+ * Starts the hub when it is unreachable. launch.json is written by the install script (and `npm run setup`). With the
+ * app set up, Task Scheduler starts it through the app's start task; otherwise, or when that didn't bring it up, it
+ * starts detached from here. A lock file keeps concurrent sessions from racing (the app's launcher takes it too), and
+ * the hub itself refuses to start twice because only one process can bind its port.
  */
 async function ensureHub(reason) {
   if (autostarting || isDisabled() || Date.now() - lastAutostartAt < AUTOSTART_GAP_MS) return;
@@ -246,6 +289,18 @@ async function ensureHub(reason) {
         await res.body?.cancel?.();
         if (res.ok) return;
       } catch {}
+    }
+    const task = startTask(launch);
+    if (task && Date.now() - taskRunAt >= TASK_RETRY_MS) {
+      // Another starter is at it already.
+      if (lockHeld()) return;
+      taskRunAt = Date.now();
+      if (await runStartTask(task)) {
+        started = true;
+        log(`asked Task Scheduler to start the hub ("${task}") because ${reason}`);
+        return;
+      }
+      log(`Task Scheduler didn't run "${task}": starting the hub from here`);
     }
     lockFd = acquireLock();
     if (lockFd === null) return;

@@ -1,6 +1,6 @@
-// The hub's log: when a sidecar starts the hub, the hub's output goes to hub.log in the hub's home (or
-// hub.autostart.log when hub.log is locked). People paste that log into chats, so it never holds the token, only its
-// fingerprint, and it stays small.
+// The hub's log: when a sidecar or the app's launcher (app/launch.mjs) starts the hub, the hub's output goes to hub.log
+// in the hub's home (or hub.autostart.log when hub.log is locked), each line stamped with its time. People paste that
+// log into chats, so it never holds the token, only its fingerprint, and it stays small.
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -13,13 +13,16 @@ export function tokenFingerprint(token) {
   return crypto.createHash("sha256").update(String(token)).digest("hex").slice(0, 8);
 }
 
+// How the hub was started, for its first line in hub.log (winapp.mjs startedByOf).
+const STARTED = { signin: " (started at Windows sign-in)", start: " (started by its start task)", open: " (started from the Start menu)", sidecar: " (started by a sidecar)" };
+
 /** What the hub prints when it starts. A terminal gets a single-use sign-in link; hub.log only the token's fingerprint. */
-export function startupLines({ version, url, token, signInUrl = null, autostarted = false, toTerminal = false }) {
+export function startupLines({ version, url, token, signInUrl = null, startedBy = null, autostarted = false, toTerminal = false }) {
   return [
-    `Agent Hub ${version} listening on ${url}${autostarted ? " (started by a sidecar)" : ""}`,
+    `Agent Hub ${version} listening on ${url}${STARTED[startedBy ?? (autostarted ? "sidecar" : "")] || ""}`,
     toTerminal && signInUrl
       ? `Open this link to sign this browser in (it works once, for 15 minutes):\n  ${signInUrl}`
-      : `To sign a browser in, run \`npm run url\` in the agent-hub folder (agent token ${tokenFingerprint(token)}).`,
+      : `To sign a browser in, open Agent Hub from the Start menu, or run \`npm run url\` in the agent-hub folder (agent token ${tokenFingerprint(token)}).`,
   ];
 }
 

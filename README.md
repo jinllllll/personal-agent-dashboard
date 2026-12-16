@@ -15,20 +15,32 @@ Atlas included, are ordinary Copilot sessions: see
 
 ## Install
 
-**You need:** Windows, the GitHub Copilot app, Git, and Node.js 22.13 or later (tested on Node 26).
-There's nothing to `npm install`.
+**You need:** Windows, the GitHub Copilot app, Git, Microsoft Edge, and Node.js 22.13 or later
+(tested on Node 26). There's nothing to `npm install`, and nothing needs admin rights.
 
 ```powershell
 git clone https://github.com/jinllllll/personal-agent-dashboard.git
 cd personal-agent-dashboard
-npm run install-extension   # the sidecar loads into every new Copilot session
-npm start                   # the hub; keep this terminal open (a running session also starts it)
+npm run setup               # the sidecar, the start at sign-in and the Agent Hub window; safe to run again
 ```
 
-1. **Sign in:** run `npm run url` and open the link it prints. The link works once, within 15
-   minutes, and that browser stays signed in to `http://127.0.0.1:7788`. New sessions load the
-   sidecar by themselves; running ones do after a restart or an extension reload.
-2. **Choose Atlas:** open a Copilot session in this folder and tell it: *"You're Atlas, my Agent Hub
+`npm run setup` makes Agent Hub an app of its own, and prints what it made:
+
+- **The sidecar,** which loads into every new Copilot session. Running ones load it after a restart
+  or an extension reload.
+- **Two Task Scheduler tasks of your own:** **Agent Hub (*your user name*)** starts the hub when you
+  sign in to Windows and opens its window; **Agent Hub start (*your user name*)** starts the hub when
+  a session's sidecar finds it down, or after an update. Either way the hub runs outside every
+  Copilot session, so it doesn't stop when one does.
+- **Agent Hub in the Start menu,** which opens the window: Microsoft Edge's app window, with a
+  taskbar button of its own, in your default Edge profile. The window signs itself in.
+
+Then it opens the window. To sign in another browser, open the single-use link setup prints in it
+(it works once, within 15 minutes; `npm run url` prints a new one). To keep the window from opening
+when you sign in, clear **Open the Agent Hub window when I sign in to Windows** in
+**Settings → Hub**, or run `npm run setup -- --no-window-at-sign-in`: the hub still starts.
+
+1. **Choose Atlas:** open a Copilot session in this folder and tell it: *"You're Atlas, my Agent Hub
    assistant. Read docs/atlas.md in this folder and follow it."* The same instructions are served
    at `GET /api/atlas/instructions`, and every scheduled job points Atlas at them. In
    **Settings**, pick that session in the **Atlas** card (or as the **Curator**, which Atlas
@@ -38,9 +50,13 @@ npm start                   # the hub; keep this terminal open (a running sessio
    while its session is loaded in the Copilot app: after the app restarts, open Atlas once, or set
    up a wake-up automation that messages it a few minutes before its jobs
    ([Waking Atlas](#waking-atlas)).
-3. **Pause or remove:** `npm run disable` is the kill switch for every sidecar, and
-   `npm run enable` undoes it. `npm run uninstall-extension` removes the sidecar, and deleting
-   `~/.agent-hub` removes the hub's data. See [Stop, disable, uninstall](#stop-disable-uninstall).
+2. **Pause or remove:** `npm run disable` is the kill switch: the sidecars go inert, and nothing
+   starts the hub. `npm run enable` undoes it. `npm run uninstall` removes everything setup made,
+   and deleting `~/.agent-hub` removes the hub's data. See
+   [Stop, disable, uninstall](#stop-disable-uninstall).
+
+**Without the app** (by hand, or off Windows): `npm run install-extension` installs the sidecar,
+`npm start` runs the hub in a terminal you keep open, and `npm run url` prints a sign-in link.
 
 **What it does:** the hub reads the Copilot app's local data (`~/.copilot`) read-only, and the
 sidecar loads into every session to report to the hub on `127.0.0.1`. It messages a session only
@@ -49,15 +65,16 @@ one session you chose, which **Settings → Atlas** turns off. Among those turns
 agents you mark **always on**: Atlas then messages that agent itself, because your mark asked it to
 ([Always-on agents](#always-on-agents)). See [Safety model](#safety-model).
 
-**Windows-only:** desktop notifications (elsewhere, nudges show only in the bell) and Atlas's
-**Check** buttons, which ask Atlas to run PowerShell. The rest is plain Node, but untested on macOS.
+**Windows-only:** the app (its window and the start at sign-in), desktop notifications (elsewhere,
+nudges show only in the bell) and Atlas's **Check** buttons, which ask Atlas to run PowerShell. The
+rest is plain Node, but untested on macOS.
 
 ### What the hub reads, keeps and sends
 
 | | What | Where it goes |
 | --- | --- | --- |
 | **Reads** | The Copilot app's local data, read-only: `~/.copilot/data.db` (sessions, Projects, automations) and each session's `events.jsonl` and `workspace.yaml`. Never account credentials. With an always-on agent's loop check, the file you named and its folder's file times, read-only. | Into `hub.db`, as far as the dashboard needs it; from a loop's file, only each pass's times, outcome word and exit code |
-| **Keeps** | `~/.agent-hub/hub.db`: each session's state with short excerpts of its prompts and replies, your priorities, plans, diaries, reviews and nudges, Atlas's **Your day** block, your settings and your signed-in browsers (hashed). Also `hub.log`, which never holds the token, and the `token` and `signin.key` files. | Your machine only |
+| **Keeps** | `~/.agent-hub/hub.db`: each session's state with short excerpts of its prompts and replies, your priorities, plans, diaries, reviews and nudges, Atlas's **Your day** block, your settings and your signed-in browsers (hashed). Also `hub.log` and the app launcher's `launch.log`, which never hold the token, `launch.json` (how to start the hub), and the `token` and `signin.key` files. | Your machine only |
 | **Sends** | Messages to your sessions: the ones you send (Steer, Queue, New task, an answer, Ask Atlas, plan directions) and Atlas's scheduled jobs. Atlas, in turn, messages an always-on agent that stopped and, once you turn restarts on, a session an app restart cut off. An answer the jury may give, once you let a kind go ahead without a click. Windows notifications. | Into the Copilot app, like a message you type |
 
 The hub itself sends nothing anywhere else. Each turn of a Copilot session goes to the model under
@@ -555,10 +572,11 @@ and the home page carries last week in three lines with its goals: **Keep these 
     [Pages](#pages)).
 - **Quiet:** no daily nudges on weekends, **Mute today**, and nothing between 9 PM and 7 AM. A
   nudge missed while the hub was down comes once when it's back, the same day.
-- **Signing in:** clicking a notification opens the dashboard in your default browser (Atlas's
-  notifications open Atlas in the Copilot app instead). It never carries a credential, so that
-  browser may need a one-time sign-in (`npm run url`). Each new sign-in shows in the bell, and as
-  a notification when notifications are on.
+- **Signing in:** clicking a notification opens the dashboard in your default browser, not the Agent
+  Hub window (Atlas's notifications open Atlas in the Copilot app instead). It never carries a
+  credential, so that browser may need a one-time sign-in (`npm run url`); or open Agent Hub from
+  the Start menu. Each new sign-in shows in the bell, and as a notification when notifications are
+  on.
 
 ## How it works
 
@@ -769,14 +787,14 @@ are loaded but idle.
 Requires Node 22.13 or later (built and tested on Node 26). From your clone:
 
 ```powershell
-npm run install-extension    # copies the sidecar to ~/.copilot/extensions/agent-hub and turns on auto-start
-npm start                    # or let a sidecar start it; in a terminal, prints a sign-in link
+npm run setup                # the sidecar, launch.json, the tasks and the Start menu entry; then opens the window
+npm start                    # or, without the app: the hub in this terminal, which prints a sign-in link
 ```
 
-1. Open the sign-in link once: `npm run url` prints a new one whenever you need it. A link works
-   once, within 15 minutes (`npm run url -- --valid <minutes>` sets up to 1440), and sets a cookie
-   for that browser, which stays signed in until it has been away for 90 days. Each new sign-in
-   shows in the bell.
+1. The Agent Hub window signs itself in. Another browser signs in with a link: `npm run url` prints
+   a new one whenever you need it. A link works once, within 15 minutes
+   (`npm run url -- --valid <minutes>` sets up to 1440), and sets a cookie for that browser, which
+   stays signed in until it has been away for 90 days. Each new sign-in shows in the bell.
 2. New Copilot sessions load the sidecar automatically. Running sessions pick it up when they
    restart or reload extensions.
 3. Choose Atlas and the curator in **Settings**. From the command line, these print a link to
@@ -815,31 +833,52 @@ Environment variables:
 
 ### Auto-start
 
-The hub comes back by itself whenever any Copilot session with the sidecar is running.
+The hub starts by itself when you sign in to Windows, and comes back whenever a Copilot session with
+the sidecar finds it down.
 
-- **Setup:** `npm run install-extension` writes `~/.agent-hub/launch.json` with the Node path, the
-  absolute path of `hub/server.mjs` and the port.
-- **Trigger:** when a sidecar can't reach the hub, it starts `node hub/server.mjs` as a hidden
-  background process. Output goes to `~/.agent-hub/hub.log`, or `hub.autostart.log` if
-  `hub.log` is locked. The log never holds the token or a sign-in link: links only go to a
-  terminal, and the log names the token by an 8-character fingerprint. At start the hub replaces any copy of the
-  token an older hub logged, and it keeps `hub.log` under 1 MB (the rest moves to `hub.log.1`).
+- **Setup:** `npm run setup` (or `npm run install-extension`) writes `~/.agent-hub/launch.json`:
+  the Node path, the absolute path of `hub/server.mjs`, the port, and `COPILOT_HOME` when you set
+  one (a hub the tasks start gets only your saved environment). Running either again keeps the port
+  unless `AGENT_HUB_PORT` names another. Setup adds an `app` section:
+  its two tasks, what they run, the Start menu entry, Edge, and whether the window opens at sign-in.
+  A second hub (another `AGENT_HUB_HOME`) gets tasks and a Start menu entry of its own, and needs a
+  port of its own (`AGENT_HUB_PORT`); it leaves the one sidecar every session loads alone, unless
+  it has a `COPILOT_HOME` of its own too.
+- **The launcher:** the tasks and the Start menu entry run `app/launch.mjs` through
+  `app/hidden.js` (Windows Script Host), so no console window shows. When nothing answers on the
+  hub's port, it starts `node hub/server.mjs` hidden. It waits until the hub is ready, then opens
+  the window: always from the Start menu, at sign-in unless you turned that off, and never for the
+  start task. It notes what it did in `~/.agent-hub/launch.log`. A hub that doesn't come up within
+  a few minutes gets a notification that says so, never a window on an error page.
+- **The tasks:** **Agent Hub (*your user name*)** runs the launcher 10 seconds after you sign in,
+  and **Agent Hub start (*your user name*)** when asked. Both run as you, with your normal rights,
+  only while you're signed in, on battery too, with no time limit. Task Scheduler starts them, so
+  the hub runs outside every Copilot session. Runs may overlap: the lock below keeps it to one hub.
+- **Trigger:** when a sidecar can't reach the hub, it asks Task Scheduler to run the start task
+  (sidecar 0.8). Without the app, or when that didn't bring the hub up, it starts
+  `node hub/server.mjs` itself as a hidden background process.
+- **Log:** the hub's output goes to `~/.agent-hub/hub.log`, or `hub.autostart.log` if `hub.log` is
+  locked, each line with its time. The log never holds the token or a sign-in link: links only go
+  to a terminal, and the log names the token by an 8-character fingerprint. At start the hub
+  replaces any copy of the token an older hub logged, and it keeps `hub.log` under 1 MB (the rest
+  moves to `hub.log.1`).
 - **Who starts it:** only sidecars that have been running for at least 20 seconds start the hub,
   so short-lived helper sessions don't host it.
 - **Single instance:** while the hub starts, a lock file (`~/.agent-hub/autostart.lock`) holds the
-  starting sidecar's pid. Other sidecars treat it as stale after 10s, or as soon as that process
-  exits. The hub also binds its port before it opens its database, so a rare duplicate start exits
-  at once without touching `hub.db`.
+  starter's pid, a sidecar's or the launcher's. Others treat it as stale after 10s, or as soon as
+  that process exits. The hub also binds its port before it opens its database, so a rare
+  duplicate start exits at once without touching `hub.db`.
 - **Throttling:** each sidecar starts the hub at most every 20 seconds, and retries 5 seconds after
   an attempt that started nothing.
 - **Lifetime:** the Copilot runtime runs each extension in its own Windows job, and stopping the
-  extension also stops everything it started. A hub started by a sidecar therefore stops when that
-  session's extensions stop (the session ends, `/clear`, or reloading extensions). Another running
-  session restarts it within a few seconds.
-- **Always-on hub:** run `npm start` in a terminal you keep open. A hub started that way doesn't
-  belong to any session.
-- **Opting out:** autostart never happens while the kill switch is on. To turn it off, run
-  `npm run install-extension -- --no-autostart`. There are no Windows services or scheduled tasks.
+  extension also stops everything it started. That's why the sidecar asks Task Scheduler. A hub a
+  sidecar starts by itself stops when that session's extensions stop (the session ends, `/clear`,
+  reloading extensions, or the app unloading an idle session), and another running session starts
+  it again within a few seconds. **Settings → Hub** says how the running hub was started.
+- **Opting out:** nothing starts the hub while the kill switch is on. To keep the sidecars from
+  starting it, run `npm run install-extension -- --no-autostart`; `npm run uninstall` removes the
+  tasks. Setup makes two scheduled tasks of yours and a Start menu entry, and nothing else: no
+  Windows service, and no Windows or Edge policy.
 
 The dashboard shows a red **Hub offline** banner while it can't reach the hub, and recovers by
 itself.
@@ -854,15 +893,16 @@ The hub keeps itself up to date with the team's main: the upstream of the `main`
   off for one run.
 - **How:** it fetches the team's main. When that has new commits `main` can fast-forward to, it
   runs the tests on them in a separate worktree first. Only when they pass does `main` fast-forward,
-  and then the hub restarts once (it closes, and a sidecar starts the new one within a minute).
+  and then the hub restarts once: it closes, and the app's start task starts the new one at once,
+  outside every session (without the app, a sidecar starts it within a minute).
   When `main` moved some other way after the hub started (a release, or a pull by hand) and has no
   commits the team's main doesn't, the hub restarts once first, so it never runs older code than its
   checkout has.
-- **Only when it can restart:** a sidecar must be able to start it again: the install's
-  `launch.json` names a Node and this checkout's hub that are there, the kill switch is off, and
-  some session's sidecar is live. It asks before it starts and again right before `main` moves;
-  otherwise it waits, and moves nothing; Settings → Hub says why. A hub you started by hand
-  without the extension doesn't update itself.
+- **Only when it can restart:** something must start it again: the install's `launch.json` names a
+  Node and this checkout's hub that are there, the kill switch is off, and Task Scheduler has the
+  app's start task or some session's sidecar is live. It asks before it starts and again right
+  before `main` moves; otherwise it waits, and moves nothing; Settings → Hub says why. A hub you
+  started by hand without the extension or the app doesn't update itself.
 - **Never:** from anything but `main`, by anything but a fast-forward (everything on the team's main
   was approved by its code owner), over uncommitted changes, when `main` has commits of its own, or
   while the release tool holds the lock they share (`.git/agent-hub.lock`).
@@ -1372,10 +1412,13 @@ only `POST /api/planner/priorities`; every other write here needs a signed-in br
 
 | Endpoint | What it does |
 | --- | --- |
-| `GET /login?code=<code>` | Signs this browser in with a link from `npm run url`: each code works once, within its time (15 minutes unless `--valid` says otherwise). `401` for a used, expired or unknown code, and `403` for `?token=`: the agent token can't sign a browser in. |
+| `GET /healthz` | No sign-in needed: `{ ok, version, pid, home }`, with `starting: true` while the hub starts. `home` is a short hash of the hub home's path, so a launcher can tell its own hub from another home's on the same port. |
+| `GET /login?code=<code>[&next=#/<page>]` | Signs this browser in with a single-use link: the Agent Hub window's, or one from `npm run url`. Each code works once, within its time (15 minutes from `npm run url` unless `--valid` says otherwise; 2 minutes for the window's). Then it goes on to `next`, a page of the dashboard such as `#/review`. A browser that's signed in already just goes on, and the code is spent all the same. `401` for a used, expired or unknown code, and `403` for `?token=`: the agent token can't sign a browser in. |
 | `GET /api/access` | Your signed-in browsers (`id`, `name`, `current`, `createdAt`, `lastSeen`) and the agent token's `fingerprint` and `rotatedAt` |
 | `POST /api/access/sign-out-others` | Signs out every browser but this one |
 | `POST /api/access/rotate-token` | Writes a new agent token. Sidecars and Atlas read the file again, and the previous token works for one more hour. `npm run rotate-token` does the same. |
+| `GET /api/app` | What `npm run setup` made, as Task Scheduler says now (asked at most every 30 seconds): `{ app: { windows, setUp, startedBy, atSignIn, tasks: { signin, start }: { name, exists }, startMenu, edge, runsHere } }`. `startedBy` is how this hub was started: `signin`, `start` (its start task), `open` (the Start menu), `sidecar` or `hand`. `runsHere` is false when the tasks start another folder's launcher, or a Node that's gone: run setup again. |
+| `PUT /api/app` `{ atSignIn }` | Your browser only: whether the Agent Hub window opens when you sign in to Windows (the hub starts then either way). `409` before `npm run setup`. |
 
 **State and sessions**
 
@@ -1385,7 +1428,7 @@ only `POST /api/planner/priorities`; every other write here needs a signed-in br
 | `GET /api/sessions` | Every session in view, newest activity first: `{ sessions: [{ id, title, state, live, lastEventAt, run }], liveSidecars }`. `run` marks workflow runs and wake-ups, which Settings' pickers leave out. |
 | `POST /api/sessions/{id}/messages` `{ text, mode: "immediate" \| "enqueue" }` | **Steer now** or **Queue** |
 | `POST /api/sessions/{id}/abort` | **Stop** the current turn (live sessions only) |
-| `POST /api/open-in-copilot` `{ session_id }` | **Open in Copilot**: the hub opens `ghapp://sessions/<id>` with the OS handler for the scheme, and reads that session's result if it's in To review. Returns `{ ok, url, read }`, where `read` is the task id it marked (for Undo), or `null`. `400` unless `session_id` is a UUID, `404` unless the hub knows the session, `502` if the handler couldn't be started. |
+| `POST /api/open-in-copilot` `{ session_id }` | **Open in Copilot**: the hub opens `ghapp://sessions/<id>` with the OS handler for the scheme, and reads that session's result if it's in To review. For a session in a workspace (a repository or folder session, a Project's own sessions such as Atlas among them) `<id>` is the workspace's id, which the app switches to; for a chat or a Project it's the session's own. `session_id` may name the workspace too. Returns `{ ok, url, read }`, where `read` is the task id it marked (for Undo), or `null`. `400` unless `session_id` is a UUID, `404` unless the hub knows the session, `502` if the handler couldn't be started. |
 | `POST /api/messages/{id}/cancel` | Cancel a queued message |
 
 **Agents**
@@ -1445,19 +1488,23 @@ The `response` shape depends on `kind`:
 
 | Goal | Command |
 | --- | --- |
-| Stop the hub | `Ctrl+C`, or stop the process in `~/.agent-hub/hub.json`. With auto-start on, a sidecar restarts it within about a minute. |
-| Kill switch for all sidecars | `npm run disable` creates `~/.agent-hub/disabled`. Within about 15s, sidecars stop reporting, delivering and auto-starting. `npm run enable` turns them back on. |
-| Turn off auto-start only | `npm run install-extension -- --no-autostart` |
-| Uninstall the sidecar | `npm run uninstall-extension` (also removes `launch.json`), or `Remove-Item -Recurse -Force "$HOME\.copilot\extensions\agent-hub"` |
+| Stop the hub | `Ctrl+C`, or stop the process in `~/.agent-hub/hub.json`. A sidecar starts it again within about a minute, and so does opening Agent Hub from the Start menu. |
+| Kill switch | `npm run disable` creates `~/.agent-hub/disabled`. Within about 15s, sidecars stop reporting, delivering and auto-starting, and neither Windows sign-in nor the Start menu starts the hub. `npm run enable` turns them back on. |
+| Keep the window from opening at sign-in | Clear **Open the Agent Hub window when I sign in to Windows** in **Settings → Hub**, or `npm run setup -- --no-window-at-sign-in` (`--window-at-sign-in` undoes it). The hub still starts. |
+| Turn off auto-start by sidecars only | `npm run install-extension -- --no-autostart` |
+| Remove the app | `npm run uninstall`: the two tasks, the Start menu entry, the sidecar and `launch.json`, and it stops the hub. Your data in `~/.agent-hub` stays. |
+| Uninstall the sidecar only | `npm run uninstall-extension`, or `Remove-Item -Recurse -Force "$HOME\.copilot\extensions\agent-hub"`. It keeps `launch.json` while the app uses it. |
 | Remove all hub data | Delete `~/.agent-hub`. This removes the token and sign-in key, `hub.db`, overrides, curator data and logs. |
 
 ## Safety model
 
 - **Local only:** the hub listens on `127.0.0.1`, and every API call needs one of two credentials.
-  - **Your browser:** a sign-in link from `npm run url` works once, within 15 minutes, and sets a
-    random `SameSite=Strict`, `HttpOnly` cookie for that browser (the hub keeps only its hash).
-    Each new sign-in shows in the bell. **Settings → Access** lists the browsers and signs out the
-    others.
+  - **Your browser:** a sign-in link works once, within its time, and sets a random
+    `SameSite=Strict`, `HttpOnly` cookie for that browser (the hub keeps only its hash). The Agent
+    Hub window opens at a fresh 2-minute link each time, which the app's launcher makes with the
+    hub's sign-in key; `npm run url` makes 15-minute ones. A browser that's signed in already only
+    spends the link. Each new sign-in shows in the bell. **Settings → Access** lists the browsers
+    and signs out the others.
   - **The agent token** in `~/.agent-hub/token`, which the sidecars and Atlas send as a bearer
     token. It reads, reports and writes what agents write: their messages, Atlas's drafts and
     checks, and new items on your list. Answers, messages, tasks, reviews, settings, opening a
@@ -1497,16 +1544,19 @@ The `response` shape depends on `kind`:
   and the session id next to it; it doesn't keep them.
 - **Contained auto-start:** auto-start only runs the `server.mjs` recorded at install time (an
   absolute path that must end in `server.mjs`). It respects the kill switch, uses a lock, and is
-  throttled.
+  throttled. The app's tasks run as you with your normal rights, never elevated, and a sidecar can
+  only ask Task Scheduler to run the start task named in `launch.json` (a name setup makes); the
+  window opens only the dashboard on `127.0.0.1`.
 - **Contained app links:** **Open in Copilot** only ever launches `ghapp://sessions/<id>`, which
-  the hub builds itself from a session id it knows. On Windows it runs
+  the hub builds itself from a session id it knows (or, for a session in a workspace, that
+  workspace's id from the app's `data.db`). On Windows it runs
   `rundll32.exe url.dll,FileProtocolHandler <link>` without a shell, like `Start-Process` would.
   A notification opens only the dashboard on `127.0.0.1` or such a link; any other link is dropped.
 
 ## Develop
 
 ```powershell
-npm test        # reducer, model, prompts and scopes, Project cards, Needs you and To review (one count, read rules, answered live), auth (sign-in links, the agent token's scope, rotation, Origin/Host checks), outbox, liveness, flags, answers, review, the hub log, curator API, planner (the day's stages, the hub's fallback plan, the Backlog, D7, closing at night, meetings left out, schema backups, Looks done, the week's shipped PRs, Monday's note, the wrap-up), Atlas, asks and routine runs, PR state, todo steps, always-on agents (marks, when one counts as stopped, its schedule, the loop check, bubbles, wakes and their outcomes), Atlas as session manager (restarts, its line, cleanup), the jury (votes, what you chose from the sidecar or the log, scoring, the report card, the guard, earned autonomy and its heads-up), the release gate and rewrite (the team's main, others' work as one commit), the self-update
+npm test        # reducer, model, prompts and scopes, Project cards, Needs you and To review (one count, read rules, answered live), auth (sign-in links, the agent token's scope, rotation, Origin/Host checks), outbox, liveness, flags, answers, review, the hub log, curator API, planner (the day's stages, the hub's fallback plan, the Backlog, D7, closing at night, meetings left out, schema backups, Looks done, the week's shipped PRs, Monday's note, the wrap-up), Atlas, asks and routine runs, PR state, todo steps, always-on agents (marks, when one counts as stopped, its schedule, the loop check, bubbles, wakes and their outcomes), Atlas as session manager (restarts, its line, cleanup), the jury (votes, what you chose from the sidecar or the log, scoring, the report card, the guard, earned autonomy and its heads-up), the release gate and rewrite (the team's main, others' work as one commit), the self-update, the app (the launcher, its lock and window, setup's tasks, launch.json, the window's sign-in)
 npm run check:ui  # the look and the keyboard, in a headless Edge (skipped without Edge; not part of npm test)
 ```
 
@@ -1538,6 +1588,10 @@ if Edge isn't in its usual place.
 | `hub/appdb.mjs` | Read-only enrichment from the app's `data.db` |
 | `hub/tail.mjs` | Incremental `events.jsonl` reader |
 | `hub/updater.mjs` | The hub's self-update from the team's main |
+| `hub/winapp.mjs` | The Windows app's shared parts: `launch.json` and its `app` section, Task Scheduler calls, how the hub was started |
+| `app/launch.mjs` | The app's launcher, which the Start menu entry and the tasks run: starts the hub, then opens the window |
+| `app/hidden.js`, `app/agent-hub.ico` | Runs the launcher with no console window (Windows Script Host); the Start menu entry's icon (`node tools/make-icon.mjs` makes it from the favicon) |
+| `scripts/setup.mjs` | `npm run setup` and `npm run uninstall` |
 | `hub/public/` | The dashboard: plain HTML, CSS and JavaScript, no build step |
 | `tools/release/` | The release tool, its public-copy gate, and the lock it shares with the self-update |
 | `tools/check-ui.mjs` | `npm run check:ui`: the look and keyboard checks in a headless Edge |
@@ -1593,10 +1647,15 @@ and `hub.db` read-only, to know what not to publish.
 
 ## Known gaps
 
-- **An auto-started hub restarts when its host session's extensions stop.** The dashboard shows
-  **Hub offline** for a few seconds until another session's sidecar starts it again. Nothing is
-  lost: state lives in `hub.db`, and the page reconnects by itself. To avoid this, run `npm start`
-  in a terminal you keep open.
+- **Without the app, an auto-started hub restarts when its host session's extensions stop.** The
+  dashboard shows **Hub offline** for a few seconds until another session's sidecar starts it
+  again. Nothing is lost: state lives in `hub.db`, and the page reconnects by itself. `npm run setup`
+  avoids this: Task Scheduler starts the hub, outside every session.
+- **Notifications open a browser tab, not the Agent Hub window.** Only an installed Edge app can
+  take its own links, and the window is Edge's app window, which needs no install click. If the
+  browser a notification opens isn't signed in, open Agent Hub from the Start menu instead.
+- **Pinning is yours to do.** Windows doesn't let a program pin itself: right-click **Agent Hub** in
+  the Start menu and choose **Pin to taskbar**. Each time you open it, a new window opens.
 - **Delivery needs a running session.** A message, task or curator **Refresh** to a session that
   isn't running waits until it runs again with the sidecar, or expires after 24 hours.
 - **Atlas and the curator are just sessions.** Ask Atlas replies come from whatever session you set

@@ -2,6 +2,8 @@
 
 Thanks for helping. A few rules keep Agent Hub safe to run and to share.
 
+- **Run it.** `npm run setup` installs everything on your machine with no admin rights: the sidecar, the start at
+  Windows sign-in and the Agent Hub window. `npm run uninstall` removes it all again, and leaves your data.
 - **Start from the team's main.** Fetch it, branch from it and open a pull request back to it. Every pull request
   needs the code owner's approval (`.github/CODEOWNERS`), and main never takes a force-push.
 - **Test.** `npm test` must pass (Node 22.13 or later; there's nothing to install), and so must `npm run check:ui`

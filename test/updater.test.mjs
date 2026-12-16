@@ -144,10 +144,12 @@ test("the self-update waits, moving nothing, while no sidecar would start the hu
   const home = path.join(dir, "home");
   fs.mkdirSync(home);
   let restarts = 0;
+  let taskThere = false;
   // Started by hand (npm start), with no launch.json for a sidecar to start it again.
   const hub = await startHub({
     home, copilotHome: home, appDbPath: null, tail: false, port: 0, writeHubInfo: false, notify: null, promptScan: false, log: () => {},
     selfUpdate: { root, restart: () => (restarts += 1), runTests: async () => ({ ok: true, failing: [] }) },
+    app: { taskExists: async (name) => taskThere && name === "Agent Hub start (wombat)" },
   });
   try {
     const before = head();
@@ -173,6 +175,19 @@ test("the self-update waits, moving nothing, while no sidecar would start the hu
     launch({});
     assert.match((await hub.tickUpdate({ force: true })).reason, /no session's sidecar is live/);
     assert.deepEqual([restarts, head()], [0, before]);
+    // The app's start task (npm run setup) starts it again outside every session, with no sidecar live: only once
+    // Task Scheduler has it, only when it runs this checkout's launcher, and never past the kill switch.
+    launch({ app: { tasks: { start: "Agent Hub start (wombat)" } } });
+    assert.match((await hub.tickUpdate({ force: true })).reason, /no session's sidecar is live/);
+    taskThere = true;
+    assert.match((await hub.tickUpdate({ force: true })).reason, /no session's sidecar is live/, "a task setup made for another checkout doesn't count");
+    fs.mkdirSync(path.join(root, "app"), { recursive: true });
+    fs.writeFileSync(path.join(root, "app", "launch.mjs"), "");
+    launch({ app: { tasks: { start: "Agent Hub start (wombat)" }, root, node: process.execPath } });
+    fs.writeFileSync(path.join(home, "disabled"), "");
+    assert.match((await hub.tickUpdate({ force: true })).reason, /the kill switch is on/);
+    fs.rmSync(path.join(home, "disabled"));
+    assert.deepEqual([(await hub.tickUpdate({ force: true })).status, restarts], ["updated", 1]);
   } finally {
     await hub.close();
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 });

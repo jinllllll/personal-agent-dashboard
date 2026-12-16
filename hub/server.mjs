@@ -28,8 +28,11 @@ import { rotateLog, startupLines, tidyLogs } from "./hublog.mjs";
 import { windowsToast } from "./notify.mjs";
 import { createStreams } from "./sse.mjs";
 import { AgentToken, scopeOf, isSidecarTraffic, signInCode, readSignInCode, sha256, SESSION_IDLE_MS } from "./auth.mjs";
+import { ROUTE_RE, appOf, homeId, readLaunch, runTask, startedByOf, taskExists, tasksRunHere, writeLaunch } from "./winapp.mjs";
 
 const PUBLIC_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), "public");
+// The checkout this hub runs from: what the app's tasks must start (winapp.mjs tasksRunHere).
+const CHECKOUT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 // Atlas's standing instructions, served at GET /api/atlas/instructions.
 const ATLAS_INSTRUCTIONS = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "docs", "atlas.md");
 const COOKIE = "agent_hub";
@@ -148,6 +151,9 @@ const SECURITY_HEADERS = {
 const CSP =
   "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; " +
   "frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+// How a browser signs in, wherever the hub says so: the Agent Hub window (`npm run setup` made it) signs itself in,
+// and `npm run url` is the way without it.
+const SIGN_IN_HOW = "Open Agent Hub from the Start menu or the taskbar: its window signs in by itself. Without the app, run `npm run url` in the agent-hub folder and open the link it prints (it works once).";
 const STATIC = {
   "/": ["index.html", "text/html; charset=utf-8"],
   "/index.html": ["index.html", "text/html; charset=utf-8"],
@@ -393,13 +399,15 @@ export async function startHub(options = {}) {
   const appDbPath = options.appDbPath === undefined ? path.join(cpHome, "data.db") : options.appDbPath;
   const requestedPort = options.port ?? Number(process.env.AGENT_HUB_PORT || DEFAULT_PORT);
   const log = options.log ?? ((...args) => console.error(...args));
+  // Which home this hub serves, in /healthz (winapp.mjs homeId).
+  const servesHome = homeId(home);
 
   // Bind the port before touching any state, so a second hub started at the same moment (two sidecars
   // racing to auto-start it) fails here with EADDRINUSE without ever opening hub.db.
   let onRequest = (req, res) => {
     const healthz = String(req.url || "").startsWith("/healthz");
     res.writeHead(healthz ? 200 : 503, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "Retry-After": "1", ...SECURITY_HEADERS });
-    res.end(JSON.stringify(healthz ? { ok: true, starting: true, version: VERSION, pid: process.pid } : { error: "the hub is starting" }));
+    res.end(JSON.stringify(healthz ? { ok: true, starting: true, version: VERSION, pid: process.pid, home: servesHome } : { error: "the hub is starting" }));
   };
   const server = http.createServer((req, res) => onRequest(req, res));
   server.headersTimeout = 20_000;
@@ -484,12 +492,42 @@ export async function startHub(options = {}) {
   const overlay = () => store.getSetting("curator_overlay_v3");
 
   function launchInfo() {
-    try {
-      const launch = JSON.parse(fs.readFileSync(path.join(home, "launch.json"), "utf8"));
-      return { autostart: launch?.autostart !== false, script: launch?.script ?? null };
-    } catch {
-      return { autostart: false, script: null };
+    const launch = readLaunch(home);
+    const a = appOf(launch);
+    return {
+      autostart: !!launch && launch.autostart !== false,
+      script: launch?.script ?? null,
+      // The Agent Hub app (`npm run setup`): whether it's set up here and whether its window opens at sign-in. Whether
+      // its tasks are really there is GET /api/app's to say (it asks Task Scheduler).
+      app: a ? { atSignIn: a.atSignIn, startTask: !!a.tasks.start, signInTask: !!a.tasks.signin, startMenu: !!a.shortcut } : null,
+      // How this hub was started: "signin", "start" (its start task), "open" (the Start menu), "sidecar" or "hand".
+      startedBy: options.startedBy ?? null,
+    };
+  }
+
+  // GET /api/app: what `npm run setup` made here, as Task Scheduler and the Start menu say now (asked at most every
+  // 30 seconds, without blocking the hub).
+  let appCheck = { at: 0, key: null, tasks: null };
+  async function appStatus() {
+    const a = appOf(readLaunch(home));
+    const base = { windows: process.platform === "win32", startedBy: options.startedBy ?? null };
+    if (!a) return { ...base, setUp: false };
+    const key = JSON.stringify(a.tasks);
+    if (Date.now() - appCheck.at > 30_000 || appCheck.key !== key) {
+      const exists = options.app?.taskExists ?? taskExists;
+      const [signin, start] = await Promise.all([a.tasks.signin ? exists(a.tasks.signin) : false, a.tasks.start ? exists(a.tasks.start) : false]);
+      appCheck = { at: Date.now(), key, tasks: { signin, start } };
     }
+    return {
+      ...base,
+      setUp: true,
+      atSignIn: a.atSignIn,
+      tasks: { signin: { name: a.tasks.signin, exists: appCheck.tasks.signin }, start: { name: a.tasks.start, exists: appCheck.tasks.start } },
+      startMenu: !!a.shortcut && fs.existsSync(a.shortcut),
+      edge: !!a.edge && fs.existsSync(a.edge),
+      // False when the tasks run another checkout's launcher, or a Node that isn't there any more: setup again.
+      runsHere: tasksRunHere(a, CHECKOUT),
+    };
   }
 
   // ---------- runtime liveness ----------
@@ -2478,34 +2516,35 @@ export async function startHub(options = {}) {
   }
 
   /**
-   * Signs a browser in with a single-use link from `npm run url`. The agent token never signs a browser in. Each new
-   * sign-in goes to the bell, and to a notification when they're on, so one you didn't make doesn't go unseen.
+   * Signs a browser in with a single-use link: the Agent Hub window's (app/launch.mjs opens it at a fresh one each
+   * time) or one from `npm run url`. The agent token never signs a browser in. A browser that's signed in already just
+   * goes on, and the link is spent all the same, so it can't sign in another one. Each new sign-in goes to the bell,
+   * and to a notification when they're on, so one you didn't make doesn't go unseen. `next` is a page to go on to, such
+   * as "#/review".
    */
   function login(req, res, url) {
-    if (url.searchParams.has("token")) {
-      return plainPage(res, 403, "The agent token can't sign a browser in. Run `npm run url` in the agent-hub folder and open the sign-in link it prints (it works once).");
-    }
+    const next = ROUTE_RE.test(url.searchParams.get("next") || "") ? url.searchParams.get("next") : "";
+    const go = (headers = {}) => {
+      res.writeHead(302, { ...headers, Location: `/${next}`, "Cache-Control": "no-store", ...SECURITY_HEADERS });
+      res.end();
+    };
+    if (url.searchParams.has("token")) return plainPage(res, 403, `The agent token can't sign a browser in. ${SIGN_IN_HOW}`);
     const code = readSignInCode(home, url.searchParams.get("code"));
+    const cookie = parseCookies(req.headers.cookie)[COOKIE];
+    if (cookie && store.browser(sha256(cookie), SESSION_IDLE_MS)) {
+      if (code.ok) store.useSignIn(code.nonce, code.exp);
+      return go();
+    }
     if (!code.ok) {
-      return plainPage(res, 401, code.reason === "expired"
-        ? "This sign-in link has expired: they work for 15 minutes. Run `npm run url` in the agent-hub folder for a new one."
-        : "This isn't a valid sign-in link. Run `npm run url` in the agent-hub folder for a new one.");
+      return plainPage(res, 401, code.reason === "expired" ? `This sign-in link has expired. ${SIGN_IN_HOW}` : `This isn't a valid sign-in link. ${SIGN_IN_HOW}`);
     }
-    if (!store.useSignIn(code.nonce, code.exp)) {
-      return plainPage(res, 401, "This sign-in link was already used: each one works once. Run `npm run url` in the agent-hub folder for a new one.");
-    }
+    if (!store.useSignIn(code.nonce, code.exp)) return plainPage(res, 401, `This sign-in link was already used: each one works once. ${SIGN_IN_HOW}`);
     const secret = crypto.randomBytes(32).toString("base64url");
     const agent = String(req.headers["user-agent"] || "");
     const browser = store.addBrowser(sha256(secret), agent);
     log(`[agent-hub] a browser signed in (browser ${browser.hash.slice(0, 6)})`);
     announceSignIn(agent);
-    res.writeHead(302, {
-      "Set-Cookie": `${COOKIE}=${secret}; HttpOnly; SameSite=Strict; Path=/; Max-Age=31536000`,
-      Location: "/",
-      "Cache-Control": "no-store",
-      ...SECURITY_HEADERS,
-    });
-    res.end();
+    go({ "Set-Cookie": `${COOKIE}=${secret}; HttpOnly; SameSite=Strict; Path=/; Max-Age=31536000` });
   }
 
   /** "Edge on Windows", from a user agent, for the sign-in notice. */
@@ -2533,6 +2572,23 @@ export async function startHub(options = {}) {
 
   function knownSession(id) {
     if (!store.sessions.has(id) && !app.sessions.has(id)) throw new HttpError(404, "unknown session");
+  }
+
+  /**
+   * The Copilot app's link to a session. ghapp://sessions/<id> opens at once for an id the app lists: a session in a
+   * workspace (a repository or folder session, a Project's coordinated ones such as Atlas among them) by its
+   * workspace's id, and a chat or a Project by its own id. Given a workspace session's own id, the app asks whether
+   * to set it up on this device instead, and doesn't switch to it.
+   */
+  function copilotLink(sessionId) {
+    const workspace = app.workspaceOf.get(sessionId)?.workspaceId;
+    return `ghapp://sessions/${workspace && COPILOT_SESSION_RE.test(workspace) ? workspace : sessionId}`;
+  }
+
+  /** The session a workspace holds, for a link that names the workspace; null for any other id. */
+  function sessionOfWorkspace(id) {
+    for (const [sessionId, w] of app.workspaceOf) if (w.workspaceId === id) return sessionId;
+    return null;
   }
 
   function queuePrompt(sessionId, text, mode = "enqueue") {
@@ -3016,7 +3072,7 @@ export async function startHub(options = {}) {
     const who = (i) => (i.agentKey && i.agentKey !== "other" && agents.get(i.agentKey)) || i.title || "An agent";
     const what = (i) => `${NEEDS_WORD[i.type] || "Request"}: ${cut(plain(i.text || ""), 110)}`;
     const one = toSay.length === 1 ? toSay[0] : null;
-    const session = one?.sessionId && COPILOT_SESSION_RE.test(one.sessionId) ? `ghapp://sessions/${one.sessionId}` : null;
+    const session = one?.sessionId && COPILOT_SESSION_RE.test(one.sessionId) ? copilotLink(one.sessionId) : null;
     const dashboard = `${baseUrl()}/${one ? `#/review/${encodeURIComponent(one.id)}` : "#/review"}`;
     const n = {
       key: `needs-you:${now}`,
@@ -3274,7 +3330,7 @@ export async function startHub(options = {}) {
     for (const n of notes) planner.recordNudge(n, true);
     if (!notify || !planner.settings().notifications || planner.dayInfo(planner.today()).muted) return;
     const id = plannerSessionId();
-    const atlas = id && COPILOT_SESSION_RE.test(id) ? `ghapp://sessions/${id}` : null;
+    const atlas = id && COPILOT_SESSION_RE.test(id) ? copilotLink(id) : null;
     const dashboard = `${baseUrl()}/#/`;
     const one = notes.length === 1;
     try {
@@ -3492,13 +3548,13 @@ export async function startHub(options = {}) {
     const url = new URL(req.url || "/", "http://localhost");
     const p = url.pathname;
     if (!allowedHosts.has(String(req.headers.host || "").toLowerCase())) throw new HttpError(421, "unexpected Host header");
-    if (req.method === "GET" && p === "/healthz") return sendJson(res, 200, { ok: true, version: VERSION, pid: process.pid });
+    if (req.method === "GET" && p === "/healthz") return sendJson(res, 200, { ok: true, version: VERSION, pid: process.pid, home: servesHome });
     if (req.method === "GET" && STATIC[p]) return sendStatic(res, ...STATIC[p]);
     if (req.method === "GET" && p === "/login") return login(req, res, url);
     if (!p.startsWith("/api/")) throw new HttpError(404, "not found");
 
     const auth = authenticate(req);
-    if (!auth) throw new HttpError(401, "Sign in first: run `npm run url` in the agent-hub folder and open the link it prints.");
+    if (!auth) throw new HttpError(401, `Sign in first. ${SIGN_IN_HOW}`);
     const scope = scopeOf(req.method, p);
     if (scope === "agent" && auth.kind !== "agent") throw new HttpError(403, "This is for the hub's sidecars and Atlas, with the agent token.");
     if (scope === "you" && auth.kind !== "you") throw new HttpError(403, "Only you can do this, from a signed-in browser. The agent token can't.");
@@ -3547,6 +3603,18 @@ export async function startHub(options = {}) {
       return sendJson(res, 200, { ok: true, fingerprint: agentToken.fingerprint, rotatedAt: agentToken.rotatedAt });
     }
 
+    // The Agent Hub app (`npm run setup`): its tasks and Start menu entry, and whether its window opens at sign-in.
+    if (req.method === "GET" && p === "/api/app") return sendJson(res, 200, { app: await appStatus() });
+    if (req.method === "PUT" && p === "/api/app") {
+      const body = await readJson(req, 1000);
+      if (typeof body.atSignIn !== "boolean") throw new HttpError(400, "atSignIn must be true or false");
+      if (!appOf(readLaunch(home))) throw new HttpError(409, "The Agent Hub app isn't set up here: run `npm run setup` in the agent-hub folder.");
+      writeLaunch(home, { app: { atSignIn: body.atSignIn } });
+      log(`[agent-hub] the Agent Hub window ${body.atSignIn ? "opens" : "doesn't open"} at Windows sign-in from now on`);
+      touchModel();
+      return sendJson(res, 200, { app: await appStatus() });
+    }
+
     // Dashboard state
     if (req.method === "GET" && p === "/api/state") return sendJson(res, 200, current().payload);
     if (req.method === "GET" && p === "/api/stream") return stream(req, res, auth);
@@ -3579,9 +3647,11 @@ export async function startHub(options = {}) {
         throw new HttpError(status, message);
       };
       if (!COPILOT_SESSION_RE.test(id)) refuse(400, "session_id must be a Copilot session id (a UUID)");
+      // The app's own references can name a session by its workspace's id: that's the session it holds.
+      const sessionId = sessionOfWorkspace(id) ?? id;
       // A session on the weekly cleanup list is the app's own, idle for weeks: the hub may not hold it otherwise.
-      if (!store.sessions.has(id) && !app.sessions.has(id) && !cleanupCache?.rows?.some((r) => r.id === id)) refuse(404, "unknown session");
-      const link = `ghapp://sessions/${id}`;
+      if (!store.sessions.has(sessionId) && !app.sessions.has(sessionId) && !cleanupCache?.rows?.some((r) => r.id === sessionId)) refuse(404, "unknown session");
+      const link = copilotLink(sessionId);
       try {
         await openLink(link);
       } catch (err) {
@@ -3590,7 +3660,7 @@ export async function startHub(options = {}) {
         throw new HttpError(502, `Couldn't open the Copilot app (${why}).`);
       }
       log(`[agent-hub] opened ${link} in Copilot`);
-      return sendJson(res, 200, { ok: true, url: link, read: recordOpened(id) });
+      return sendJson(res, 200, { ok: true, url: link, read: recordOpened(sessionId) });
     }
     if (req.method === "POST" && (m = p.match(/^\/api\/messages\/([^/]+)\/cancel$/))) {
       const result = store.cancel(idParam(m[1], MESSAGE_ID_RE));
@@ -4169,22 +4239,31 @@ export async function startHub(options = {}) {
   let updateRunning = false;
   let lastUpdateCheck = 0;
   let lastSkip = null;
-  // A self-update closes the hub so that a sidecar starts the new code, so it only runs when one will: the install's
-  // launch.json starts this checkout's hub, the kill switch is off and some session's sidecar is live. Otherwise it
-  // waits, and nothing moves (main moving without a restart would serve new pages from old server code).
+  // A self-update closes the hub and starts the new one: through the app's start task (`npm run setup`), which Task
+  // Scheduler runs outside every session, or else by leaving it to a session's sidecar. So it only runs when one of
+  // those will: the install's launch.json starts this checkout's hub, the kill switch is off, and the start task is
+  // there or some session's sidecar is live. Otherwise it waits, and nothing moves (main moving without a restart
+  // would serve new pages from old server code).
+  let startTaskSeen = { name: null, ok: false };
+  async function checkStartTask() {
+    const name = appOf(readLaunch(home))?.tasks.start ?? null;
+    startTaskSeen = { name, ok: !!name && (await (options.app?.taskExists ?? taskExists)(name)) };
+    return startTaskSeen;
+  }
   function restartBlock() {
-    let launch = null;
-    try {
-      launch = JSON.parse(fs.readFileSync(path.join(home, "launch.json"), "utf8"));
-    } catch {}
-    if (!launch || launch.autostart === false) return "no sidecar starts the hub again (launch.json is missing, or autostart is off)";
-    // What a sidecar checks before it starts the hub (extension.mjs, ensureHub).
+    const launch = readLaunch(home);
+    if (!launch) return "no sidecar starts the hub again (launch.json is missing, or autostart is off)";
+    // What a sidecar and the app's launcher check before they start the hub (extension.mjs, app/launch.mjs).
     const node = String(launch.node || "");
     const script = String(launch.script || "");
     if (!path.isAbsolute(node) || !path.isAbsolute(script) || !fs.existsSync(node) || !fs.existsSync(script)) return "launch.json doesn't name a Node and a hub that are there";
     const same = (a, b) => (process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b);
     if (!same(path.resolve(script), path.resolve(options.selfUpdate.root, "hub", "server.mjs"))) return "the sidecars start a hub from another folder";
     if (fs.existsSync(path.join(home, "disabled"))) return "the kill switch is on";
+    // The app's start task starts it again, outside every session, when it runs this checkout's launcher.
+    const a = appOf(launch);
+    if (a?.tasks.start && startTaskSeen.ok && startTaskSeen.name === a.tasks.start && tasksRunHere(a, options.selfUpdate.root)) return null;
+    if (launch.autostart === false) return "no sidecar starts the hub again (launch.json is missing, or autostart is off)";
     if (!views().some((v) => v.live)) return "no session's sidecar is live to start it again";
     return null;
   }
@@ -4196,6 +4275,7 @@ export async function startHub(options = {}) {
     if (!force && (!inWatchHours(clock(), s) || Date.now() - lastUpdateCheck < UPDATE_EVERY_MS)) return null;
     lastUpdateCheck = Date.now();
     const state = () => store.getSetting("self_update") || {};
+    await checkStartTask().catch(() => {});
     const waits = cantRestart();
     if ((state().waiting || null) !== waits) store.setSetting("self_update", { ...state(), waiting: waits });
     if (waits) {
@@ -4303,7 +4383,13 @@ async function main() {
     console.log(`http://127.0.0.1:${port}/login?code=${signInCode(home, { ttlMs: minutes * 60_000 })}`);
     return;
   }
-  // Output that isn't a terminal is the log a sidecar opened (hub.log): it never gets the token, and it's kept small.
+  // Every line the hub prints from here on starts with the time: hub.log is what you read when something went wrong.
+  for (const k of ["log", "error", "warn"]) {
+    const write = console[k].bind(console);
+    console[k] = (...args) => write(new Date().toISOString(), ...args);
+  }
+  // Output that isn't a terminal is the log a sidecar or the app's launcher opened (hub.log): it never gets the token,
+  // and it's kept small.
   const toTerminal = !!process.stdout.isTTY;
   if (!toTerminal) {
     try {
@@ -4311,17 +4397,28 @@ async function main() {
     } catch {}
   }
   let hub;
-  // The hub updates itself from the team's main (updater.mjs); once it has, it closes, and a sidecar starts the new
-  // one. AGENT_HUB_NO_SELF_UPDATE turns that off for this run; Settings turns it off for good.
+  const startedBy = startedByOf();
   const shutdown = () => {
     hub.close().finally(() => process.exit(0));
   };
+  // The hub updates itself from the team's main (updater.mjs). Once it has, it closes, and the app's start task
+  // (`npm run setup`) starts the new code outside every Copilot session; without one, a live session's sidecar does.
+  // AGENT_HUB_NO_SELF_UPDATE turns that off for this run; Settings turns it off for good.
+  const restart = async () => {
+    await hub.close().catch(() => {});
+    const task = appOf(readLaunch(home))?.tasks.start;
+    if (task && !fs.existsSync(path.join(home, "disabled"))) {
+      const r = await runTask(task);
+      console.error(r.ok ? `[agent-hub] restarting through the start task "${task}"` : `[agent-hub] the start task "${task}" didn't run (${r.out || "schtasks failed"}): a sidecar starts the hub again`);
+    }
+    process.exit(0);
+  };
   const selfUpdate = process.env.AGENT_HUB_NO_SELF_UPDATE ? null : {
     root: path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."),
-    restart: () => setTimeout(shutdown, 2000),
+    restart: () => setTimeout(() => restart().catch(() => process.exit(0)), 2000),
   };
   try {
-    hub = await startHub({ notify: process.platform === "win32" ? windowsToast : null, selfUpdate });
+    hub = await startHub({ notify: process.platform === "win32" ? windowsToast : null, selfUpdate, startedBy });
   } catch (err) {
     if (err?.code === "EADDRINUSE") {
       console.error(`Port ${process.env.AGENT_HUB_PORT || DEFAULT_PORT} is in use. Is the hub already running? Set AGENT_HUB_PORT to use another port.`);
@@ -4331,7 +4428,7 @@ async function main() {
   }
   const installed = fs.existsSync(path.join(extensionInstallDir(), "extension.mjs"));
   const disabled = fs.existsSync(path.join(home, "disabled"));
-  for (const line of startupLines({ version: VERSION, url: hub.url, token: hub.token, signInUrl: toTerminal ? hub.signInUrl() : null, autostarted: !!process.env.AGENT_HUB_AUTOSTARTED, toTerminal })) console.log(line);
+  for (const line of startupLines({ version: VERSION, url: hub.url, token: hub.token, signInUrl: toTerminal ? hub.signInUrl() : null, startedBy, toTerminal })) console.log(line);
   console.log(
     installed
       ? `Sidecar extension: installed (${extensionInstallDir()})`
