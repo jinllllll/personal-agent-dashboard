@@ -2,7 +2,7 @@ import os from "node:os";
 import path from "node:path";
 import { loadOrCreateSecret } from "./auth.mjs";
 
-export const VERSION = "0.16.0";
+export const VERSION = "0.16.1";
 export const DEFAULT_PORT = 7788;
 
 export function hubHome() {
