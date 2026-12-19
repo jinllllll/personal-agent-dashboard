@@ -63,6 +63,10 @@ function fixtureHomes(dir) {
   db(path.join(copilotHome, "data.db"), "create table sessions (id text, title text)", [SESSION_ID, "Numbat release train"]);
   db(path.join(hubHome, "hub.db"), "create table notes (body text)", ["Ask Bilby about the move"]);
   fs.writeFileSync(path.join(hubHome, "token"), HUB_TOKEN);
+  // The Secretary's feed (0.17): the people in it are real data too.
+  const feed = path.join(copilotHome, "session-state", SESSION_ID, "files", "secretary", "messages.json");
+  fs.mkdirSync(path.dirname(feed), { recursive: true });
+  fs.writeFileSync(feed, JSON.stringify({ items: [{ id: "m1", source: "dm", from: "Ondine Placeholder", text: "Can you send the burrow map?" }] }));
   return { copilotHome, hubHome };
 }
 
@@ -86,10 +90,11 @@ test("the public-copy gate stops a planted token, email, session id and user-pro
       "keys.txt": `${"gh"}${"p_"}${"Z9y8".repeat(9)}\n`,
       "hosts.md": "Mirror: https://git.burrow.example/hub\n",
       "plan.md": "Next: the numbat release train. Ask Bilby.\n",
+      "people.md": "Thanks to Ondine Placeholder for the map.\n",
     });
     for (const want of ["the hub token", "an email address", `a real session id (${SESSION_ID})`, "the start of a real session id (0badc0de)",
       "a user-profile path", "a GitHub token", "the team's host", 'a real title or name ("Numbat release train")',
-      'a new proper name that also appears in your data ("Bilby")']) {
+      'a new proper name that also appears in your data ("Bilby")', 'a real title or name ("Ondine Placeholder")']) {
       assert.ok(hits.includes(want), `${want}: got ${JSON.stringify(hits)}`);
     }
 

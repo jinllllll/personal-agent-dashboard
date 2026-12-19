@@ -23,9 +23,10 @@ const ms = (iso) => Date.parse(iso || "") || 0;
  * @param {object} p
  * @param {object} p.model      buildModel's output
  * @param {object} [p.planner]  the planner's view (Planner#view), or null
+ * @param {object} [p.requests] Today's queue of people's requests (requests.mjs buildQueue), or null
  * @param {number} [p.now]
  */
-export function homeView({ model, planner = null, now = Date.now() }) {
+export function homeView({ model, planner = null, requests = null, now = Date.now() }) {
   const agents = new Map(model.agents.map((a) => [a.key, a]));
   const who = (key) => {
     const a = agents.get(key);
@@ -47,7 +48,7 @@ export function homeView({ model, planner = null, now = Date.now() }) {
     ...workingRows(model, agents, cards, scope, who, now),
     done: doneRows(model, cards, scope, who, model.today),
     overdue: (model.schedule || []).filter((s) => s.overdue),
-    ...noteAndList(planner),
+    ...noteAndList(planner, requests),
   };
 }
 
@@ -168,7 +169,7 @@ function doneRows(model, cards, scope, who, today) {
  * newest day first and each day in its own order, so before the day is planned yesterday's plan leads.
  * The morning note shows the first three; the rest are plain lines you can remove.
  */
-function noteAndList(P) {
+function noteAndList(P, requests = null) {
   if (!P) return { note: null, list: [] };
   // The planner lists leftovers newest day first already; sorting again (stable) keeps each day's order.
   const leftovers = [...(P.carryovers || [])].sort((a, b) => String(b.fromDate || "").localeCompare(String(a.fromDate || "")));
@@ -193,8 +194,10 @@ function noteAndList(P) {
       meetings: (P.plan?.day?.meetings || []).map((m) => ({ start: m.start, end: m.end ?? null, title: m.title })),
       // Atlas told the hub about the day (calendar included), so no meetings means none.
       meetingsKnown: !!P.plan?.day,
-      // What's waiting on you in email and Teams, from Atlas's look at the day: one line each, with its link.
-      asks: (P.plan?.day?.asks || []).map((a) => ({ source: a.source, from: a.from, summary: a.summary, link: a.link ?? null })),
+      // What people wait on you for (0.17): the top of Today's Needs you queue, the Secretary's feed with the asks
+      // Atlas's plan still carries folded in, one line each with its link; the rest is counted.
+      asks: (requests?.open || []).slice(0, TOP).map((r) => ({ id: r.id, source: r.source, from: r.from, where: r.where ?? null, text: r.next || r.text, link: r.link ?? null, priority: r.priority, due: r.due ?? null, owner: r.owner ?? null, at: r.at ?? null, by: r.by })),
+      asksMore: Math.max(0, (requests?.open?.length || 0) - TOP),
       // From the diary job on (half an hour before the wrap-up): read-only.
       diary: P.evening && P.diary?.markdown
         ? { markdown: P.diary.markdown, source: P.diary.source, at: P.diary.editedAt || P.diary.draftedAt || null }

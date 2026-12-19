@@ -917,7 +917,7 @@ test("Refresh queues one normal message to the curator session, only once it is 
     const bad = await request(port, { method: "PUT", path: "/api/settings", headers: browser, body: { item_cutoff_days: 500 } });
     assert.equal(bad.status, 400);
     const set = await request(port, { method: "PUT", path: "/api/settings", headers: browser, body: { curator_session_id: "cur-1", item_cutoff_days: 2 } });
-    assert.deepEqual(set.json, { curator_session_id: "cur-1", planner_session_id: null, orchestrator_session_id: "cur-1", legacy_orchestrator_session_id: null, orchestrator_name: "Atlas", item_cutoff_days: 2 });
+    assert.deepEqual(set.json, { curator_session_id: "cur-1", planner_session_id: null, orchestrator_session_id: "cur-1", legacy_orchestrator_session_id: null, orchestrator_name: "Atlas", item_cutoff_days: 2, requests_feed: null });
 
     const first = await request(port, { method: "POST", path: "/api/curator/refresh", headers: browser, body: {} });
     assert.equal(first.status, 201);
@@ -1632,6 +1632,8 @@ test("Atlas's standing instructions are served to it, and every scheduled job po
   }
   assert.match(triggerText({ kind: "plan", day: "2026-11-24" }), /leave out the meetings the user leaves out \(today\.leave_out_meetings\)/);
   assert.match(triggerText({ kind: "diary", day: "2026-11-24" }), /atlas_sends.*today\.leave_out_meetings/);
+  // 0.17: people's requests come from the Secretary's queue, never Atlas's own look at Teams or email.
+  for (const kind of ["plan", "midday"]) assert.match(triggerText({ kind, day: "2026-11-24" }), /requests \(the Secretary's queue\).*never from Teams or email.*WorkIQ for the calendar only/, kind);
 });
 
 // ---------- the day runs itself (0.8) ----------
@@ -2903,4 +2905,68 @@ test("an answer predicted while you were away isn't scored, also on a sub-agent'
     const row = hub.store.jurySettled(0).find((x) => x.id === `${S}#q-sub`);
     assert.deepEqual([row.outcome.scored, row.outcome.why], [false, "predicted while you were away"]);
   }, { clock: () => clock.now });
+});
+// ---------- people's requests (0.17) ----------
+
+test("Today's Needs you from people: the Secretary's feed reaches the page, the morning note and Atlas, is reread when it changes, and never counts, notifies or logs", async () => {
+  const logs = [];
+  const toasts = [];
+  await withHub(async ({ hub, home, port, bearer, browser, state }) => {
+    // Made-up people and messages only, in a session folder like the Secretary's.
+    const file = path.join(home, "session-state", "00000000-0000-4000-8000-0000000005ec", "files", "secretary", "messages.json");
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const write = (items, extra = {}, when = Date.now()) => {
+      fs.writeFileSync(file, JSON.stringify({ updatedAt: new Date(when).toISOString(), summary: "Made up", items, ...extra }));
+      fs.utimesSync(file, new Date(when), new Date(when));
+    };
+    const msg = (id, over) => ({ id, source: "dm", from: "Robin Sample", text: "Can you look?", at: ts(), link: `https://chat.example.test/m/${id}`, priority: "week", why: "Asked you", status: "open", ...over });
+    write([msg("r1", { text: "PRIVATE-REQUEST-TEXT: review the rollout plan?", priority: "today" }), msg("r2", { source: "group", from: "Juniper Sorrel", where: "Wombat crew", priority: "fyi" }),
+      msg("r3", { source: "mention", from: "Rowan Fixture", status: "answered" }), msg("r1", { text: "the same request, older", at: earlier(90, e("x")).timestamp })]);
+    assert.equal(hub.tickRequests(), true);
+    let s = await state();
+    assert.deepEqual([s.requests.feed.state, s.requests.feed.auto, s.requests.feed.path], ["ok", true, file], "found on its own under session-state");
+    assert.deepEqual(s.requests.counts, { open: 1, waiting: 0, fyi: 1, done: 1 });
+    assert.deepEqual([s.requests.open[0].id, s.requests.open[0].dups], ["r1", 1]);
+    assert.equal(s.requests.coverage.listed, false, "the feed doesn't list its sources yet");
+    assert.deepEqual(s.home.note.asks.map((a) => a.id), ["r1"], "the morning note shows the top of the queue");
+    assert.deepEqual([s.model.counts.needs, s.planner.nudges.unread], [0, 0], "people's requests never count in Needs you, or ring the bell");
+    const ctx = (await request(port, { path: "/api/curator/context", headers: bearer })).json;
+    assert.deepEqual([ctx.requests.feed.state, ctx.requests.counts.open, ctx.requests.open[0].id, ctx.counts.needs_you], ["ok", 1, "r1", 0]);
+
+    // The Secretary's next version: next steps, owners, due dates and what it checked. Read once it changes.
+    write([msg("r1", { status: "delegated", owner: "Rowan Fixture", next: "Rowan replies with the date" }), msg("r4", { priority: "urgent", next: "Approve the wombat budget", due: "2026-12-19" })],
+      { coverage: [{ source: "dm", checkedAt: ts(), ok: true }, { source: "email", checkedAt: null, ok: false }] }, Date.now() + 5000);
+    assert.equal(hub.tickRequests(), true);
+    assert.equal(hub.tickRequests(), false, "an unchanged feed isn't read again");
+    s = await state();
+    assert.deepEqual([s.requests.open.map((r) => [r.id, r.next]), s.requests.waiting.map((r) => [r.id, r.owner])], [[["r4", "Approve the wombat budget"]], [["r1", "Rowan Fixture"]]]);
+    assert.deepEqual(s.requests.coverage.sources.map((c) => [c.source, !!c.checkedAt]), [["dm", true], ["group", false], ["mention", false], ["email", false]]);
+
+    // Only the user chooses the feed, in a signed-in browser; a path that isn't an absolute .json path is refused.
+    const put = (headers, requests_feed) => request(port, { method: "PUT", path: "/api/settings", headers, body: { requests_feed } });
+    assert.equal((await put(bearer, file)).status, 403);
+    assert.equal((await put(browser, "messages.json")).status, 400);
+    const elsewhere = path.join(home, "elsewhere.json");
+    const set = await put(browser, elsewhere);
+    assert.deepEqual([set.status, set.json.requests_feed], [200, elsewhere]);
+    s = await state();
+    assert.deepEqual([s.requests.feed.state, s.requests.feed.auto, s.requests.counts.open], ["missing", false, 0]);
+    assert.equal((await put(browser, null)).status, 200);
+    s = await state();
+    assert.deepEqual([s.requests.feed.state, s.requests.feed.auto, s.requests.counts.open], ["ok", true, 1]);
+
+    assert.ok(logs.some((l) => /requests feed: found/.test(l)), "the log says what state the feed is in");
+    assert.ok(logs.every((l) => !/PRIVATE-REQUEST-TEXT|Robin Sample|wombat budget/i.test(l)), "and never what's in it");
+    assert.equal(toasts.length, 0);
+  }, { log: (...a) => logs.push(a.join(" ")), notify: async (n) => toasts.push(n) });
+});
+
+test("Usage gives Atlas a row of its own: its sessions belong to no agent, and nothing is counted twice", async () => {
+  await withHub(async ({ hub, port, bearer, state }) => {
+    hub.store.setSetting("curator_session_id", "atlas-1");
+    await ingest(port, bearer, "atlas-1", [e("assistant.usage", { apiCallId: "u1", inputTokens: 1000, outputTokens: 200 })], "0.7.0");
+    await ingest(port, bearer, "worker-1", [e("user.message", { content: "Sweep the wombat backlog" }), e("assistant.usage", { apiCallId: "u2", inputTokens: 300, outputTokens: 30 })], "0.7.0");
+    const rows = (await state()).model.usage.agents.map((a) => [a.key, a.total]);
+    assert.deepEqual(rows, [["atlas", 1200], ["other", 330]]);
+  });
 });

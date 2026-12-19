@@ -75,14 +75,14 @@ rest is plain Node, but untested on macOS.
 
 | | What | Where it goes |
 | --- | --- | --- |
-| **Reads** | The Copilot app's local data, read-only: `~/.copilot/data.db` (sessions, Projects, automations) and each session's `events.jsonl` and `workspace.yaml`. Never account credentials. With an always-on agent's loop check, the file you named and its folder's file times, read-only. | Into `hub.db`, as far as the dashboard needs it; from a loop's file, only each pass's times, outcome word and exit code |
+| **Reads** | The Copilot app's local data, read-only: `~/.copilot/data.db` (sessions, Projects, automations) and each session's `events.jsonl` and `workspace.yaml`. Never account credentials. With an always-on agent's loop check, the file you named and its folder's file times, read-only. The Secretary's feed of people's requests (a JSON file another session writes), read-only, when it changes. | Into `hub.db`, as far as the dashboard needs it; from a loop's file, only each pass's times, outcome word and exit code; the Secretary's feed stays in memory and is never logged |
 | **Keeps** | `~/.agent-hub/hub.db`: each session's state with short excerpts of its prompts and replies, your priorities, plans, diaries, reviews and nudges, Atlas's **Your day** block, your settings and your signed-in browsers (hashed). Also `hub.log` and the app launcher's `launch.log`, which never hold the token, `launch.json` (how to start the hub), and the `token` and `signin.key` files. | Your machine only |
 | **Sends** | Messages to your sessions: the ones you send (Steer, Queue, New task, an answer, Ask Atlas, plan directions) and Atlas's scheduled jobs. Atlas, in turn, messages an always-on agent that stopped and, once you turn restarts on, a session an app restart cut off. An answer the jury may give, once you let a kind go ahead without a click. Windows notifications. | Into the Copilot app, like a message you type |
 
 The hub itself sends nothing anywhere else. Each turn of a Copilot session goes to the model under
 your Copilot account, with what the session has read. For Atlas that's the hub's context (your
-sessions, what needs you, your priorities) and, with WorkIQ, your meetings, flagged email and Teams
-mentions.
+sessions, what needs you, your priorities, and people's requests from the Secretary's feed) and,
+with WorkIQ, your meetings.
 
 ### What Atlas costs
 
@@ -111,8 +111,9 @@ scheduled jobs altogether.
   [Needs you and To review](#needs-you-and-to-review)).
 - **The one-page home** (`#/home`, **Home** in the rail) is an extra page that puts the day on
   one page, next to the full dashboard:
-  - Atlas's morning note: your top 3, your meetings, and the email and Teams asks for you, one line
-    each with its link. On Monday it also carries last week's review in three lines (what shipped,
+  - Atlas's morning note: your top 3, your meetings, and the top 3 of Today's
+    [Needs you from people](#needs-you-from-people), one line each with its link, and how many
+    more wait there. On Monday it also carries last week's review in three lines (what shipped,
     what got done, what slipped) and the goals it suggests: **Keep these goals** sets this week's
     focus with one tap, or **Change them first** opens the review.
   - A line for overdue automations, which expands to the list.
@@ -212,7 +213,8 @@ scheduled jobs altogether.
   - Then the runs due in the next 24 hours, later runs, and manual, paused or archived ones. Atlas's
     wake-up says whether its last run woke Atlas. Cadences are in words; one too unusual to say
     reads **Custom schedule**, with its cron in the tooltip and its next run beside it.
-- **Usage** shows tokens per agent per day for the last 7 days.
+- **Usage** shows tokens per agent per day for the last 7 days. Atlas has a row of its own (0.17):
+  its sessions belong to no agent, so they weren't counted before.
 - **Weekly review** (`#/week`, or `#/week/<monday>` for an earlier week; **Week** in the rail) leads
   with **What shipped**: the PRs your agents' sessions opened that were merged this week, and the
   ones opened this week that are still open. Then what has waited on you for over 2 days, done
@@ -492,9 +494,10 @@ and never a gate: the clock moves the day on.
 the curator's session).
 - **The draft:** each weekday at 8:00 (configurable) the hub wakes Atlas, which writes today's
   plan: a one-line summary, 3 to 5 priorities with a why and an owner (you, an agent, or a new
-  agent), and items it suggests pushing to later. It can add a **Your day** block: today's
-  meetings and the asks waiting on you (flagged email, Teams mentions), which it reads through
-  WorkIQ. Meetings whose title contains anything in **Leave out meetings whose title contains**
+  agent), and items it suggests pushing to later. It can add a **Your day** block of today's
+  meetings, which it reads through WorkIQ. People's requests come from the Secretary instead (see
+  [Needs you from people](#needs-you-from-people)), and Atlas reads them from the hub. Meetings
+  whose title contains anything in **Leave out meetings whose title contains**
   (Settings, **Daily planning**; empty by default) stay out of the block, the plan and the diary.
   The block stays in `hub.db` and is never logged. Each job ends with a three-line summary
   in Atlas's chat: what it did, what waits on you, what's next.
@@ -579,6 +582,62 @@ and the home page carries last week in three lines with its goals: **Keep these 
   credential, so that browser may need a one-time sign-in (`npm run url`); or open Agent Hub from
   the Start menu. Each new sign-in shows in the bell, and as a notification when notifications are
   on.
+
+### Needs you from people
+
+Since 0.17, Today has one queue of what people ask of you in Teams and email, under the day's
+stages in the plan card. It replaces Atlas's **Asks for you**. The **Secretary** keeps it: another
+Copilot session that reads your chats and mail and writes what's actionable to a file on this
+machine (`files\secretary\messages.json` in its session folder). The hub only reads that file.
+
+- **Open requests first,** by priority (**Urgent**, **Today**, then this week), then by due date,
+  then the oldest. Each row shows the next action (or the message, when the Secretary hasn't
+  written one), who it's from and where, DM, group chat, mention or email, the owner when it isn't
+  you, the due date, how old it is, and **Open**, which opens the message. Five show; **Show N
+  more** lists the rest.
+- **Folded by default:** **Waiting** (on someone else, or delegated), **FYI** and **Done**, each
+  with its count. A click opens one.
+- **One request each:** the hub drops duplicates by id, then what the Secretary marks as a
+  duplicate (`dupOf`), then rows with the same link. Asks Atlas's plan still carries fold in: one
+  with the same link, or from the same person in much the same words, isn't listed twice, and the
+  rest join the queue marked **from Atlas's plan**.
+- **What it checked:** a muted line under the queue gives each source's last check, for example
+  `Teams DMs 6:30 PM · group chats 6:30 PM · mentions 6:30 PM · email not checked`, with
+  **(stale)** after 3 hours. A feed that doesn't list its sources says only when it was written.
+- **Quiet:** people's requests never notify you, never ring the bell, and never add to a count,
+  a badge or the window's title. **Needs you** everywhere else still means what agents wait on you
+  for.
+- **The morning note** on the home page shows the top three, and how many more wait on Today.
+- **Atlas** reads the same queue from its context (`requests`) instead of looking up Teams or email
+  itself; it still reads your calendar through WorkIQ.
+
+**The feed.** The hub finds the newest `files\secretary\messages.json` under your Copilot sessions'
+folders on its own, in the background, and remembers it. It looks again only when that file is
+gone, has been quiet for 6 hours, or, while it finds none, every half hour. **Settings → Requests**
+shows which file it reads, and takes another path (a `.json` file on this machine).
+It rereads the file within 15 seconds of a change. While the Secretary rewrites it, the last good
+read stands for a minute; after that a missing feed shows as such, and one that can't be read keeps
+its last good read, marked. If the feed it found goes away for good, Today's muted line says so. The
+hub keeps the feed in memory only, and never logs a word of it.
+
+```jsonc
+{
+  "updatedAt": "2026-12-18T18:30:00Z",
+  "summary": "…",
+  "coverage": [{ "source": "dm" | "group" | "mention" | "email", "checkedAt": "…" | null, "ok": true, "note": "…" }],   // optional
+  "items": [{
+    "id": "…",                                // stable across refreshes
+    "source": "dm" | "group" | "mention" | "email",
+    "from": "Robin Sample", "where": "…", "text": "…", "at": "…", "link": "https://…",
+    "priority": "urgent" | "today" | "week" | "fyi",
+    "why": "…",
+    "status": "open" | "waiting" | "delegated" | "done",   // answered and resolved (the first version's) read as done
+    "next": "…", "owner": "…", "due": "2026-12-19" | "2026-12-19T15:00:00Z", "dupOf": "<id>"   // optional
+  }]
+}
+```
+
+Links must be `https`. An item needs an `id` or a `link`; one with neither is skipped.
 
 ## How it works
 
@@ -1015,6 +1074,14 @@ Returns a compact snapshot for an LLM. Fields are snake_case, and timestamps are
     "cant_reasons": ["blocked", "someone_else", "no_time"]
   },
   "counts": { "needs_you": 2, "to_review": 9, "asks_you": 2 },   // the totals every page shows (0.7); asks_you is part of to_review (0.11)
+  "requests": {                             // people's requests, from the Secretary's feed (0.17): take the day's asks from here, not Teams or email
+    "feed": { "state": "ok" | "none" | "missing" | "invalid" | "too_big", "updated_at": "…" | null, "version": 1 | 2 | null },
+    "coverage": { "listed": true, "stale": false, "sources": [{ "source": "dm", "checked_at": "…" | null, "ok": true, "stale": false, "note": "…" | null }] } | null,
+    "counts": { "open": 6, "waiting": 1, "fyi": 3, "done": 2 },   // never part of needs_you
+    "open": [{ "id": "…", "source": "dm" | "group" | "mention" | "email" | "teams", "from": "…", "where": "…", "text": "…", "next": "…" | null, "owner": "…" | null,
+               "due": "…" | null, "priority": "urgent" | "today" | "week", "status": "open", "at": "…", "link": "https://…", "why": "…", "from_your_plan": true }],   // at most 40; from_your_plan: an ask your plan carries that the feed doesn't have
+    "waiting": [ …same shape, status "waiting" or "delegated", at most 15… ]
+  },
   "today": { … },                           // the user's day (0.5): see "Atlas and the day" below
   "due": { … },                             // what to write now
   "week": { … },                            // only while a weekly review is due
@@ -1181,10 +1248,10 @@ write through the endpoints below.
   },
   "user_prompted_at": "…" | null,             // the user's last own message to you (your chat, Ask Atlas, a direction)
   "directions": [{ "id": "<uuid>", "text": "Move the doc to tomorrow", "at": "…", "status": "queued" | "sent" | "delivered" | "waiting" | "applied" | "failed", "revision": 1, "applied_revision": 2 | null }],
-  "day": {                                  // filled by Atlas (WorkIQ: calendar, flagged mail, Teams mentions); kept in hub.db only, never logged
+  "day": {                                  // filled by Atlas (WorkIQ: calendar); kept in hub.db only, never logged
     "summary": "…" | null,
     "meetings": [{ "start": "10:00", "end": "10:30" | null, "title": "Standup" }],
-    "asks": [{ "source": "email" | "teams", "from": "Robin Sample", "summary": "Can you review the rollout plan?", "link": "https://…" | null }],
+    "asks": [{ "source": "email" | "teams", "from": "Robin Sample", "summary": "Can you review the rollout plan?", "link": "https://…" | null }],   // before 0.17; people's requests are in `requests` now
     "notes": "…" | null
   } | null,
   "inputs": {                                 // what to weigh when planning
@@ -1242,7 +1309,7 @@ write through the endpoints below.
   "day": {                                // optional; null clears it. At most 20 meetings and 20 asks
     "summary": "…", "notes": "…",
     "meetings": [{ "start": "10:00", "end": "10:30", "title": "Standup" }],
-    "asks": [{ "source": "email" | "teams", "from": "…", "summary": "one line", "link": "https://…" }]   // link optional, https only
+    "asks": [{ "source": "email" | "teams", "from": "…", "summary": "one line", "link": "https://…" }]   // leave out since 0.17: Today's queue folds them in
   }
 }
 ```
@@ -1399,12 +1466,15 @@ How the hub treats it:
 ### Settings: `GET /api/settings` and `PUT /api/settings`
 
 ```jsonc
-{ "curator_session_id": "…" | null, "planner_session_id": "…" | null, "orchestrator_session_id": "…" | null, "legacy_orchestrator_session_id": "…" | null, "orchestrator_name": "Atlas", "item_cutoff_days": 3 }
+{ "curator_session_id": "…" | null, "planner_session_id": "…" | null, "orchestrator_session_id": "…" | null, "legacy_orchestrator_session_id": "…" | null, "orchestrator_name": "Atlas", "item_cutoff_days": 3, "requests_feed": "C:\\…\\messages.json" | null }
 ```
 
 - **Partial updates:** `PUT` accepts any subset of these fields.
 - **Clearing values:** `null` clears a session id, or resets the name or cutoff to its default.
   With no `planner_session_id`, Atlas is the curator's session.
+- **The Secretary's feed (0.17):** `requests_feed` is the absolute path of a `.json` file, or
+  `null` to find the newest one under session-state (see
+  [Needs you from people](#needs-you-from-people)). Only a signed-in browser can set it.
 - **One Atlas (0.9):** `orchestrator_session_id` reads as Atlas's session. Writing a session id to
   it sets `planner_session_id`; writing `null` forgets the separate orchestrator from before 0.9,
   which `legacy_orchestrator_session_id` shows until then.
@@ -1437,7 +1507,7 @@ only `POST /api/planner/priorities`; every other write here needs a signed-in br
 
 | Endpoint | What it does |
 | --- | --- |
-| `GET /api/state`, `GET /api/stream` (SSE `state` and `tick` events) | The whole page model: `{ hub, settings, orchestrator, curator, model: { agents, tasks, review, scopes, schedule, usage, counts, reconcile }, planner, home, atlas, alwaysOn }`. `alwaysOn` holds the always-on agents ([Always-on agents](#always-on-agents)), and an always-on agent in `model.agents` has `alwaysOn: true`. `counts.needs` and `counts.review` are the Needs you and To review totals every page shows, and `counts.asks` how many of To review ask you something; `review.items` lists them, requests first, then the results that ask you (`ask: { text, by }`), each result with its `line` and the `prs` its session opened (`{ url, repo, number, state }`); type `automation` is a blocked automation, with `next`. `review.routine` folds clean scheduled runs: one entry per agent with its `runs` and `last` run. A working task, its agent and a Project's card carry `todo` (`{ done, total, current }`) when the task keeps a todo list: the only progress the page shows ("3 of 5 steps"). `scopes.today`, `week`, `flagged` and `all` each list `agents` (keys), `tasks` (card ids), their share of the totals (`needs`, `review`) and the requests they leave out (`moreNeeds`). `reconcile` counts the sessions waiting on you and any not shown (`notShown`, always 0). `schedule` entries carry their `latestRun`, whether they're `failing` or `blocked` (`trust` or `permission`), and the `next` step. `planner` is the Today page (priorities, each with `looksDone` or `dropHint` when its links show it, Atlas's plan, carry-overs, diary, week, `monday` on a Monday while last week's review isn't kept, nudges, settings); `home` is the one-page home (`totals`, `needs`, `toReview`, `olderResults`, `working`, `workingEarlier`, `done`, `overdue`, `note` with its `top`, `meetings` and `asks`, and `list`; hub/home.mjs); `atlas` is Atlas's session, whether it runs and can take the schedule, its recent jobs, its `jobs` over the last 5 workdays, today's `curation` and its wake-ups (`wake`: each run `woke`, `pending` or `missed`, with the reason). The stream sends `state` on every change and a `tick` every 15 seconds: `{ now, computedAt, appDb: { ok, at, error, triedAt }, liveSidecars }`. |
+| `GET /api/state`, `GET /api/stream` (SSE `state` and `tick` events) | The whole page model: `{ hub, settings, orchestrator, curator, model: { agents, tasks, review, scopes, schedule, usage, counts, reconcile }, planner, home, requests, atlas, alwaysOn }`. `alwaysOn` holds the always-on agents ([Always-on agents](#always-on-agents)), and an always-on agent in `model.agents` has `alwaysOn: true`. `counts.needs` and `counts.review` are the Needs you and To review totals every page shows, and `counts.asks` how many of To review ask you something; `review.items` lists them, requests first, then the results that ask you (`ask: { text, by }`), each result with its `line` and the `prs` its session opened (`{ url, repo, number, state }`); type `automation` is a blocked automation, with `next`. `review.routine` folds clean scheduled runs: one entry per agent with its `runs` and `last` run. A working task, its agent and a Project's card carry `todo` (`{ done, total, current }`) when the task keeps a todo list: the only progress the page shows ("3 of 5 steps"). `scopes.today`, `week`, `flagged` and `all` each list `agents` (keys), `tasks` (card ids), their share of the totals (`needs`, `review`) and the requests they leave out (`moreNeeds`). `reconcile` counts the sessions waiting on you and any not shown (`notShown`, always 0). `schedule` entries carry their `latestRun`, whether they're `failing` or `blocked` (`trust` or `permission`), and the `next` step. `planner` is the Today page (priorities, each with `looksDone` or `dropHint` when its links show it, Atlas's plan, carry-overs, diary, week, `monday` on a Monday while last week's review isn't kept, nudges, settings); `home` is the one-page home (`totals`, `needs`, `toReview`, `olderResults`, `working`, `workingEarlier`, `done`, `overdue`, `note` with its `top`, `meetings`, `asks` (the top 3 of the requests queue) and `asksMore`, and `list`; hub/home.mjs); `requests` is Today's Needs you from people (0.17, hub/requests.mjs): `feed` (`path`, `auto`, `state`, `looking`, `lost`, `since`, `readAt`, `items`, `version`, `updatedAt`), `coverage`, and `open`, `waiting`, `fyi` and `done` with their `counts`; `model.usage.agents` has Atlas's own row (`key: "atlas"`); `atlas` is Atlas's session, whether it runs and can take the schedule, its recent jobs, its `jobs` over the last 5 workdays, today's `curation` and its wake-ups (`wake`: each run `woke`, `pending` or `missed`, with the reason). The stream sends `state` on every change and a `tick` every 15 seconds: `{ now, computedAt, appDb: { ok, at, error, triedAt }, liveSidecars }`. |
 | `GET /api/sessions` | Every session in view, newest activity first: `{ sessions: [{ id, title, state, live, lastEventAt, run }], liveSidecars }`. `run` marks workflow runs and wake-ups, which Settings' pickers leave out. |
 | `POST /api/sessions/{id}/messages` `{ text, mode: "immediate" \| "enqueue" }` | **Steer now** or **Queue** |
 | `POST /api/sessions/{id}/abort` | **Stop** the current turn (live sessions only) |
@@ -1581,7 +1651,10 @@ agent names cut on cards; that Team's pipeline shows its five columns whole at 1
 them, Needs you first, at 760 and 560 px; that Team keeps always-on agents off the pipeline and its
 filter while the one waiting on you shows its question on its pinned card and still counts in Needs
 you; that Atlas is pinned first, with its line; that the jury's line shows on a waiting question,
-with **Do it** when it's unanimous; and that **Skip to content**, Ask Atlas, a dialog and the
+with **Do it** when it's unanimous; that Today's Needs you from people shows five open requests by
+priority, folds waiting, FYI and done with their counts, adds a muted coverage line and nothing to
+the bell or the title, and that the morning note shows its top three; that Usage gives Atlas a row;
+and that **Skip to content**, Ask Atlas, a dialog and the
 bell keep and return focus. Screenshots go to `tools/check-ui-shots/` (git-ignored). Set `EDGE_PATH`
 if Edge isn't in its usual place.
 
@@ -1592,6 +1665,7 @@ if Edge isn't in its usual place.
 | `hub/sse.mjs` | The open streams to the dashboard: a page that stops reading gets the latest state when it reads again, not every state it missed |
 | `hub/auth.mjs` | Who may call what: route scopes, sign-in links and the agent token |
 | `hub/planner.mjs` | Priorities, leftovers and the Backlog, the day's stages, the hub's fallback plan, Atlas's plan revisions and directions, the diary, the weekly review, nudges and the schedule's timing |
+| `hub/requests.mjs` | People's requests (0.17): reads the Secretary's feed when it changes, drops duplicates, folds in Atlas's plan asks, and builds Today's queue and its coverage line; never logs the feed's text |
 | `hub/notify.mjs` | Windows notifications through PowerShell |
 | `hub/model.mjs` | Pure agent, task, review, schedule and usage builder |
 | `hub/jury.mjs` | Atlas's jury, pure: what it judges, the votes, what you chose, the report card, the guard and when it may act |
@@ -1655,8 +1729,8 @@ remotes are backups of it.
   work too.
 
 Everything that names you, your hosts or your repos lives in `tools/release/private.json`, which
-git ignores; start from `tools/release/private.example.json`. The gate reads your Copilot app data
-and `hub.db` read-only, to know what not to publish.
+git ignores; start from `tools/release/private.example.json`. The gate reads your Copilot app data,
+`hub.db` and the Secretary's feeds of people's requests read-only, to know what not to publish.
 
 ## Known gaps
 
@@ -1674,6 +1748,12 @@ and `hub.db` read-only, to know what not to publish.
   same for a pin from 0.16.0, before the entry had the window's ID: it opens a button of its own.
 - **The title bar is Edge's.** Edge colors a window's title bar from the page only for a site you
   installed as an app, and Agent Hub's window needs no install, so its title bar keeps Edge's color.
+- **People's requests are as fresh as the Secretary's last pass.** The hub doesn't read Teams or
+  Outlook itself: a request you answered shows as open until the Secretary's next pass marks it, and
+  the coverage line says when each source was last checked. A first-version feed doesn't say which
+  sources it checked, or give owners, due dates or next steps; its rows show the message instead.
+- **"Needs you" names two things on Today.** The plan card's queue is people's requests; the
+  rail, the bell, the title and the Team card count what agents wait on you for, as before.
 - **Delivery needs a running session.** A message, task or curator **Refresh** to a session that
   isn't running waits until it runs again with the sidecar, or expires after 24 hours.
 - **Atlas and the curator are just sessions.** Ask Atlas replies come from whatever session you set

@@ -43,7 +43,7 @@ export function compilePatterns(list = []) {
 /**
  * Your real data, read only and kept in memory: every id-like string, the titles and names of sessions, projects,
  * workspaces, automations and priorities, and proper names (capitalized in your data, almost never in lower case).
- * From the Copilot app's session-state and data.db, and the hub's hub.db.
+ * From the Copilot app's session-state and data.db, the hub's hub.db, and the Secretary's feeds of people's requests.
  */
 export function realData({ copilotHome, hubHome }) {
   const ids = new Set();
@@ -63,8 +63,27 @@ export function realData({ copilotHome, hubHome }) {
   };
   const state = path.join(copilotHome, "session-state");
   if (!fs.existsSync(state)) throw new Error(`the gate needs ${state} to check against`);
+  // The Secretary's feeds of people's requests (0.17): the people, chats and words in them are yours too. The ones in
+  // session folders, and the one Settings names (hub.db's requests_feed).
+  const feeds = new Set();
+  const readFeed = (file) => {
+    let json;
+    try {
+      json = JSON.parse(fs.readFileSync(file, "utf8").replace(/^\uFEFF/, ""));
+    } catch {
+      return;
+    }
+    for (const it of Array.isArray(json?.items) ? json.items : []) {
+      if (!it || typeof it !== "object") continue;
+      for (const v of Object.values(it)) if (typeof v === "string") text(v);
+      for (const k of ["from", "where", "owner"]) if (typeof it[k] === "string") title(it[k]);
+    }
+    if (typeof json?.summary === "string") text(json.summary);
+  };
   for (const d of fs.readdirSync(state)) {
     text(d);
+    const feed = path.join(state, d, "files", "secretary", "messages.json");
+    if (fs.existsSync(feed)) feeds.add(feed);
     let yaml;
     try {
       yaml = fs.readFileSync(path.join(state, d, "workspace.yaml"), "utf8");
@@ -91,6 +110,12 @@ export function realData({ copilotHome, hubHome }) {
         const rows = db.prepare(`SELECT * FROM "${table.replaceAll('"', '""')}"`);
         held.push(rows);
         for (const row of rows.iterate()) {
+          if (table === "settings" && row.key === "requests_feed" && typeof row.value === "string") {
+            try {
+              const saved = JSON.parse(row.value);
+              if (typeof saved === "string") feeds.add(saved);
+            } catch {}
+          }
           for (const [col, v] of Object.entries(row)) {
             if (typeof v !== "string") continue;
             text(v);
@@ -111,6 +136,7 @@ export function realData({ copilotHome, hubHome }) {
       held.length = 0;
     }
   }
+  for (const feed of feeds) readFeed(feed);
   const names = new Set([...caps].filter((w) => (lowerCount.get(w.toLowerCase()) || 0) < 3));
   return { ids, prefixes: new Set([...ids].map((id) => id.slice(0, 8))), titles, names };
 }

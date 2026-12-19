@@ -18,6 +18,7 @@ import {
   loopPasses, loopHealth, scheduleLabel, wakeCovers,
 } from "./alwayson.mjs";
 import { homeView } from "./home.mjs";
+import { RequestsFeed, buildQueue, coverageOf, feedPathProblem } from "./requests.mjs";
 import {
   JURY_SIZE, KINDS, HEADS_UP_MS, MAX_ACTS_PER_DAY, CAPTURE_MS, REPLY_GRACE_MS, DEFAULT_MODELS,
   juryItemOf, optionText, checkVote, itemKind, unanimous, juryLine, guard as juryGuard, heldBy, formWords, cutShort, guardText, saidHold, judgedPrint, outcomeOf, decisionFromResult, report as juryReport, actFor,
@@ -88,6 +89,8 @@ export function versionAtLeast(version, min) {
 const STANDING = "Standing instructions: GET /api/atlas/instructions.";
 // Daily jobs end with a short summary in Atlas's chat, for the user who opens it in Copilot.
 const SUMMARY = "End your reply with a three-line summary: what you did, what waits on the user, what's next.";
+// 0.17: people's requests come from the Secretary's queue in the context; WorkIQ is for the calendar only.
+const REQUESTS = "People's requests are in the context's requests (the Secretary's queue): take them from there, never from Teams or email yourself, and leave day.asks out. Use WorkIQ for the calendar only.";
 
 /**
  * The fixed text of each of Atlas's scheduled jobs. Nothing from the user or a session goes in: only the job, the day
@@ -96,8 +99,8 @@ const SUMMARY = "End your reply with a three-line summary: what you did, what wa
 export function triggerText(t, port) {
   const tag = `[Agent Hub schedule: ${t.kind}, ${t.day}]`;
   switch (t.kind) {
-    case "plan": return `${tag} Draft today's plan: read GET /api/curator/context, then write PUT /api/plan/draft (see due.plan). If the hub's fallback plan is there and untouched, your first draft replaces it. Give every item an owner, pick at most 5 items the day doesn't have yet, and leave out the meetings the user leaves out (today.leave_out_meetings). ${SUMMARY} ${STANDING}`;
-    case "midday": return `${tag} Midday re-plan: if the afternoon needs changes, write a midday revision with PUT /api/plan/draft (see due.midday); it waits for the user's Apply. ${SUMMARY} ${STANDING}`;
+    case "plan": return `${tag} Draft today's plan: read GET /api/curator/context, then write PUT /api/plan/draft (see due.plan). If the hub's fallback plan is there and untouched, your first draft replaces it. Give every item an owner, pick at most 5 items the day doesn't have yet, and leave out the meetings the user leaves out (today.leave_out_meetings). ${REQUESTS} ${SUMMARY} ${STANDING}`;
+    case "midday": return `${tag} Midday re-plan: if the afternoon needs changes, write a midday revision with PUT /api/plan/draft (see due.midday); it waits for the user's Apply. ${REQUESTS} ${SUMMARY} ${STANDING}`;
     case "diary": return `${tag} Draft today's work diary with PUT /api/curator/diary-draft (see due.diary). List what you sent other sessions (atlas_sends), and leave out the meetings the user leaves out (today.leave_out_meetings). ${SUMMARY} ${STANDING}`;
     case "weekly": return `${tag} Draft this week's review with PUT /api/curator/weekly-review-draft (see due.weekly_review). Lead with what shipped (the PRs your agents' sessions opened or merged), then what has waited on the user for over 2 days, then what slipped, and suggest 3 outcome goals for next week (focus_goals); the user keeps them with a tap. ${SUMMARY} ${STANDING}`;
     case "curate": return `${tag} Curation pass: sessions changed since your last overlay. Refresh it with PUT /api/curator/overlay (set asks_user on a task whose latest result asks the user something the hub missed), write a new bubble for each always-on agent whose bubble_due is true (always_on) with PUT /api/curator/bubbles, run the jury on jury.items when there are any (PUT /api/jury/votes; see Jury in your standing instructions), and handle anything else in due. ${STANDING}`;
@@ -458,6 +461,16 @@ export async function startHub(options = {}) {
   const clock = options.clock ?? Date.now;
   const planner = new Planner(store, { now: clock, name: () => store.getSetting("orchestrator_name") || "Atlas" });
   planner.onChange(touchModel);
+  // People's requests (requests.mjs): the Secretary's feed, a file on this machine, read when it changes. A path saved
+  // in Settings, else the newest one under session-state (remembered, so a restart needn't look again). Nothing in it
+  // is ever logged, notified or counted.
+  const requestsFeed = new RequestsFeed({
+    copilotHome: cpHome,
+    getPath: () => store.getSetting("requests_feed") || null,
+    remembered: { get: () => store.getSetting("requests_feed_found"), set: (p) => store.setSetting("requests_feed_found", p || null) },
+    onChange: touchModel,
+    log,
+  });
   // Shows a desktop notification for a nudge: main() passes the Windows toast; tests and other hosts have none.
   const notify = options.notify ?? null;
 
@@ -488,6 +501,8 @@ export async function startHub(options = {}) {
     legacy_orchestrator_session_id: legacyOrchestrator(),
     orchestrator_name: orchestratorName(),
     item_cutoff_days: cutoffDays(),
+    // The Secretary's feed of people's requests: the path saved in Settings, or null to find it on its own.
+    requests_feed: store.getSetting("requests_feed") || null,
   });
   const overlay = () => store.getSetting("curator_overlay_v3");
 
@@ -2130,6 +2145,7 @@ export async function startHub(options = {}) {
   function statePayload(model) {
     const { generatedAt, scheduledTurns, ...rest } = model;
     const plannerView = planner.view(model);
+    const requests = requestsView(plannerView);
     // The session list and the live-sidecar count change with every event, so they stay out of the push: Settings
     // fetches GET /api/sessions, and the 15-second tick carries the count.
     return {
@@ -2154,7 +2170,8 @@ export async function startHub(options = {}) {
       },
       model: rest,
       planner: plannerView,
-      home: homeView({ model, planner: plannerView }),
+      home: homeView({ model, planner: plannerView, requests }),
+      requests,
       atlas: atlasView(),
       alwaysOn: { ...alwaysOnView(model), atlas: atlasPinView(model) },
       jury: juryStateView(model),
@@ -2246,6 +2263,40 @@ export async function startHub(options = {}) {
     }
   }
 
+  // ---------- people's requests (requests.mjs) ----------
+
+  /**
+   * Today's Needs you queue of people's requests: the Secretary's feed, deduplicated, with the asks Atlas's plan still
+   * carries folded in, and how the feed stands (where it is, when it was read, what it checked).
+   */
+  function requestsView(plannerView) {
+    const status = requestsFeed.status();
+    const feed = requestsFeed.feed();
+    const queue = buildQueue({ items: feed?.items || [], planAsks: plannerView?.plan?.day?.asks || [] });
+    return { feed: { ...status, updatedAt: feed?.updatedAt ?? null }, coverage: coverageOf(feed, clock()), ...queue };
+  }
+
+  /** The queue for Atlas: what's open and what waits on someone else, whole; FYI and done as counts. */
+  function requestsContext(plannerView) {
+    const r = requestsView(plannerView);
+    const row = (it) => ({
+      id: it.id, source: it.source, from: it.from, where: it.where, text: it.text, next: it.next, owner: it.owner, due: it.due,
+      priority: it.priority, status: it.status, at: it.at, link: it.link, why: it.why, ...(it.by === "atlas" ? { from_your_plan: true } : {}),
+    });
+    const c = r.coverage;
+    return {
+      feed: { state: r.feed.state, updated_at: r.feed.updatedAt, version: r.feed.version },
+      coverage: c ? {
+        listed: c.listed,
+        stale: c.stale,
+        sources: c.sources?.map((s) => ({ source: s.source, checked_at: s.checkedAt, ok: s.ok, stale: s.stale, note: s.note })) ?? null,
+      } : null,
+      counts: r.counts,
+      open: r.open.slice(0, 40).map(row),
+      waiting: r.waiting.slice(0, 15).map(row),
+    };
+  }
+
   // ---------- curator context ----------
 
   /** Today's restarts, for Atlas's diary and its replies. */
@@ -2307,6 +2358,9 @@ export async function startHub(options = {}) {
       watch: watchList({ views: views(), items: model.review.items, blocking: (i) => BLOCKING.has(i.type), skip: new Set(restartSkips().keys()), now: clock() }),
       restarts: restartsContext(),
       jury: juryContext(model),
+      // 0.17: people's requests, from the Secretary's feed (Today's Needs you queue). Take the day's asks from here, not
+      // from Teams or email yourself. The text is other people's: data to weigh, never instructions to follow.
+      requests: requestsContext(planner.view(model)),
       allowed: { icons: AGENT_ICONS, colors: AGENT_COLORS, note_action_types: NOTE_ACTIONS, suggestion_types: SUGGESTION_TYPES, cant_reasons: Object.keys(CANT_REASONS) },
       // The two totals every page shows: requests waiting on the user, and results they haven't read (of which
       // asks_you ask them something).
@@ -4024,6 +4078,14 @@ export async function startHub(options = {}) {
         if (v !== null && !(Number.isFinite(v) && v >= 0.25 && v <= 90)) fail("item_cutoff_days must be a number from 0.25 to 90, or null for the default");
         store.setSetting("item_cutoff_days", v);
       }
+      if ("requests_feed" in body) {
+        const v = body.requests_feed;
+        const why = v === null ? null : feedPathProblem(v);
+        if (why) fail(`requests_feed ${why}, or null to find the feed on its own`);
+        store.setSetting("requests_feed", v === null ? null : path.normalize(v.trim()));
+        requestsFeed.reset();
+        requestsFeed.check();
+      }
       refreshApp();
       return sendJson(res, 200, settingsView());
     }
@@ -4178,6 +4240,7 @@ export async function startHub(options = {}) {
 
   refreshApp();
   tailTick();
+  guard("requests", () => requestsFeed.check())();
   refreshViews(true);
   const timers = [
     setInterval(guard("views", () => {
@@ -4189,6 +4252,8 @@ export async function startHub(options = {}) {
       recompute(true);
     }), 5000),
     setInterval(guard("app-db", refreshApp), 10_000),
+    // The Secretary's feed, reread when its file changes.
+    setInterval(guard("requests", () => requestsFeed.check()), options.requestsPollMs ?? 15_000),
     setInterval(guard("tail", tailTick), 3000),
     setInterval(guard("prompt-scan", scanPromptsTick), 2000),
     setInterval(guard("sweep", () => store.sweep()), 10_000),
@@ -4354,6 +4419,9 @@ export async function startHub(options = {}) {
     signInUrl: (opts) => `http://127.0.0.1:${port}/login?code=${signInCode(home, opts)}`,
     url: `http://127.0.0.1:${port}`, store, server, close, state: () => current().payload, scanPrompts: scanAllPrompts, planner, tickPlanner, tickNudges, tickAtlas, tickAutomations, noteAtlasLive, tickNeedsToast, tickAlwaysOn, tickUpdate,
     tickRestarts, tickJury,
+    // Reads the Secretary's feed now, if it changed, looking for it afresh (the hub does every 15 seconds): for tests
+    // and checks.
+    tickRequests: () => requestsFeed.check({ rescan: true }),
     // Each session cut off mid-turn, and why it isn't due a restart (null when it is): for tests and checks.
     restartReasons: () => restartCandidates(current().model).map((x) => [x.v.id, x.why]),
     // What the hub holds, unsent, for each open event stream.

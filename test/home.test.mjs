@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { buildModel } from "../hub/model.mjs";
 import { emptyAppInfo } from "../hub/appdb.mjs";
 import { homeView } from "../hub/home.mjs";
+import { buildQueue } from "../hub/requests.mjs";
 
 const NOW = Date.parse("2026-06-10T15:00:00Z");
 const DAY = 24 * 60;
@@ -26,8 +27,8 @@ function projectApp(coord, ...subs) {
   for (const id of subs) app.coordinatorOf.set(id, coord);
   return app;
 }
-const home = (views, { app = emptyAppInfo(), overrides = {}, planner = null } = {}) =>
-  homeView({ model: buildModel({ views, app, overrides, now: NOW }), planner, now: NOW });
+const home = (views, { app = emptyAppInfo(), overrides = {}, planner = null, requests = null } = {}) =>
+  homeView({ model: buildModel({ views, app, overrides, now: NOW }), planner, requests, now: NOW });
 
 test("needs you and to review: one row per card, so a Project is one; requests from any day, oldest first; results for 48 hours", () => {
   const { needs, toReview, olderResults, totals } = home([
@@ -88,7 +89,7 @@ test("done today: what you prompted today and finished today, newest first, with
   assert.deepEqual(needs, [], "results you've read don't wait on you");
 });
 
-test("the morning note: the top 3 of the open list in its order and the asks for you; the rest after, earlier days' leftovers newest day first; the diary only in the evening", () => {
+test("the morning note: the top 3 of the open list in its order and the top of the requests queue; the rest after, earlier days' leftovers newest day first; the diary only in the evening", () => {
   const planner = {
     date: "2026-06-10",
     weekend: false,
@@ -124,13 +125,17 @@ test("the morning note: the top 3 of the open list in its order and the asks for
     ],
     diary: { markdown: "### Today\n- Shipped it", source: "hub", draftedAt: null, editedAt: null },
   };
-  let h = home([], { planner });
+  let h = home([], { planner, requests: buildQueue({ planAsks: planner.plan.day.asks }) });
   assert.deepEqual(h.note.top.map((p) => p.id), ["p1", "p3", "p2"]);
   assert.deepEqual(h.list.map((p) => [p.id, p.carried, p.from]), [
     ["p4", false, null], ["c2", true, "Yesterday"], ["c3", true, "Yesterday"], ["c4", true, "Yesterday"], ["c1", true, "Monday"],
   ]);
   assert.deepEqual([h.note.byAtlas, h.note.source, h.note.meetingsKnown, h.note.meetings.map((m) => m.title), h.note.diary], [true, "atlas", true, ["Standup"], null]);
-  assert.deepEqual(h.note.asks, planner.plan.day.asks, "one line each, with its link");
+  // 0.17: what people ask comes from Today's requests queue, here only the asks the plan carries (no Secretary feed).
+  assert.deepEqual(h.note.asks.map((a) => [a.source, a.from, a.text, a.link]), planner.plan.day.asks.map((a) => [a.source, a.from, a.summary, a.link]), "one line each, with its link");
+  assert.equal(h.note.asksMore, 0);
+  const many = buildQueue({ planAsks: ["one", "two", "three", "four", "five"].map((w) => ({ source: "teams", from: `Person ${w}`, summary: `Ask ${w}`, link: null })) });
+  assert.deepEqual([home([], { planner, requests: many }).note.asks.length, home([], { planner, requests: many }).note.asksMore], [3, 2], "the top three, and how many more wait on Today");
   // The hub's fallback plan says so: Atlas hasn't drafted.
   h = home([], { planner: { ...planner, plan: { ...planner.plan, source: "hub" } } });
   assert.deepEqual([h.note.byAtlas, h.note.source, h.note.fallbackAt], [false, "hub", "09:00"]);

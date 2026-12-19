@@ -548,6 +548,9 @@
     // Today's leftovers checklist: all of them, or the newest five, and which are ticked to keep.
     carryAll: false,
     carrySel: new Set(),
+    // Today's Needs you from people: every open request or the first five, and which folded group is open (none).
+    reqAll: false,
+    reqGroup: null,
   };
   const drag = { id: null }; // the priority being dragged
   const drafts = new Map(); // text typed into inputs, kept across re-renders
@@ -2753,18 +2756,22 @@
     const week = totals.reduce((x, y) => x + y, 0);
     return h("div", { class: "narrow" },
       h("div", { class: "stats wide" }, stat(fmtNum(totals[totals.length - 1] || 0), "Tokens today"), stat(fmtNum(week), "Last 7 days"),
-        stat(u.agents[0] ? cut(u.agents[0].name, 28) : "–", "Top agent this week")),
+        stat(u.agents[0] ? cut(u.agents[0].key === "atlas" ? atlasName() : u.agents[0].name, 28) : "–", "Top agent this week")),
       h("section", { class: "card pad" },
         h("div", { class: "panel-head" }, h("div", {}, h("h2", { class: "panel-title" }, "Tokens per agent per day"),
           h("div", { class: "sub" }, "Input plus output tokens from each session's usage records, last 7 days"))),
         u.agents.length ? h("div", { class: "usage" },
           h("div", { class: "urow uhead" }, h("span", {}, "Agent"), u.days.map((d) => h("span", { class: "uday" }, dayLabel(d))), h("span", { class: "utotal" }, "Total")),
-          u.agents.map((a) => h("div", agentRowProps(D.agents.get(a.key) || null, "urow", null, `usage:${a.key}`),
-            h("span", { class: "uname" }, avatar(a, "xs"), h("span", {}, a.name), detailsLink(agentHref(a.key))),
-            a.byDay.map((n) => h("span", { class: "ucell", title: `${n.toLocaleString()} tokens` },
-              h("i", { class: `ubar c-${a.color}`, style: { height: `${n ? Math.max(4, Math.round((n / max) * 100)) : 0}%` } }))),
-            h("span", { class: "utotal" }, fmtNum(a.total)))),
-          h("div", { class: "urow ufoot" }, h("span", {}, "All agents"), totals.map((n) => h("span", { class: "uday" }, fmtNum(n))), h("span", { class: "utotal" }, fmtNum(week))))
+          u.agents.map((a) => {
+            // Atlas's own sessions aren't an agent's: its row opens Atlas in Copilot, and has no page of its own.
+            const atlas = a.key === "atlas";
+            return h("div", agentRowProps(atlas ? null : D.agents.get(a.key) || null, "urow", atlas ? S.atlas?.sessionId : null, `usage:${a.key}`),
+              h("span", { class: "uname" }, avatar(a, "xs"), h("span", {}, atlas ? atlasName() : a.name), atlas ? null : detailsLink(agentHref(a.key))),
+              a.byDay.map((n) => h("span", { class: "ucell", title: `${n.toLocaleString()} tokens` },
+                h("i", { class: `ubar c-${a.color}`, style: { height: `${n ? Math.max(4, Math.round((n / max) * 100)) : 0}%` } }))),
+              h("span", { class: "utotal" }, fmtNum(a.total)));
+          }),
+          h("div", { class: "urow ufoot" }, h("span", {}, "All"), totals.map((n) => h("span", { class: "uday" }, fmtNum(n))), h("span", { class: "utotal" }, fmtNum(week))))
           : infoLine("No token usage recorded in the last 7 days.", { ic: "usage", tone: "grey" })));
   }
 
@@ -2838,6 +2845,7 @@
             onclick: (e) => act(e.currentTarget, () => api("POST", "/api/curator/refresh", {}), (r) => (r.deduplicated ? "A refresh is already queued" : "Refresh requested")),
           }, icon("refresh"), "Refresh now"))),
       plannerSettingsCard(),
+      requestsSettingsCard(),
       h("section", { class: "card pad" },
         h("h2", { class: "panel-title" }, "View"),
         h("div", { class: "form two" },
@@ -3162,6 +3170,39 @@
         h("button", { class: "btn soft", onclick: (e) => act(e.currentTarget, () => api("POST", "/api/planner/notify-test", {}), "Test notification sent: look at the corner of your screen") }, icon("bell"), "Send a test notification")));
   }
 
+  // 0.17: where Today's Needs you from people comes from: the Secretary's feed, a file on this machine.
+  function requestsSettingsCard() {
+    const R = S.requests;
+    if (!R) return null;
+    const f = R.feed || {};
+    const saved = S.settings.requests_feed || "";
+    const k = "set:requests_feed";
+    const input = draftInput("input", k, { class: "input", value: saved, placeholder: "Empty: the hub finds it on its own", maxlength: "500", spellcheck: "false" });
+    const status = f.state === "ok" ? `Reading ${plural(f.items, "request")}${R.feed.updatedAt ? `, written ${timeLabel(R.feed.updatedAt)}` : ""}${f.readAt ? `; read ${timeLabel(f.readAt)}` : ""}`
+      : f.state === "none" ? (f.looking ? "Looking for the Secretary's feed in your Copilot sessions' folders…"
+        : f.lost ? "The feed the hub found is gone. It looks for another every half hour."
+        : "No feed found. The Secretary writes one in its session's files\\secretary folder (messages.json).")
+      : f.state === "missing" ? (f.auto ? "The feed the hub found is gone. It's looking for another." : "Nothing at the saved path.")
+      : f.state === "too_big" ? "The file is over 5 MB, so the hub doesn't read it."
+      : "The file isn't a feed the hub can read: not valid JSON, or its items aren't a list.";
+    const save = (btn, value) => act(btn, () => api("PUT", "/api/settings", { requests_feed: value }), value ? "Feed saved" : "The hub finds the feed on its own").then((r) => {
+      if (r) {
+        drafts.delete(k);
+        rerender();
+      }
+    });
+    return h("section", { class: "card pad" },
+      h("h2", { class: "panel-title" }, "Requests"),
+      h("p", { class: "sub" }, "Today's Needs you from people comes from the Secretary's feed of Teams and email requests: a file on this machine that the hub only reads. Nothing in it is logged, and it never notifies you or adds to a count."),
+      h("div", { class: "kvs" },
+        h("div", { class: "kv" }, h("span", { class: "muted" }, "Feed"), h("span", {}, status)),
+        f.path ? h("div", { class: "kv" }, h("span", { class: "muted" }, f.auto ? "Found at" : "Saved path"), h("span", { class: "req-path" }, f.path)) : null),
+      h("div", { class: "form" }, h("label", { class: "ffield" }, h("span", { class: "flabel" }, "Feed file (leave empty to find it on its own)"), input)),
+      h("div", { class: "row gap" },
+        h("button", { class: "btn primary", onclick: (e) => save(e.currentTarget, String(input.value || "").trim() || null) }, "Save"),
+        h("button", { class: "btn soft", disabled: !saved, onclick: (e) => save(e.currentTarget, null) }, icon("search"), "Find it on its own")));
+  }
+
   // ---------- page: today (priorities, diary, nudges) ----------
 
   const CANT = [["blocked", "Blocked"], ["someone_else", "Needs someone else"], ["no_time", "No time"]];
@@ -3209,6 +3250,7 @@
       stageHeader(P),
       atlasBar(P),
       P.plan?.day ? dayBlockView(P.plan.day) : null,
+      requestsBlock(S.requests),
       !planning && c.total ? h("div", { class: "plan-bar steps-line" }, h("span", { class: "steps-text" }, `${c.done} of ${c.total} done`), bar((c.done / c.total) * 100, "green")) : null,
       P.focusGoals.length ? h("div", { class: "focus" }, h("span", { class: "focus-l" }, icon("target"), "This week's focus"), P.focusGoals.map((g) => h("span", { class: "goal" }, g))) : null,
       pendingCallout(P),
@@ -3352,23 +3394,119 @@
       h("button", { class: "btn sm soft", onclick: (e) => sendDirection(e.currentTarget, "Please draft today's plan now.") }, "Ask it now"));
   }
 
-  // An ask waiting on you in email or Teams, from Atlas's look at the day: who, what, and a link to it.
-  function askRow(a) {
-    return h("div", { class: "ask-row" },
-      h("span", { class: `ask-src t-${a.source === "teams" ? "indigo" : "blue"}` }, icon(a.source === "teams" ? "chat" : "mail")),
-      h("span", { class: "ask-from" }, a.from),
-      h("span", { class: "grow ask-sum", title: a.summary }, a.summary),
-      a.link ? link(a.link, a.source === "teams" ? "Open in Teams" : "Open email") : null);
+  // ---------- people's requests (0.17): the Secretary's queue ----------
+  // Today's Needs you from people: the Secretary's feed of Teams and email requests, deduplicated by the hub, with the
+  // asks Atlas's plan still carries folded in. Open ones first, by priority; what waits on others, FYI and done stay
+  // folded. Nothing here notifies, badges or counts anywhere else, and a stale or missing source is a muted line.
+  const REQ_SOURCE = {
+    dm: { ic: "chat", label: "DM", tone: "indigo", line: "Teams DMs" },
+    group: { ic: "people", label: "Group chat", tone: "indigo", line: "group chats" },
+    mention: { ic: "megaphone", label: "Mention", tone: "indigo", line: "mentions" },
+    email: { ic: "mail", label: "Email", tone: "blue", line: "email" },
+    teams: { ic: "chat", label: "Teams", tone: "indigo" },
+  };
+  const REQ_SHOWN = 5;
+  const reqSource = (s) => REQ_SOURCE[s] || { ic: "chat", label: "Message", tone: "slate" };
+  // A request's owner when it isn't you; yours (or none) goes without saying.
+  function otherOwner(owner) {
+    const o = String(owner || "").trim().toLowerCase();
+    if (!o || o === "you" || o === "me") return null;
+    const name = String(S.hub.user?.name || "").trim().toLowerCase();
+    return name && (o === name || o === name.split(/\s+/)[0]) ? null : String(owner).trim();
   }
+  function dueText(due) {
+    if (!due) return null;
+    const day = due.length === 10;
+    const end = day ? dateOf(due).getTime() + DAY - 1 : ms(due);
+    const label = day ? (sameDay(dateOf(due), new Date()) ? "today" : shortDate(due)) : timeLabel(due);
+    return `${end < Date.now() ? "was due" : "due"} ${label}`;
+  }
+  function requestRow(r, { compact = false } = {}) {
+    const src = reqSource(r.source);
+    const owner = otherOwner(r.owner);
+    const meta = [r.from || "Someone", r.where && r.where !== r.from && r.source !== "dm" ? `in ${r.where}` : null, src.label,
+      owner ? `owner ${owner}` : null, dueText(r.due), r.at ? ago(r.at) : null, r.by === "atlas" ? `from ${atlasName()}'s plan` : null].filter(Boolean);
+    const mark = r.priority === "urgent" ? pill("red", "Urgent") : r.priority === "today" && !compact ? pill("orange", "Today") : null;
+    const href = typeof r.link === "string" && r.link.startsWith("https://") && SAFE_URL.test(r.link) ? r.link : null;
+    const more = [r.next && r.text ? r.text : null, r.why ? `Why: ${r.why}` : null].filter(Boolean).join("\n\n");
+    return h("div", { class: `req-row${compact ? " compact" : ""}`, "data-key": `req:${r.id}` },
+      h("span", { class: `req-src t-${src.tone}`, title: src.label }, icon(src.ic)),
+      h("div", { class: "req-body" },
+        h("div", { class: "req-text", title: more || null }, mark, mark ? " " : null, r.next || r.text || "No text"),
+        h("div", { class: "req-meta" }, meta.join(" · "))),
+      href ? h("a", {
+        class: "btn sm soft req-open",
+        href,
+        target: "_blank",
+        rel: "noopener noreferrer",
+        title: "Open the message",
+        "aria-label": `Open the ${src.label === "DM" ? "DM" : src.label.toLowerCase()} from ${r.from || "someone"}`,
+        onclick: (e) => e.stopPropagation(),
+      }, icon("external"), "Open") : null);
+  }
+  /** What the feed checked, in one muted line: each source's last check, or what's wrong with the feed. */
+  function coverageText(R) {
+    const f = R.feed || {};
+    const c = R.coverage;
+    if (f.state === "none") return f.lost ? "The Secretary's feed is gone; the hub looks for it every half hour (Settings → Requests)" : "No Secretary feed found yet (Settings → Requests)";
+    if (f.state === "missing") return f.auto ? "The feed the hub found is gone; it's looking for another (Settings → Requests)" : "Nothing at the feed's saved path (Settings → Requests)";
+    if (f.state === "too_big") return "The feed is too big to read (Settings → Requests)";
+    if (f.state === "invalid") return `The feed can't be read since ${timeLabel(f.since)}${f.items ? `, so this is what it said at ${timeLabel(f.readAt)}` : " (Settings → Requests)"}`;
+    if (!c) return null;
+    if (!c.listed) return `Feed ${c.updatedAt ? timeLabel(c.updatedAt) : "time unknown"}${c.stale ? " (stale)" : ""} · it doesn't list its sources`;
+    return c.sources.map((s) => {
+      const line = reqSource(s.source).line || s.source;
+      if (!s.checkedAt) return `${line} not checked`;
+      return `${line} ${s.ok ? "" : "failed "}${timeLabel(s.checkedAt)}${s.stale ? " (stale)" : ""}`;
+    }).join(" · ");
+  }
+  function requestsBlock(R) {
+    if (!R) return null;
+    const f = R.feed || {};
+    const c = R.counts || { open: 0, waiting: 0, fyi: 0, done: 0 };
+    // No Secretary here (none found, ever), and nothing from Atlas's plan: nothing to show.
+    if (f.auto && f.state === "none" && !f.lost && !(c.open + c.waiting + c.fyi + c.done)) return null;
+    const shown = ui.reqAll ? R.open : R.open.slice(0, REQ_SHOWN);
+    const more = R.open.length - shown.length;
+    const groups = [["waiting", "Waiting", "Waiting on someone, or delegated", R.waiting], ["fyi", "FYI", "For your information", R.fyi], ["done", "Done", "Answered or done", R.done]]
+      .filter((g) => g[3].length);
+    const open = groups.find((g) => g[0] === ui.reqGroup);
+    const toggle = (k) => () => {
+      ui.reqGroup = ui.reqGroup === k ? null : k;
+      rerender();
+    };
+    const cov = coverageText(R);
+    return h("div", { class: "reqs", role: "region", "aria-label": "Needs you from people" },
+      h("div", { class: "reqs-head" }, h("span", { class: "dayblock-l" }, icon("people"), "Needs you"),
+        h("span", { class: "reqs-sub" }, R.open.length ? `${R.open.length} from people` : "from people")),
+      R.open.length ? h("div", { class: "reqs-list" }, shown.map((r) => requestRow(r))) : h("div", { class: "reqs-empty" }, "Nothing from people waits on you."),
+      more > 0 || (ui.reqAll && R.open.length > REQ_SHOWN) ? h("button", {
+        class: "link-btn reqs-more",
+        onclick: () => {
+          ui.reqAll = !ui.reqAll;
+          rerender();
+        },
+      }, more > 0 ? `Show ${more} more` : "Show fewer") : null,
+      groups.length ? h("div", { class: "reqs-groups" }, groups.map(([k, label, title, list]) => h("button", {
+        class: "reqs-toggle",
+        title,
+        "aria-expanded": String(ui.reqGroup === k),
+        onclick: toggle(k),
+      }, `${label} · ${list.length}`))) : null,
+      open ? h("div", { class: "reqs-list reqs-folded", role: "list", "aria-label": open[2] },
+        open[3].slice(0, 60).map((r) => requestRow(r, { compact: true })),
+        open[3].length > 60 ? h("div", { class: "reqs-empty" }, `and ${open[3].length - 60} more`) : null) : null,
+      cov ? h("div", { class: "reqs-cov" }, cov) : null);
+  }
+
   function dayBlockView(d) {
+    // Its asks fold into the Needs you queue below (requestsBlock), with the Secretary's feed.
+    if (!d.summary && !d.meetings?.length && !d.notes) return null;
     return h("div", { class: "dayblock" },
       h("div", { class: "dayblock-row" },
         h("span", { class: "dayblock-l" }, icon("calendar"), "Your day"),
         d.summary ? h("span", { class: "dayblock-sum" }, d.summary) : null,
         d.meetings?.length ? h("div", { class: "meetings" }, d.meetings.map((m) => h("span", { class: "meeting", title: m.end ? `${hhmm(m.start)} to ${hhmm(m.end)}` : null }, h("b", {}, hhmm(m.start)), m.title))) : null),
-      d.asks?.length ? h("div", { class: "asks" },
-        h("span", { class: "dayblock-l" }, icon("mail"), `Asks for you · ${d.asks.length}`),
-        d.asks.map(askRow)) : null,
       d.notes ? h("div", { class: "muted small dayblock-notes" }, d.notes) : null);
   }
 
@@ -4361,7 +4499,8 @@
       ? h("div", { class: "note-meet", title: n.meetings.map((m) => `${hhmm(m.start)}${m.end ? `–${hhmm(m.end)}` : ""} ${m.title}`).join("\n") },
         icon("calendar"), h("span", { class: "note-meet-list" }, n.meetings.map((m, i) => [i ? h("span", { class: "dotsep" }, "·") : null, h("b", {}, hhmm(m.start)), " ", m.title])))
       : n.meetingsKnown ? h("div", { class: "note-meet muted" }, icon("calendar"), "No meetings today") : null;
-    const asks = n.asks?.length ? h("div", { class: "note-asks" }, n.asks.map(askRow)) : null;
+    const asks = n.asks?.length ? h("div", { class: "note-asks" }, n.asks.map((r) => requestRow(r, { compact: true })),
+      n.asksMore ? h("a", { class: "link-btn note-asks-more", href: "#/" }, `${n.asksMore} more on Today`) : null) : null;
     const note = h("section", { class: "card pad home-note" },
       h("div", { class: "home-note-head" }, h("span", { class: "av av-sm c-purple" }, icon("sparkle")),
         h("div", { class: "grow" }, h("h2", { class: "panel-title" }, "Morning note"), h("div", { class: "sub" }, sub)),

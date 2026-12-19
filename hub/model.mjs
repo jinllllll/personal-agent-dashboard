@@ -1116,17 +1116,23 @@ export function buildModel({ views: allViews, app, overlay = null, overrides = {
 
   // ---------- usage (tokens per agent per day) ----------
   const days = lastDays(now, 7);
+  const tokensOn = (v, d) => {
+    const u = v?.usageByDay?.[d];
+    return u ? (u.input || 0) + (u.output || 0) : 0;
+  };
+  // Atlas's own sessions belong to no agent, so they get a row of their own; one an agent counts (a waiting Atlas joins
+  // Other sessions) isn't counted twice. Its wake-up runs stay plumbing.
+  const atlasIds = [...new Set([settings.plannerSessionId || curatorId, curatorId])].filter((id) => id && !sessionAgent.has(id));
+  const atlasByDay = days.map((d) => atlasIds.reduce((n, id) => n + tokensOn(byId.get(id), d), 0));
   const usage = {
     days,
     agents: agentList
       .filter((a) => a.visible || a.sessionIds.length)
       .map((a) => {
-        const byDay = days.map((d) => a.sessionIds.reduce((n, id) => {
-          const u = byId.get(id)?.usageByDay?.[d];
-          return n + (u ? (u.input || 0) + (u.output || 0) : 0);
-        }, 0));
+        const byDay = days.map((d) => a.sessionIds.reduce((n, id) => n + tokensOn(byId.get(id), d), 0));
         return { key: a.key, name: a.name, color: a.color, icon: a.icon, byDay, total: byDay.reduce((x, y) => x + y, 0) };
       })
+      .concat([{ key: "atlas", name: "Atlas", color: "purple", icon: "sparkle", byDay: atlasByDay, total: atlasByDay.reduce((x, y) => x + y, 0), atlas: true }])
       .filter((a) => a.total > 0)
       .sort((a, b) => b.total - a.total),
   };

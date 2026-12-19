@@ -10,6 +10,8 @@
 // Team's always-on agents are pinned, never on the pipeline or in its filter; the one waiting on you shows its question
 // on its card with a way to answer, and still counts in Needs you and "N more need you". Team's toolbar is one row at
 // 1,213 px (Copilot's canvas), 1280 and 1440, with New task still named.
+// Today's Needs you from people (0.17) shows the fixture's Secretary feed: five open rows by priority, waiting, FYI and
+// done folded with counts, a muted line of what the feed checked, and nothing added to the bell or the title.
 // Then the palette, a dialog and the bell must take focus, keep Tab inside and give focus back, and "Skip to content"
 // must lead to the page. Screenshots go to tools/check-ui-shots/ (git-ignored). Without Edge it says so and passes.
 import { spawn } from "node:child_process";
@@ -97,8 +99,33 @@ async function fixtureHub(home) {
     ev("user_input.requested", { requestId: "q2", question: "Grant the bandicoot service read access to the staging bucket?", choices: ["Grant read access", "Ask the bucket's owner first (Recommended)"] }, -12),
   ]);
   // Atlas, your session manager (0.15): pinned first among the always-on agents.
-  await call("POST", "/api/ingest", { sessionId: SID(20), sidecar: { pid: 4242, version: "0.7.0" }, events: [ev("agenthub.meta", { title: "Atlas" }, -400), ev("session.start", {}, -300)] });
+  await call("POST", "/api/ingest", { sessionId: SID(20), sidecar: { pid: 4242, version: "0.7.0" }, events: [ev("agenthub.meta", { title: "Atlas" }, -400), ev("session.start", {}, -300), usage(180_000, -100)] });
   hub.store.setSetting("curator_session_id", SID(20));
+  // People's requests (0.17): the Secretary's feed, in a session folder of its own, which the hub finds by itself.
+  // Six open (one more than Today shows), one delegated, three FYI and two done; email not checked, mentions stale.
+  const feed = path.join(home, "session-state", SID(30), "files", "secretary", "messages.json");
+  fs.mkdirSync(path.dirname(feed), { recursive: true });
+  const req = (id, source, from, next, min, over = {}) => ({ id, source, from, text: next, next, at: at(min), link: `https://chat.example.test/m/${id}`, priority: "week", why: "Asked you directly", status: "open", ...over });
+  const day = (d) => new Date(Date.now() + d * 86_400_000).toLocaleDateString("en-CA");
+  fs.writeFileSync(feed, JSON.stringify({
+    updatedAt: at(-10),
+    summary: "Six requests wait on you",
+    coverage: [{ source: "dm", checkedAt: at(-10), ok: true }, { source: "group", checkedAt: at(-10), ok: true }, { source: "mention", checkedAt: at(-250), ok: true }, { source: "email", checkedAt: null, ok: false }],
+    items: [
+      req("r1", "dm", "Juniper Sorrel", "Approve the numbat beta rollout before the 3 PM cut", -50, { priority: "urgent", due: day(0) }),
+      req("r2", "group", "Robin Sample", "Reply with the wombat export date", -130, { priority: "today", where: "Wombat crew" }),
+      req("r3", "mention", "Rowan Fixture", "Confirm the platypus staging window", -200, { priority: "today", where: "Platypus channel" }),
+      req("r4", "email", "Juniper Sorrel", "Sign off the quokka budget", -1500, { due: day(3) }),
+      req("r5", "dm", "Robin Sample", "Review the bilby report draft", -2900),
+      req("r6", "group", "Rowan Fixture", "Pick a reviewer for the kiwi notes", -3000, { where: "Kiwi reviewers" }),
+      req("r7", "dm", "Robin Sample", "Rowan sends the echidna numbers", -240, { status: "delegated", owner: "Rowan Fixture" }),
+      req("r8", "group", "Juniper Sorrel", "The wombat build moved to Thursday", -90, { priority: "fyi", where: "Wombat crew" }),
+      req("r9", "mention", "Robin Sample", "Shared the dingo retro notes", -300, { priority: "fyi", where: "Dingo channel" }),
+      req("r10", "dm", "Rowan Fixture", "Out on Friday", -400, { priority: "fyi" }),
+      req("r11", "dm", "Juniper Sorrel", "Send the numbat beta notes", -600, { status: "answered" }),
+      req("r12", "email", "Robin Sample", "Book the kookaburra review", -700, { status: "resolved" }),
+    ],
+  }));
   const kiwiRuns = path.join(home, "kiwi-runs", "runs.jsonl");
   fs.mkdirSync(path.dirname(kiwiRuns), { recursive: true });
   fs.writeFileSync(kiwiRuns, [-65, -45, -25, -5].map((min) => JSON.stringify({ runId: `k${-min}`, startedUtc: at(min), completedUtc: at(min + 4), outcome: "completed", exitCode: 0 })).join("\n") + "\n");
@@ -139,6 +166,7 @@ async function fixtureHub(home) {
     })),
   });
   hub.tickJury();
+  hub.tickRequests();
   return hub;
 }
 
@@ -398,8 +426,12 @@ async function main() {
     // Always on (0.14): pinned at the top, never on the board, and left out of the agent filter. The one that waits on
     // you shows its question on its card with a way to answer it, and still counts in Needs you (the bell) and in
     // "N more need you". Its line opens with a click.
+    // The fixture's sidecars count as live for 90 seconds after they last reported, and a busy machine can take longer
+    // than that to get here: they report again first.
+    for (const n of [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 20]) hub.store.touchSidecar(SID(n), { pid: 4242, version: "0.7.0" });
     await size(1440, 900);
     await go("#/team");
+    await sleep(1200);
     const ao = await evaluate((pinnedIds, otherId) => {
       const pin = document.querySelector('[data-key="ao:fx-numbat"]');
       const onBoard = [...document.querySelectorAll(".pipeline .tcard")].map((c) => c.dataset.session);
@@ -444,6 +476,71 @@ async function main() {
     await evaluate("document.querySelector('[data-key=\"ao:fx-wombat\"] .aon-line').click(), true");
     await sleep(400);
     if (await evaluate("!!document.querySelector('[data-key=\"ao:fx-wombat\"] .aon-more')")) fail("always on", "a second click doesn't close the line");
+
+    // People's requests (0.17): Today's Needs you from people, in place of "Asks for you". Open ones by priority, five
+    // shown; waiting, FYI and done folded with their counts; a muted line of what the feed checked. No count, badge or
+    // bell from them: the bell and the title still count only what agents wait on you for.
+    await size(1440, 900);
+    await go("#/");
+    const reqs = () => evaluate(() => {
+      const box = document.querySelector(".reqs");
+      const cov = box?.querySelector(".reqs-cov");
+      return {
+        rows: [...(box?.querySelectorAll(".reqs-list:not(.reqs-folded) .req-row") || [])].map((r) => r.querySelector(".req-text")?.textContent.trim() || ""),
+        opens: [...(box?.querySelectorAll(".reqs-list:not(.reqs-folded) .req-open") || [])].map((a) => a.getAttribute("href")),
+        more: box?.querySelector(".reqs-more")?.textContent.trim() || "",
+        toggles: [...(box?.querySelectorAll(".reqs-toggle") || [])].map((b) => `${b.textContent.trim()} ${b.getAttribute("aria-expanded")}`),
+        folded: [...(box?.querySelectorAll(".reqs-folded .req-row") || [])].length,
+        cov: cov?.textContent.trim() || "",
+        covSize: cov ? parseFloat(getComputedStyle(cov).fontSize) : 0,
+        bell: document.querySelector('[data-key="bell"]')?.getAttribute("aria-label") || "",
+        title: document.title,
+        oldBlock: !!document.querySelector(".asks"),
+      };
+    });
+    const rq = await reqs();
+    if (rq.rows.length !== 5) fail("requests", `${rq.rows.length} open rows on Today, not 5 before “Show more”`);
+    if (!/^Urgent Approve the numbat/.test(rq.rows[0] || "") || !/^Today Confirm the platypus/.test(rq.rows[1] || "")) fail("requests", `open rows out of order: ${rq.rows.slice(0, 3).join(" | ")}`);
+    if (!rq.opens.every((href) => /^https:\/\/chat\.example\.test\//.test(href || ""))) fail("requests", "a row has no link to its message");
+    if (rq.more !== "Show 1 more") fail("requests", `the more button says “${rq.more}”`);
+    if (rq.toggles.join(", ") !== "Waiting · 1 false, FYI · 3 false, Done · 2 false") fail("requests", `folded groups: ${rq.toggles.join(", ") || "none"}`);
+    if (rq.folded) fail("requests", "a folded group is open by default");
+    if (!/^Teams DMs .+ · group chats .+ · mentions .+\(stale\) · email not checked$/.test(rq.cov)) fail("requests", `the coverage line says “${rq.cov}”`);
+    if (rq.covSize > 12.5) fail("requests", "the coverage line isn't muted small text");
+    if (!/^2 need you/.test(rq.bell) || rq.title !== "(2) Agent Hub") fail("requests", `people's requests reached the bell or the title (“${rq.bell}”, “${rq.title}”)`);
+    if (rq.oldBlock) fail("requests", "the old Asks for you block is still there");
+    // Screenshots of each part, in a tall window so nothing is cut.
+    const shotOf = async (selector, name) => {
+      const clip = await evaluate((sel) => {
+        const el = typeof sel === "string" ? document.querySelector(sel) : null;
+        if (!el) return null;
+        el.scrollIntoView({ block: "center" });
+        const r = el.getBoundingClientRect();
+        return { x: Math.max(0, r.left - 8), y: Math.max(0, r.top - 8), width: r.width + 16, height: r.height + 16, scale: 1 };
+      }, selector);
+      if (!clip) return fail("screenshots", `nothing matches ${selector}`);
+      await sleep(300);
+      const { data } = await send("Page.captureScreenshot", { format: "png", clip });
+      fs.writeFileSync(path.join(SHOTS, name), Buffer.from(data, "base64"));
+    };
+    await size(1440, 1600);
+    await go("#/");
+    await shotOf(".reqs", "today-requests-1440.png");
+    await evaluate("[...document.querySelectorAll('.reqs-toggle')].find((b) => b.textContent.startsWith('FYI')).click(), true");
+    await sleep(300);
+    const fyi = await reqs();
+    if (fyi.folded !== 3 || !fyi.toggles.includes("FYI · 3 true")) fail("requests", `opening FYI shows ${fyi.folded} rows (${fyi.toggles.join(", ")})`);
+    await shotOf(".reqs", "today-requests-fyi-1440.png");
+    await evaluate("[...document.querySelectorAll('.reqs-toggle')].find((b) => b.textContent.startsWith('FYI')).click(), true");
+    await go("#/settings");
+    await shotOf("section.card:has(.req-path)", "settings-requests-1440.png");
+    await go("#/usage");
+    if (!(await evaluate("!!document.querySelector('[data-key=\"usage:atlas\"]')"))) fail("usage", "Atlas has no row of its own");
+    await shotOf(".usage", "usage-atlas-1440.png");
+    await size(1440, 900);
+    await go("#/home");
+    const note = await evaluate(() => ({ rows: document.querySelectorAll(".note-asks .req-row").length, more: document.querySelector(".note-asks-more")?.textContent.trim() || "" }));
+    if (note.rows !== 3 || note.more !== "3 more on Today") fail("requests", `the morning note shows ${note.rows} requests and “${note.more}”`);
 
     // Keyboard: skip link, palette, a dialog and the bell.
     await size(1440, 900);
