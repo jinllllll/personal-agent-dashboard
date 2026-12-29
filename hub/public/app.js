@@ -3426,9 +3426,10 @@
     const owner = otherOwner(r.owner);
     const meta = [r.from || "Someone", r.where && r.where !== r.from && r.source !== "dm" ? `in ${r.where}` : null, src.label,
       owner ? `owner ${owner}` : null, dueText(r.due), r.at ? ago(r.at) : null, r.by === "atlas" ? `from ${atlasName()}'s plan` : null].filter(Boolean);
-    const mark = r.priority === "urgent" ? pill("red", "Urgent") : r.priority === "today" && !compact ? pill("orange", "Today") : null;
+    const mark = r.status === "done" ? null : r.priority === "urgent" ? pill("red", "Urgent") : r.priority === "today" && !compact ? pill("orange", "Today") : null;
     const href = typeof r.link === "string" && r.link.startsWith("https://") && SAFE_URL.test(r.link) ? r.link : null;
     const more = [r.next && r.text ? r.text : null, r.why ? `Why: ${r.why}` : null].filter(Boolean).join("\n\n");
+    const what = `the ${src.label === "DM" ? "DM" : src.label.toLowerCase()} from ${r.from || "someone"}`;
     return h("div", { class: `req-row${compact ? " compact" : ""}`, "data-key": `req:${r.id}` },
       h("span", { class: `req-src t-${src.tone}`, title: src.label }, icon(src.ic)),
       h("div", { class: "req-body" },
@@ -3440,9 +3441,75 @@
         target: "_blank",
         rel: "noopener noreferrer",
         title: "Open the message",
-        "aria-label": `Open the ${src.label === "DM" ? "DM" : src.label.toLowerCase()} from ${r.from || "someone"}`,
+        "aria-label": `Open ${what}`,
         onclick: (e) => e.stopPropagation(),
-      }, icon("external"), "Open") : null);
+      }, icon("external"), "Open") : null,
+      // Yours to fold away once dealt with (0.18); a request the feed itself says is done has nothing to undo.
+      r.status !== "done" ? h("button", {
+        class: "req-done",
+        title: "Mark done",
+        "aria-label": `Mark done: ${what}`,
+        onclick: (e) => markRequest(r, true, e.currentTarget),
+      }, icon("check"))
+        : r.marked ? h("button", {
+          class: "btn sm soft req-reopen",
+          title: "Back to Needs you",
+          "aria-label": `Reopen ${what}`,
+          onclick: (e) => markRequest(r, false, e.currentTarget),
+        }, "Reopen") : null);
+  }
+
+  const REQ_RANK = { urgent: 0, today: 1, week: 2, fyi: 3 };
+  // The hub's own order (requests.mjs): open by priority, due date, then oldest; the rest newest first.
+  const reqDue = (due) => (!due ? Infinity : due.length === 10 ? Date.parse(`${due}T23:59:59`) : ms(due));
+  const REQ_ORDER = {
+    open: (a, b) => (REQ_RANK[a.priority] ?? 2) - (REQ_RANK[b.priority] ?? 2) || reqDue(a.due) - reqDue(b.due) || (ms(a.at) || Infinity) - (ms(b.at) || Infinity),
+    newest: (a, b) => ms(b.at) - ms(a.at),
+  };
+  /** Moves a request between the queue's groups on the page at once, as the hub's next push will. */
+  function moveRequest(r, done, markedAt) {
+    const R = S?.requests;
+    if (done && S.home?.note?.asks) S.home.note.asks = S.home.note.asks.filter((a) => a.id !== r.id);
+    if (!R) return;
+    let it = null;
+    for (const g of ["open", "waiting", "fyi", "done"]) {
+      const i = (R[g] || []).findIndex((x) => x.id === r.id);
+      if (i >= 0) it = R[g].splice(i, 1)[0];
+    }
+    if (!it) return;
+    if (done) R.done.unshift({ ...it, marked: { at: markedAt || new Date().toISOString(), status: it.status }, status: "done" });
+    else {
+      const back = { ...it, status: it.marked?.status || "open" };
+      delete back.marked;
+      const g = back.status === "waiting" || back.status === "delegated" ? "waiting" : back.priority === "fyi" ? "fyi" : "open";
+      R[g].push(back);
+      R[g].sort(g === "open" ? REQ_ORDER.open : REQ_ORDER.newest);
+    }
+    R.counts = { open: R.open.length, waiting: R.waiting.length, fyi: R.fyi.length, done: R.done.length };
+  }
+
+  /**
+   * Marks a request done, or back (Reopen, Undo): kept by the hub, never written to the Secretary's feed. The row moves
+   * at once, and focus goes on to the next row's button, so a run of them can be cleared from the keyboard.
+   */
+  async function markRequest(r, done, btn = null) {
+    const row = btn?.closest(".req-row");
+    const next = [row?.nextElementSibling, row?.previousElementSibling].find((x) => x?.matches?.(".req-row"))?.dataset.key || null;
+    const res = await act(btn, async () => {
+      const out = await api("POST", "/api/requests/mark", { id: r.id, done });
+      moveRequest(r, done, out?.marked_at);
+      rerender();
+      const pick = (sel) => (sel ? app.querySelector(sel) : null);
+      const key = (k) => `[data-key="${CSS.escape(k)}"]`;
+      const to = btn
+        ? pick(next && `${key(next)} ${done ? ".req-done" : ".req-reopen"}`) || pick('.reqs-toggle[data-group="done"]') || pick(".note-asks-more")
+        : pick(`${key(`req:${r.id}`)} .req-done`);
+      to?.focus({ preventScroll: true });
+      return out;
+    });
+    if (!res) return;
+    if (done) toast("Marked done", "ok", { label: "Undo", run: () => markRequest(r, false) });
+    else toast("Reopened");
   }
   /** What the feed checked, in one muted line: each source's last check, or what's wrong with the feed. */
   function coverageText(R) {
@@ -3490,6 +3557,7 @@
       groups.length ? h("div", { class: "reqs-groups" }, groups.map(([k, label, title, list]) => h("button", {
         class: "reqs-toggle",
         title,
+        "data-group": k,
         "aria-expanded": String(ui.reqGroup === k),
         onclick: toggle(k),
       }, `${label} · ${list.length}`))) : null,

@@ -2961,6 +2961,93 @@ test("Today's Needs you from people: the Secretary's feed reaches the page, the 
   }, { log: (...a) => logs.push(a.join(" ")), notify: async (n) => toasts.push(n) });
 });
 
+test("Done on Today (0.18): only your browser marks a request done or back, in hub.db and never the feed; the agent token reads the marks, which end when the feed says done, the person writes again, or the request is gone for 14 days", async () => {
+  const logs = [];
+  const DAY = 24 * 3600_000;
+  const clock = { now: nov(24, 10, 0) };
+  await withHub(async ({ hub, home, port, bearer, browser, state }) => {
+    const file = path.join(home, "session-state", "00000000-0000-4000-8000-0000000005ec", "files", "secretary", "messages.json");
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    let version = 0;
+    const write = (items) => {
+      fs.writeFileSync(file, JSON.stringify({ updatedAt: new Date().toISOString(), summary: "Made up", items }));
+      const when = new Date(Date.now() + (version += 5000));
+      fs.utimesSync(file, when, when);
+      hub.tickRequests();
+    };
+    const base = new Date(clock.now - 30 * 60_000).toISOString();
+    const msg = (id, over) => ({ id, source: "dm", from: "Robin Sample", text: "PRIVATE-REQUEST-TEXT", at: base, link: `https://chat.example.test/m/${id}`, priority: "today", status: "open", ...over });
+    write([msg("r1"), msg("r2", { status: "waiting" }), msg("r3", { status: "resolved" })]);
+    const before = fs.readFileSync(file, "utf8");
+    const mark = (headers, body) => request(port, { method: "POST", path: "/api/requests/mark", headers, body });
+    // The marks route always builds the queue afresh, and with it settles the marks; /api/state may be a cached push.
+    const marksNow = () => request(port, { path: "/api/requests/marks", headers: bearer });
+    const kept = () => [...hub.store.requestMarks().keys()].sort();
+
+    assert.equal((await mark(bearer, { id: "r1", done: true })).status, 403, "marking is yours alone");
+    assert.equal((await mark(browser, { id: "nope", done: true })).status, 404);
+    assert.equal((await mark(browser, { id: "r3", done: true })).status, 409, "the feed has it done already");
+    assert.equal((await mark(browser, { id: "r1" })).status, 400);
+    const r1 = await mark(browser, { id: "r1", done: true });
+    assert.deepEqual([r1.status, r1.json.done, r1.json.marked_at], [200, true, new Date(clock.now).toISOString()]);
+    assert.equal((await mark(browser, { id: "r2", done: true })).status, 200);
+    let s = await state();
+    assert.deepEqual(s.requests.counts, { open: 0, waiting: 0, fyi: 0, done: 3 });
+    assert.deepEqual(s.requests.done.map((r) => [r.id, r.marked?.status ?? null]), [["r1", "open"], ["r2", "waiting"], ["r3", null]]);
+    assert.deepEqual([s.home.note.asks, (await request(port, { path: "/api/curator/context", headers: bearer })).json.requests.open], [[], []], "the morning note and Atlas leave them out");
+    assert.equal(fs.readFileSync(file, "utf8"), before, "the Secretary's file is never written");
+    assert.deepEqual(hub.store.db.prepare("SELECT id FROM request_marks ORDER BY id").all().map((r) => r.id), ["r1", "r2"], "kept in hub.db");
+
+    // The Secretary reads them with the agent token, to close them in its own list.
+    assert.deepEqual((await marksNow()).json, { marks: [{ id: "r1", marked_at: r1.json.marked_at }, { id: "r2", marked_at: r1.json.marked_at }] });
+
+    // Undo, or Reopen, puts it back where it was, and the page hears of it even when that's just what it last had.
+    const rev = s.requests.rev;
+    assert.deepEqual((await mark(browser, { id: "r2", done: false })).json, { ok: true, id: "r2", done: false, reopened: true });
+    s = await state();
+    assert.deepEqual([s.requests.waiting.map((r) => r.id), s.requests.rev], [["r2"], rev + 1]);
+    assert.equal((await mark(browser, { id: "r2", done: true })).status, 200);
+
+    // The person writes again: it's open again, and the mark is gone. The feed says done: the mark is dropped.
+    const r1Again = msg("r1", { at: new Date(clock.now + 60_000).toISOString() });
+    write([r1Again, msg("r2", { status: "done" }), msg("r3", { status: "resolved" })]);
+    s = await state();
+    assert.deepEqual([s.requests.open.map((r) => r.id), s.requests.done.map((r) => [r.id, !!r.marked])], [["r1"], [["r2", false], ["r3", false]]]);
+    assert.deepEqual(kept(), []);
+
+    // An ask of Atlas's plan and the feed's row for the same request share one mark, whichever way they fold.
+    const day = await request(port, { method: "PUT", path: "/api/plan/day", headers: bearer, body: { day: { asks: [{ source: "teams", from: "Robin Sample", summary: "Look at the wombat deck", link: "https://chat.example.test/m/r4" }] } } });
+    assert.equal(day.status, 200);
+    const askId = (await state()).requests.open.find((r) => r.by === "atlas").id;
+    assert.equal((await mark(browser, { id: askId, done: true })).status, 200);
+    write([r1Again, msg("r4")]);
+    s = await state();
+    assert.deepEqual([s.requests.open.map((r) => r.id), s.requests.done.filter((r) => r.marked).map((r) => [r.id, r.atlas])], [["r1"], [["r4", true]]], "the feed's row for an ask you marked is done");
+    assert.deepEqual((await marksNow()).json.marks.map((m) => m.id), ["r4"], "and the Secretary hears of it by its own id");
+    assert.deepEqual((await mark(browser, { id: "r4", done: false })).json.reopened, true);
+    assert.deepEqual([(await state()).requests.open.map((r) => r.id).sort(), kept()], [["r1", "r4"], []], "Reopen takes both ids back");
+    assert.equal((await mark(browser, { id: "r4", done: true })).status, 200);
+    write([r1Again]);
+    s = await state();
+    assert.deepEqual(s.requests.done.map((r) => [r.id, !!r.marked]), [[askId, true]], "once the feed drops it, the plan's ask stays done");
+    assert.equal((await mark(browser, { id: askId, done: false })).json.reopened, true);
+
+    // A mark lasts while its request is in the queue, however old, and for 14 days after it leaves, while the feed reads.
+    assert.equal((await mark(browser, { id: "r1", done: true })).status, 200);
+    clock.now += 15 * DAY;
+    await marksNow();
+    assert.deepEqual(kept(), ["r1"], "r1's mark stays; r4's, gone from the queue for 15 days, is dropped");
+    write([]);
+    clock.now += 13 * DAY;
+    await marksNow();
+    assert.deepEqual(kept(), ["r1"]);
+    clock.now += 2 * DAY;
+    await marksNow();
+    assert.deepEqual(kept(), []);
+    assert.ok(logs.every((l) => !/PRIVATE-REQUEST-TEXT|"r1"|wombat deck/.test(l)), "never logged");
+  }, { clock: () => clock.now, log: (...a) => logs.push(a.join(" ")) });
+});
+
 test("Usage gives Atlas a row of its own: its sessions belong to no agent, and nothing is counted twice", async () => {
   await withHub(async ({ hub, port, bearer, state }) => {
     hub.store.setSetting("curator_session_id", "atlas-1");

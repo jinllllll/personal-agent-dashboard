@@ -444,7 +444,7 @@ allow it.
   its own (the app's setting), since nothing would ask after the approval. The hub checks all this
   itself, whatever the jury calls an item, and again on the live request just before it acts.
 
-Votes, outcomes and what the jury did live in hub.db (schema 3) for 120 days.
+Votes, outcomes and what the jury did live in hub.db (since schema 3) for 120 days.
 
 **API**
 
@@ -597,6 +597,16 @@ machine (`files\secretary\messages.json` in its session folder). The hub only re
   more** lists the rest.
 - **Folded by default:** **Waiting** (on someone else, or delegated), **FYI** and **Done**, each
   with its count. A click opens one.
+- **Done when you've dealt with it (0.18):** each row that isn't done has a small check, **Mark
+  done** (a button, so Tab and Enter reach it). It folds the row into **Done** at once, with
+  **Undo** in the toast, and focus goes on to the next row's check. A row you marked shows
+  **Reopen** in **Done**. This works on the Secretary's rows, the rows from Atlas's plan and the
+  morning note's. Your marks are kept in `hub.db`, never in the Secretary's file, and only a
+  signed-in browser can set them. A mark follows a request from Atlas's plan into the Secretary's
+  list and back. A mark ends on its own when the person writes again (the request
+  has a newer `at` than your mark: it's open again), once the Secretary's feed says done itself,
+  or 14 days after the request left the queue. The Secretary can read them with the agent token
+  (`GET /api/requests/marks`) to close them in its own list.
 - **One request each:** the hub drops duplicates by id, then what the Secretary marks as a
   duplicate (`dupOf`), then rows with the same link. Asks Atlas's plan still carries fold in: one
   with the same link, or from the same person in much the same words, isn't listed twice, and the
@@ -1507,7 +1517,7 @@ only `POST /api/planner/priorities`; every other write here needs a signed-in br
 
 | Endpoint | What it does |
 | --- | --- |
-| `GET /api/state`, `GET /api/stream` (SSE `state` and `tick` events) | The whole page model: `{ hub, settings, orchestrator, curator, model: { agents, tasks, review, scopes, schedule, usage, counts, reconcile }, planner, home, requests, atlas, alwaysOn }`. `alwaysOn` holds the always-on agents ([Always-on agents](#always-on-agents)), and an always-on agent in `model.agents` has `alwaysOn: true`. `counts.needs` and `counts.review` are the Needs you and To review totals every page shows, and `counts.asks` how many of To review ask you something; `review.items` lists them, requests first, then the results that ask you (`ask: { text, by }`), each result with its `line` and the `prs` its session opened (`{ url, repo, number, state }`); type `automation` is a blocked automation, with `next`. `review.routine` folds clean scheduled runs: one entry per agent with its `runs` and `last` run. A working task, its agent and a Project's card carry `todo` (`{ done, total, current }`) when the task keeps a todo list: the only progress the page shows ("3 of 5 steps"). `scopes.today`, `week`, `flagged` and `all` each list `agents` (keys), `tasks` (card ids), their share of the totals (`needs`, `review`) and the requests they leave out (`moreNeeds`). `reconcile` counts the sessions waiting on you and any not shown (`notShown`, always 0). `schedule` entries carry their `latestRun`, whether they're `failing` or `blocked` (`trust` or `permission`), and the `next` step. `planner` is the Today page (priorities, each with `looksDone` or `dropHint` when its links show it, Atlas's plan, carry-overs, diary, week, `monday` on a Monday while last week's review isn't kept, nudges, settings); `home` is the one-page home (`totals`, `needs`, `toReview`, `olderResults`, `working`, `workingEarlier`, `done`, `overdue`, `note` with its `top`, `meetings`, `asks` (the top 3 of the requests queue) and `asksMore`, and `list`; hub/home.mjs); `requests` is Today's Needs you from people (0.17, hub/requests.mjs): `feed` (`path`, `auto`, `state`, `looking`, `lost`, `since`, `readAt`, `items`, `version`, `updatedAt`), `coverage`, and `open`, `waiting`, `fyi` and `done` with their `counts`; `model.usage.agents` has Atlas's own row (`key: "atlas"`); `atlas` is Atlas's session, whether it runs and can take the schedule, its recent jobs, its `jobs` over the last 5 workdays, today's `curation` and its wake-ups (`wake`: each run `woke`, `pending` or `missed`, with the reason). The stream sends `state` on every change and a `tick` every 15 seconds: `{ now, computedAt, appDb: { ok, at, error, triedAt }, liveSidecars }`. |
+| `GET /api/state`, `GET /api/stream` (SSE `state` and `tick` events) | The whole page model: `{ hub, settings, orchestrator, curator, model: { agents, tasks, review, scopes, schedule, usage, counts, reconcile }, planner, home, requests, atlas, alwaysOn }`. `alwaysOn` holds the always-on agents ([Always-on agents](#always-on-agents)), and an always-on agent in `model.agents` has `alwaysOn: true`. `counts.needs` and `counts.review` are the Needs you and To review totals every page shows, and `counts.asks` how many of To review ask you something; `review.items` lists them, requests first, then the results that ask you (`ask: { text, by }`), each result with its `line` and the `prs` its session opened (`{ url, repo, number, state }`); type `automation` is a blocked automation, with `next`. `review.routine` folds clean scheduled runs: one entry per agent with its `runs` and `last` run. A working task, its agent and a Project's card carry `todo` (`{ done, total, current }`) when the task keeps a todo list: the only progress the page shows ("3 of 5 steps"). `scopes.today`, `week`, `flagged` and `all` each list `agents` (keys), `tasks` (card ids), their share of the totals (`needs`, `review`) and the requests they leave out (`moreNeeds`). `reconcile` counts the sessions waiting on you and any not shown (`notShown`, always 0). `schedule` entries carry their `latestRun`, whether they're `failing` or `blocked` (`trust` or `permission`), and the `next` step. `planner` is the Today page (priorities, each with `looksDone` or `dropHint` when its links show it, Atlas's plan, carry-overs, diary, week, `monday` on a Monday while last week's review isn't kept, nudges, settings); `home` is the one-page home (`totals`, `needs`, `toReview`, `olderResults`, `working`, `workingEarlier`, `done`, `overdue`, `note` with its `top`, `meetings`, `asks` (the top 3 of the requests queue) and `asksMore`, and `list`; hub/home.mjs); `requests` is Today's Needs you from people (0.17, hub/requests.mjs): `feed` (`path`, `auto`, `state`, `looking`, `lost`, `since`, `readAt`, `items`, `version`, `updatedAt`), `coverage`, and `open`, `waiting`, `fyi` and `done` with their `counts` (a request you marked done is in `done` with `marked`: `{ at, status }`, when you marked it and what it was before; `alias` lists the ids of Atlas's plan asks that fold into a row; `rev` moves with each mark you set or take back); `model.usage.agents` has Atlas's own row (`key: "atlas"`); `atlas` is Atlas's session, whether it runs and can take the schedule, its recent jobs, its `jobs` over the last 5 workdays, today's `curation` and its wake-ups (`wake`: each run `woke`, `pending` or `missed`, with the reason). The stream sends `state` on every change and a `tick` every 15 seconds: `{ now, computedAt, appDb: { ok, at, error, triedAt }, liveSidecars }`. |
 | `GET /api/sessions` | Every session in view, newest activity first: `{ sessions: [{ id, title, state, live, lastEventAt, run }], liveSidecars }`. `run` marks workflow runs and wake-ups, which Settings' pickers leave out. |
 | `POST /api/sessions/{id}/messages` `{ text, mode: "immediate" \| "enqueue" }` | **Steer now** or **Queue** |
 | `POST /api/sessions/{id}/abort` | **Stop** the current turn (live sessions only) |
@@ -1566,6 +1576,8 @@ The `response` shape depends on `kind`:
 | `POST /api/plan/revisions/{rev}/apply` \| `dismiss` \| `undo` | A pending revision, or undo the latest applied one |
 | `POST /api/plan/deferrals/{priority_id}/keep` | **Keep** on one of Atlas's deferrals |
 | `POST /api/atlas/check` `{ kind: "hub" \| "workiq" }` | **Check Atlas** or **Check WorkIQ** (see Atlas's schedule) |
+| `POST /api/requests/mark` `{ id, done }` | **Mark done** (`done: true`) on a request in Today's Needs you from people, by its `id` in `requests`; **Reopen** and **Undo** (`done: false`). Only a signed-in browser. `404` for a request the queue doesn't have, `409` for one the feed already says is done. Returns `{ ok, id, done, marked_at }` (`reopened` for `done: false`). Never writes to the Secretary's file. |
+| `GET /api/requests/marks` | Also with the agent token, for the Secretary: `{ marks: [{ id, marked_at }] }`, the feed's requests you marked done that are still marked (a mark ends when the person writes again, or once the feed says done). |
 
 ## Stop, disable, uninstall
 
@@ -1639,7 +1651,7 @@ The `response` shape depends on `kind`:
 ## Develop
 
 ```powershell
-npm test        # reducer, model, prompts and scopes, Project cards, Needs you and To review (one count, read rules, answered live), auth (sign-in links, the agent token's scope, rotation, Origin/Host checks), outbox, liveness, flags, answers, review, the hub log, curator API, planner (the day's stages, the hub's fallback plan, the Backlog, D7, closing at night, meetings left out, schema backups, Looks done, the week's shipped PRs, Monday's note, the wrap-up), Atlas, asks and routine runs, PR state, todo steps, always-on agents (marks, when one counts as stopped, its schedule, the loop check, bubbles, wakes and their outcomes), Atlas as session manager (restarts, its line, cleanup), the jury (votes, what you chose from the sidecar or the log, scoring, the report card, the guard, earned autonomy and its heads-up), the release gate and rewrite (the team's main, others' work as one commit), the self-update, the app (the launcher, its lock and window, setup's tasks, launch.json, the window's sign-in)
+npm test        # reducer, model, prompts and scopes, Project cards, Needs you and To review (one count, read rules, answered live), auth (sign-in links, the agent token's scope, rotation, Origin/Host checks), outbox, liveness, flags, answers, review, the hub log, curator API, planner (the day's stages, the hub's fallback plan, the Backlog, D7, closing at night, meetings left out, schema backups, Looks done, the week's shipped PRs, Monday's note, the wrap-up), Atlas, asks and routine runs, PR state, todo steps, always-on agents (marks, when one counts as stopped, its schedule, the loop check, bubbles, wakes and their outcomes), Atlas as session manager (restarts, its line, cleanup), the jury (votes, what you chose from the sidecar or the log, scoring, the report card, the guard, earned autonomy and its heads-up), people's requests (the feed, the queue, your Done marks and when they end), the release gate and rewrite (the team's main, others' work as one commit), the self-update, the app (the launcher, its lock and window, setup's tasks, launch.json, the window's sign-in)
 npm run check:ui  # the look and the keyboard, in a headless Edge (skipped without Edge; not part of npm test)
 ```
 
@@ -1653,7 +1665,9 @@ filter while the one waiting on you shows its question on its pinned card and st
 you; that Atlas is pinned first, with its line; that the jury's line shows on a waiting question,
 with **Do it** when it's unanimous; that Today's Needs you from people shows five open requests by
 priority, folds waiting, FYI and done with their counts, adds a muted coverage line and nothing to
-the bell or the title, and that the morning note shows its top three; that Usage gives Atlas a row;
+the bell or the title, that each open row's named **Mark done** check folds it into Done at once
+from the keyboard, with focus on the next row's check, and that **Reopen** and **Undo** bring it
+back, and that the morning note shows its top three; that Usage gives Atlas a row;
 and that **Skip to content**, Ask Atlas, a dialog and the
 bell keep and return focus. Screenshots go to `tools/check-ui-shots/` (git-ignored). Set `EDGE_PATH`
 if Edge isn't in its usual place.
@@ -1665,13 +1679,13 @@ if Edge isn't in its usual place.
 | `hub/sse.mjs` | The open streams to the dashboard: a page that stops reading gets the latest state when it reads again, not every state it missed |
 | `hub/auth.mjs` | Who may call what: route scopes, sign-in links and the agent token |
 | `hub/planner.mjs` | Priorities, leftovers and the Backlog, the day's stages, the hub's fallback plan, Atlas's plan revisions and directions, the diary, the weekly review, nudges and the schedule's timing |
-| `hub/requests.mjs` | People's requests (0.17): reads the Secretary's feed when it changes, drops duplicates, folds in Atlas's plan asks, and builds Today's queue and its coverage line; never logs the feed's text |
+| `hub/requests.mjs` | People's requests (0.17): reads the Secretary's feed when it changes, drops duplicates, folds in Atlas's plan asks, applies your Done marks (0.18), and builds Today's queue and its coverage line; never logs the feed's text |
 | `hub/notify.mjs` | Windows notifications through PowerShell |
 | `hub/model.mjs` | Pure agent, task, review, schedule and usage builder |
 | `hub/jury.mjs` | Atlas's jury, pure: what it judges, the votes, what you chose, the report card, the guard and when it may act |
 | `hub/manager.mjs` | Atlas as session manager, pure: which cut-off sessions get a restart, its line, the watch list and the cleanup list |
 | `hub/reducer.mjs` | Pure event-to-session-state reducer |
-| `hub/store.mjs` | SQLite state, activity, outbox, reviews, settings, overrides and signed-in browsers; the schema version and pre-update backups |
+| `hub/store.mjs` | SQLite state, activity, outbox, reviews, settings, overrides, signed-in browsers and your marks on people's requests; the schema version and pre-update backups |
 | `hub/appdb.mjs` | Read-only enrichment from the app's `data.db` |
 | `hub/tail.mjs` | Incremental `events.jsonl` reader |
 | `hub/updater.mjs` | The hub's self-update from the team's main |
@@ -1749,7 +1763,8 @@ git ignores; start from `tools/release/private.example.json`. The gate reads you
 - **The title bar is Edge's.** Edge colors a window's title bar from the page only for a site you
   installed as an app, and Agent Hub's window needs no install, so its title bar keeps Edge's color.
 - **People's requests are as fresh as the Secretary's last pass.** The hub doesn't read Teams or
-  Outlook itself: a request you answered shows as open until the Secretary's next pass marks it, and
+  Outlook itself: a request you answered shows as open until the Secretary's next pass marks it, or
+  you mark it done on Today, and
   the coverage line says when each source was last checked. A first-version feed doesn't say which
   sources it checked, or give owners, due dates or next steps; its rows show the message instead.
 - **"Needs you" names two things on Today.** The plan card's queue is people's requests; the

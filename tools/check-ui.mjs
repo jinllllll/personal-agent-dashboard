@@ -11,7 +11,8 @@
 // on its card with a way to answer, and still counts in Needs you and "N more need you". Team's toolbar is one row at
 // 1,213 px (Copilot's canvas), 1280 and 1440, with New task still named.
 // Today's Needs you from people (0.17) shows the fixture's Secretary feed: five open rows by priority, waiting, FYI and
-// done folded with counts, a muted line of what the feed checked, and nothing added to the bell or the title.
+// done folded with counts, a muted line of what the feed checked, and nothing added to the bell or the title. Each row
+// that isn't done has a named Mark done check (0.18) that folds it into Done at once, with Undo; Reopen brings it back.
 // Then the palette, a dialog and the bell must take focus, keep Tab inside and give focus back, and "Skip to content"
 // must lead to the page. Screenshots go to tools/check-ui-shots/ (git-ignored). Without Edge it says so and passes.
 import { spawn } from "node:child_process";
@@ -532,6 +533,50 @@ async function main() {
     if (fyi.folded !== 3 || !fyi.toggles.includes("FYI · 3 true")) fail("requests", `opening FYI shows ${fyi.folded} rows (${fyi.toggles.join(", ")})`);
     await shotOf(".reqs", "today-requests-fyi-1440.png");
     await evaluate("[...document.querySelectorAll('.reqs-toggle')].find((b) => b.textContent.startsWith('FYI')).click(), true");
+    await sleep(300);
+
+    // Mark done (0.18): a small check on each row that isn't done, named for the request and reachable by Tab. Enter
+    // folds the row into Done at once, with Undo, and focus goes on to the next row's check; a row you marked shows
+    // Reopen in Done, which brings it back.
+    const checks = await evaluate(() => [...document.querySelectorAll(".reqs-list:not(.reqs-folded) .req-row")].map((r) => {
+      const b = r.querySelector(".req-done");
+      return b ? `${b.tagName} ${b.tabIndex} ${b.title} | ${b.getAttribute("aria-label")}` : "none";
+    }));
+    if (checks.length !== 5 || !checks.every((c) => /^BUTTON 0 Mark done \| Mark done: the .+ from .+$/.test(c))) fail("mark done", `the open rows' checks: ${checks.join("; ")}`);
+    await evaluate("document.querySelector('.reqs-list:not(.reqs-folded) .req-done').focus(), true");
+    await press("Enter");
+    await sleep(600);
+    const marked = await reqs();
+    const after = await evaluate(() => ({
+      focus: document.activeElement?.closest(".req-row")?.querySelector(".req-text")?.textContent.trim() || document.activeElement?.className || "body",
+      onCheck: document.activeElement?.classList.contains("req-done") || false,
+      toast: [...document.querySelectorAll(".toast")].map((t) => t.textContent.trim()).join(" | "),
+    }));
+    if (!/^Today Confirm the platypus/.test(marked.rows[0] || "") || marked.rows.length !== 5 || marked.more) fail("mark done", `after Enter the open rows are ${marked.rows.slice(0, 2).join(" | ")} (${marked.rows.length}, “${marked.more}”)`);
+    if (marked.toggles.join(", ") !== "Waiting · 1 false, FYI · 3 false, Done · 3 false") fail("mark done", `folded groups after marking: ${marked.toggles.join(", ")}`);
+    if (!after.onCheck || !/^Today Confirm the platypus/.test(after.focus)) fail("mark done", `focus went to “${after.focus}”, not the next row's check`);
+    if (!/Marked done\s*Undo/.test(after.toast)) fail("mark done", `the toast says “${after.toast}”`);
+    await evaluate("[...document.querySelectorAll('.reqs-toggle')].find((b) => b.textContent.startsWith('Done')).click(), true");
+    await sleep(300);
+    const done = await evaluate(() => [...document.querySelectorAll(".reqs-folded .req-row")].map((r) => `${r.querySelector(".req-text")?.textContent.trim()} [${r.querySelector(".req-reopen")?.textContent.trim() || ""}]`));
+    if (done.length !== 3 || !/^Approve the numbat.*\[Reopen\]$/.test(done[0]) || done.slice(1).some((d) => /\[Reopen\]$/.test(d))) fail("mark done", `Done shows ${done.join("; ")}`);
+    await shotOf(".reqs", "today-requests-marked-1440.png");
+    await evaluate("document.querySelector('.reqs-folded .req-reopen').click(), true");
+    await sleep(600);
+    const reopened = await reqs();
+    if (!/^Urgent Approve the numbat/.test(reopened.rows[0] || "") || reopened.more !== "Show 1 more" || !reopened.toggles.includes("Done · 2 true")) {
+      fail("mark done", `after Reopen: ${reopened.rows[0]} (“${reopened.more}”, ${reopened.toggles.join(", ")})`);
+    }
+    // Undo, from the toast, puts it back too, with focus on its check again.
+    await evaluate("[...document.querySelectorAll('.reqs-toggle')].find((b) => b.textContent.startsWith('Done')).click(), true");
+    await evaluate("document.querySelector('.reqs-list:not(.reqs-folded) .req-done').click(), true");
+    await sleep(600);
+    await evaluate("[...document.querySelectorAll('.toast-act')].pop()?.click(), true");
+    await sleep(600);
+    const undone = await reqs();
+    const undoFocus = await evaluate("document.activeElement?.closest('.req-row')?.querySelector('.req-text')?.textContent.trim() || 'body'");
+    if (!/^Urgent Approve the numbat/.test(undone.rows[0] || "") || !undone.toggles.includes("Done · 2 false")) fail("mark done", `after Undo: ${undone.rows[0]} (${undone.toggles.join(", ")})`);
+    if (!/^Urgent Approve the numbat/.test(undoFocus)) fail("mark done", `after Undo focus is on “${undoFocus}”`);
     await go("#/settings");
     await shotOf("section.card:has(.req-path)", "settings-requests-1440.png");
     await go("#/usage");
@@ -539,7 +584,13 @@ async function main() {
     await shotOf(".usage", "usage-atlas-1440.png");
     await size(1440, 900);
     await go("#/home");
-    const note = await evaluate(() => ({ rows: document.querySelectorAll(".note-asks .req-row").length, more: document.querySelector(".note-asks-more")?.textContent.trim() || "" }));
+    // After the Undo above, the hub's push (within about a second) puts the request back in the note.
+    let note = null;
+    for (let i = 0; i < 6; i++) {
+      note = await evaluate(() => ({ rows: document.querySelectorAll(".note-asks .req-row").length, more: document.querySelector(".note-asks-more")?.textContent.trim() || "" }));
+      if (note.rows === 3 && note.more === "3 more on Today") break;
+      await sleep(500);
+    }
     if (note.rows !== 3 || note.more !== "3 more on Today") fail("requests", `the morning note shows ${note.rows} requests and “${note.more}”`);
 
     // Keyboard: skip link, palette, a dialog and the bell.

@@ -78,6 +78,45 @@ test("the queue: open requests by priority, then due date, then oldest; waiting 
   assert.deepEqual(q.counts, { open: 5, waiting: 2, fyi: 2, done: 1 });
 });
 
+test("your marks (0.18): a request you mark is done, from the feed or Atlas's plan, until the feed says done or the person writes again", () => {
+  const at = (min) => new Date(Date.parse("2026-12-18T09:00:00Z") + min * 60_000).toISOString();
+  const own = (over) => item({ link: `https://chat.example.test/m/${over.id}`, ...over });
+  const items = parseFeed({ items: [
+    own({ id: "open", at: at(0) }),
+    own({ id: "waiting", status: "waiting", at: at(5) }),
+    own({ id: "wrote-again", priority: "week", at: at(30) }),
+    own({ id: "feed-done", status: "resolved", at: at(10) }),
+    own({ id: "fyi", priority: "fyi", at: at(12) }),
+  ] }).items;
+  const planAsks = [{ source: "teams", from: "Rowan Fixture", summary: "Sign the travel form", link: null }];
+  const plain = buildQueue({ items, planAsks });
+  assert.deepEqual([plain.counts, plain.ended], [{ open: 3, waiting: 1, fyi: 1, done: 1 }, []]);
+  const atlasId = plain.open.find((i) => i.by === "atlas").id;
+  const mark = (min) => ({ markedAt: Date.parse(at(min)) });
+  const marks = new Map([["open", mark(20)], ["waiting", mark(21)], [atlasId, mark(22)], ["wrote-again", mark(20)], ["feed-done", mark(20)], ["gone", mark(20)]]);
+  const q = buildQueue({ items, planAsks, marks });
+  assert.deepEqual(q.open.map((i) => i.id), ["wrote-again"], "a newer message than your mark brings it back");
+  assert.deepEqual(q.done.map((i) => i.id), [atlasId, "waiting", "open", "feed-done"], "what you just marked leads Done");
+  assert.deepEqual(q.done.slice(0, 3).map((i) => i.marked), [{ at: at(22), status: "open" }, { at: at(21), status: "waiting" }, { at: at(20), status: "open" }]);
+  assert.equal(q.done[3].marked, undefined);
+  assert.deepEqual(q.counts, { open: 1, waiting: 0, fyi: 1, done: 4 });
+  assert.deepEqual(q.ended.sort(), ["feed-done", "wrote-again"], "the marks to drop: the feed says done, or the person wrote again");
+  assert.equal(items[0].status, "open", "the feed's own items aren't changed");
+});
+
+test("a mark holds across the fold of an ask of Atlas's plan into the feed's row for the same request, either way round", () => {
+  const ask = { source: "teams", from: "Rowan Fixture", summary: "Sign the travel form", link: "https://chat.example.test/m/9" };
+  const askId = buildQueue({ planAsks: [ask] }).open[0].id;
+  const row = parseFeed({ items: [item({ id: "m9", from: "Rowan Fixture", link: ask.link, at: "2026-12-18T09:00:00Z" })] }).items;
+  const marks = (...pairs) => new Map(pairs.map(([id, iso]) => [id, { markedAt: Date.parse(iso) }]));
+  let q = buildQueue({ items: row, planAsks: [ask], marks: marks([askId, "2026-12-18T09:30:00Z"]) });
+  assert.deepEqual([q.done.map((i) => [i.id, i.alias, !!i.marked]), q.ended], [[["m9", [askId], true]], []], "the ask you marked, now in the feed");
+  q = buildQueue({ items: row, planAsks: [ask], marks: marks([askId, "2026-12-18T08:30:00Z"], ["m9", "2026-12-18T08:30:00Z"]) });
+  assert.deepEqual([q.open.map((i) => i.id), q.ended.sort()], [["m9"], [askId, "m9"].sort()], "written again since: open, and both marks end");
+  q = buildQueue({ planAsks: [ask], marks: marks([askId, "2026-12-18T09:30:00Z"], ["m9", "2026-12-18T09:30:00Z"]) });
+  assert.deepEqual(q.done.map((i) => [i.id, !!i.marked]), [[askId, true]], "the feed's row you marked, gone from the feed: the ask stays done");
+});
+
 test("coverage: each source's last check, stale after 3 hours, failed or not checked; a version 1 feed says only when it was written", () => {
   const now = Date.parse("2026-12-18T20:00:00Z");
   const at = (h) => new Date(now - h * 3600_000).toISOString();

@@ -868,6 +868,19 @@ kbd { font: 12px var(--font); padding: 2px 6px; border-radius: 6px; background: 
 .req-text .pill { vertical-align: 1px; }
 .req-meta { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
 .req-open { flex: none; }
+/* Mark done (0.18): a quiet round check, green only when you reach for it. */
+.req-done {
+  width: 30px; height: 30px; border-radius: 50%; display: inline-grid; place-items: center; flex: none; padding: 0;
+  border: 1px solid var(--line-2); background: var(--card); color: var(--muted); cursor: pointer;
+  transition: background 0.15s, border-color 0.15s, color 0.15s;
+}
+.req-done .ic { width: 15px; height: 15px; stroke-width: 2.2; }
+.req-done:hover, .req-done:focus-visible { color: var(--green-text); background: var(--green-bg); border-color: color-mix(in srgb, var(--green) 45%, transparent); }
+.req-done:disabled { opacity: 0.42; cursor: not-allowed; }
+.req-reopen { flex: none; }
+.req-row.compact .req-done { width: 26px; height: 26px; }
+.req-row.compact .req-done .ic { width: 13px; height: 13px; }
+.req-row.compact .req-open, .req-row.compact .req-reopen { height: 26px; padding: 0 10px; }
 .req-row.compact { padding: 5px 0; }
 .req-row.compact .req-src { width: 20px; height: 20px; }
 .req-row.compact .req-src .ic { width: 12px; height: 12px; }

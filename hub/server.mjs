@@ -18,7 +18,7 @@ import {
   loopPasses, loopHealth, scheduleLabel, wakeCovers,
 } from "./alwayson.mjs";
 import { homeView } from "./home.mjs";
-import { RequestsFeed, buildQueue, coverageOf, feedPathProblem } from "./requests.mjs";
+import { MARK_KEEP_MS, RequestsFeed, buildQueue, coverageOf, feedPathProblem } from "./requests.mjs";
 import {
   JURY_SIZE, KINDS, HEADS_UP_MS, MAX_ACTS_PER_DAY, CAPTURE_MS, REPLY_GRACE_MS, DEFAULT_MODELS,
   juryItemOf, optionText, checkVote, itemKind, unanimous, juryLine, guard as juryGuard, heldBy, formWords, cutShort, guardText, saidHold, judgedPrint, outcomeOf, decisionFromResult, report as juryReport, actFor,
@@ -471,6 +471,9 @@ export async function startHub(options = {}) {
     onChange: touchModel,
     log,
   });
+  // How many times you marked a request done or back since the hub started (0.18): part of the state, so each one
+  // reaches the page.
+  let marksRev = 0;
   // Shows a desktop notification for a nudge: main() passes the Windows toast; tests and other hosts have none.
   const notify = options.notify ?? null;
 
@@ -2272,8 +2275,42 @@ export async function startHub(options = {}) {
   function requestsView(plannerView) {
     const status = requestsFeed.status();
     const feed = requestsFeed.feed();
-    const queue = buildQueue({ items: feed?.items || [], planAsks: plannerView?.plan?.day?.asks || [] });
-    return { feed: { ...status, updatedAt: feed?.updatedAt ?? null }, coverage: coverageOf(feed, clock()), ...queue };
+    const { ended, ...queue } = buildQueue({ items: feed?.items || [], planAsks: plannerView?.plan?.day?.asks || [], marks: store.requestMarks() });
+    settleMarks(queue, ended, status.state === "ok");
+    // `rev` moves with every mark you set or take back, so the page gets a push even when an Undo restores what it had.
+    return { feed: { ...status, updatedAt: feed?.updatedAt ?? null }, coverage: coverageOf(feed, clock()), ...queue, rev: marksRev };
+  }
+
+  /**
+   * Keeps your marks in step with the queue, without changing what it shows (so nothing is pushed): drops the ones
+   * that ended (the feed says done, or the person wrote again), copies one to the other id of a request an ask of
+   * Atlas's plan folds into or out of, and, while the feed reads, drops those on requests the queue hasn't had for
+   * MARK_KEEP_MS.
+   */
+  function settleMarks(queue, ended, feedOk) {
+    const marks = store.requestMarks();
+    if (!marks.size) return;
+    if (ended.length) store.unmarkRequests(ended);
+    const now = clock();
+    for (const it of queue.done) {
+      if (!it.marked) continue;
+      const markedAt = Date.parse(it.marked.at);
+      for (const k of [it.id, ...(it.alias || [])]) {
+        if (!marks.has(k)) store.markRequest(k, { markedAt, requestAt: it.at ?? null, source: k.startsWith("atlas:") ? "atlas" : "feed", seenAt: now });
+      }
+    }
+    if (!feedOk) return;
+    const seen = new Set([...queue.open, ...queue.waiting, ...queue.fyi, ...queue.done].flatMap((it) => [it.id, ...(it.alias || [])]));
+    store.seeRequestMarks([...seen].filter((k) => marks.has(k)), now);
+    const old = now - MARK_KEEP_MS;
+    const gone = [...marks.values()].filter((m) => !seen.has(m.id) && m.seenAt < old).map((m) => m.id);
+    if (gone.length) store.unmarkRequests(gone);
+  }
+
+  /** A request in today's queue, by id (fresh, so a mark goes on what Today shows now). */
+  function queuedRequest(id) {
+    const q = requestsView(planner.view(current().model));
+    return [...q.open, ...q.waiting, ...q.fyi, ...q.done].find((it) => it.id === id) || null;
   }
 
   /** The queue for Atlas: what's open and what waits on someone else, whole; FYI and done as counts. */
@@ -4088,6 +4125,38 @@ export async function startHub(options = {}) {
       }
       refreshApp();
       return sendJson(res, 200, settingsView());
+    }
+
+    // Your marks on people's requests (0.18): Done on Today, kept in hub.db and never written to the Secretary's file.
+    // Marking is yours alone; the marks are open to both, so the Secretary can close them in its own list.
+    if (req.method === "POST" && p === "/api/requests/mark") {
+      const body = await readJson(req, 4000);
+      const id = typeof body.id === "string" && body.id && body.id.length <= 2100 ? body.id : fail("id is required");
+      if (typeof body.done !== "boolean") fail("done must be true or false");
+      const it = queuedRequest(id);
+      if (!body.done) {
+        // The request's other id too (an ask of Atlas's plan it folds into), so it doesn't stay done by that one.
+        const reopened = store.unmarkRequests([id, ...(it?.alias || [])]) > 0;
+        if (reopened) {
+          marksRev += 1;
+          touchModel();
+        }
+        return sendJson(res, 200, { ok: true, id, done: false, reopened });
+      }
+      if (!it) throw new HttpError(404, "This request isn't in your queue any more.");
+      if (it.status === "done" && !it.marked) throw new HttpError(409, "This request is already done.");
+      // Never before the request's own time, so a clock that runs behind the feed's can't end the mark at once.
+      const now = clock();
+      const mark = { markedAt: Math.max(now, Date.parse(it.at || "") || 0), requestAt: it.at || null, seenAt: now };
+      const m = store.markRequest(id, { ...mark, source: it.by });
+      for (const k of it.alias || []) store.markRequest(k, { ...mark, source: "atlas" });
+      marksRev += 1;
+      touchModel();
+      return sendJson(res, 200, { ok: true, id, done: true, marked_at: new Date(m.markedAt).toISOString() });
+    }
+    if (req.method === "GET" && p === "/api/requests/marks") {
+      const q = requestsView(planner.view(current().model));
+      return sendJson(res, 200, { marks: q.done.filter((it) => it.marked && it.by === "feed").map((it) => ({ id: it.id, marked_at: it.marked.at })) });
     }
 
     // Curator

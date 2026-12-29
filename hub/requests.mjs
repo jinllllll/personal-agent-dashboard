@@ -19,6 +19,8 @@ const PRIORITY_RANK = { urgent: 0, today: 1, week: 2, fyi: 3 };
 const STATUS = { open: "open", waiting: "waiting", delegated: "delegated", done: "done", answered: "done", resolved: "done" };
 // A source checked longer ago than this reads as stale (muted, never an alert).
 export const STALE_MS = 3 * 3600_000;
+// A mark on a request the queue no longer has (its plan changed, or the feed dropped it) is kept this long.
+export const MARK_KEEP_MS = 14 * 24 * 3600_000;
 // A feed bigger than this isn't read, and only this many of its items are.
 export const FEED_MAX_BYTES = 5 * 1024 * 1024;
 export const ITEMS_MAX = 1000;
@@ -197,9 +199,12 @@ export function similar(a, b) {
   return shared >= Math.min(2, small) && shared / small >= 0.5;
 }
 
+/** An ask from Atlas's plan (its day block) by the hub's key for it: the same ask keeps it from one plan to the next. */
+const atlasId = (a) => `atlas:${crypto.createHash("sha256").update(`${a.source}\n${a.from}\n${a.summary}\n${a.link || ""}`).digest("hex").slice(0, 16)}`;
+
 /** An ask from Atlas's plan (its day block) as a queue item, for one that matches nothing in the feed. */
 function fromAtlas(a) {
-  const id = `atlas:${crypto.createHash("sha256").update(`${a.source}\n${a.from}\n${a.summary}\n${a.link || ""}`).digest("hex").slice(0, 16)}`;
+  const id = atlasId(a);
   return {
     id, source: a.source === "email" ? "email" : "teams", from: text(a.from, 120), where: null, text: text(a.summary, 600), at: null,
     link: linkOf(a.link), priority: "today", why: null, status: "open", next: null, owner: null, due: null, dupOf: null, by: "atlas", dups: 0,
@@ -213,19 +218,38 @@ const newestFirst = (a, b) => ms(b.at) - ms(a.at);
 /**
  * The queue Today shows: open requests by priority (urgent, today, then this week; then by due date, then oldest
  * first), and, collapsed, what waits on someone else (waiting or delegated), FYI and done (newest first).
+ * `marks` are yours (0.18), by request id: a marked request is done, until the feed says done itself or the person
+ * writes again (a newer `at` than the mark); those marks come back in `ended`, to drop. A feed item an ask of Atlas's
+ * plan folds into knows that ask's id too (`alias`), so a mark on either holds for both, whichever way they fold.
  */
-export function buildQueue({ items = [], planAsks = [] } = {}) {
+export function buildQueue({ items = [], planAsks = [], marks = null } = {}) {
   const all = items.map((it) => ({ ...it }));
   for (const a of planAsks || []) {
     const match = all.find((it) => (a.link && sameLink(a.link, it.link)) || (samePerson(a.from, it.from) && similar(a.summary, `${it.text || ""} ${it.next || ""}`)));
-    if (match) match.atlas = true;
-    else all.push(fromAtlas(a));
+    if (match) {
+      match.atlas = true;
+      match.alias = [...new Set([...(match.alias || []), atlasId(a)])];
+    } else all.push(fromAtlas(a));
+  }
+  const ended = [];
+  for (const it of all) {
+    const keys = [it.id, ...(it.alias || [])].filter((k) => marks?.get?.(k));
+    if (!keys.length) continue;
+    const markedAt = Math.max(...keys.map((k) => marks.get(k).markedAt));
+    if (it.status === "done" || ms(it.at) > markedAt) {
+      ended.push(...keys);
+      continue;
+    }
+    it.marked = { at: new Date(markedAt).toISOString(), status: it.status };
+    it.status = "done";
   }
   const open = all.filter((it) => it.status === "open" && it.priority !== "fyi").sort(byPriority);
   const waiting = all.filter((it) => it.status === "waiting" || it.status === "delegated").sort(newestFirst);
   const fyi = all.filter((it) => it.status === "open" && it.priority === "fyi").sort(newestFirst);
-  const done = all.filter((it) => it.status === "done").sort(newestFirst);
-  return { open, waiting, fyi, done, counts: { open: open.length, waiting: waiting.length, fyi: fyi.length, done: done.length } };
+  // What you just marked leads Done.
+  const doneAt = (it) => Math.max(ms(it.at), it.marked ? ms(it.marked.at) : 0);
+  const done = all.filter((it) => it.status === "done").sort((a, b) => doneAt(b) - doneAt(a));
+  return { open, waiting, fyi, done, counts: { open: open.length, waiting: waiting.length, fyi: fyi.length, done: done.length }, ended };
 }
 
 /**

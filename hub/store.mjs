@@ -6,8 +6,9 @@ import { newSessionState, restoreState, applyEvent, activityLine } from "./reduc
 
 // hub.db's schema version (PRAGMA user_version). Raise it with every change to the tables here or in planner.mjs; an
 // existing hub.db from before is copied to backups/ first. 0 is every hub.db before Agent Hub 0.8; 2 adds signed-in
-// browsers and used sign-in links (0.10); 3 adds Atlas's jury: what it judged, its votes and what you chose (0.15).
-export const SCHEMA_VERSION = 3;
+// browsers and used sign-in links (0.10); 3 adds Atlas's jury: what it judged, its votes and what you chose (0.15); 4
+// adds your marks on people's requests (0.18).
+export const SCHEMA_VERSION = 4;
 // The jury's items (and their votes) are kept this long, for the report card.
 const JURY_KEEP_MS = 120 * 24 * 3600_000;
 
@@ -158,6 +159,13 @@ export class Store {
         reason TEXT,
         PRIMARY KEY (item_id, reviewer)
       );
+      CREATE TABLE IF NOT EXISTS request_marks (
+        id TEXT PRIMARY KEY,
+        marked_at INTEGER NOT NULL,
+        request_at TEXT,
+        source TEXT,
+        seen_at INTEGER
+      );
     `);
     // Columns added after v0.2; ALTER is a no-op error when they already exist.
     for (const sql of ["ALTER TABLE activity ADD COLUMN kind TEXT", "ALTER TABLE outbox ADD COLUMN ref TEXT"]) {
@@ -232,7 +240,14 @@ export class Store {
         "SELECT v.item_id, v.reviewer, v.at, v.option, v.kind, v.reason FROM jury_votes v JOIN jury_items i ON i.id = v.item_id WHERE i.created_at >= ? ORDER BY v.at, v.reviewer"),
       juryPruneVotes: this.db.prepare("DELETE FROM jury_votes WHERE item_id IN (SELECT id FROM jury_items WHERE created_at < ?)"),
       juryPrune: this.db.prepare("DELETE FROM jury_items WHERE created_at < ?"),
+      markRequest: this.db.prepare(
+        "INSERT INTO request_marks (id, marked_at, request_at, source, seen_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET marked_at = excluded.marked_at, request_at = excluded.request_at, source = excluded.source, seen_at = excluded.seen_at"),
+      unmarkRequest: this.db.prepare("DELETE FROM request_marks WHERE id = ?"),
+      seeRequestMark: this.db.prepare("UPDATE request_marks SET seen_at = ? WHERE id = ?"),
     };
+    // Your marks on people's requests (0.18), by request id: done in the dashboard, whatever the Secretary's feed says.
+    this.requestMarksMap = new Map(this.db.prepare("SELECT id, marked_at, request_at, source, seen_at FROM request_marks").all()
+      .map((r) => [r.id, { id: r.id, markedAt: r.marked_at, requestAt: r.request_at ?? null, source: r.source ?? null, seenAt: r.seen_at ?? r.marked_at }]));
     // Signed-in browsers, by the hash of their cookie (the cookie itself is never stored).
     this.browsers = new Map(this.db.prepare("SELECT hash, created_at, last_seen, agent FROM browser_sessions").all()
       .map((r) => [r.hash, { hash: r.hash, createdAt: r.created_at, lastSeen: r.last_seen, savedAt: r.last_seen, agent: r.agent ?? null }]));
@@ -488,6 +503,41 @@ export class Store {
       this.settings.set(key, value);
       this.q.setSetting.run(key, JSON.stringify(value));
     }
+  }
+
+  // ----- your marks on people's requests (0.18) -----
+
+  /** id -> { id, markedAt, requestAt, source, seenAt }: requests you marked done in the dashboard. */
+  requestMarks() {
+    return this.requestMarksMap;
+  }
+
+  markRequest(id, { markedAt = Date.now(), requestAt = null, source = null, seenAt = markedAt } = {}) {
+    const m = { id, markedAt, requestAt, source, seenAt };
+    this.q.markRequest.run(id, markedAt, requestAt, source, seenAt);
+    this.requestMarksMap.set(id, m);
+    return m;
+  }
+
+  /** Notes that these marked requests are still in the queue; written at most hourly, as it only times the prune. */
+  seeRequestMarks(ids, now = Date.now()) {
+    for (const id of ids) {
+      const m = this.requestMarksMap.get(id);
+      if (!m || now - m.seenAt < 3600_000) continue;
+      m.seenAt = now;
+      this.q.seeRequestMark.run(now, id);
+    }
+  }
+
+  /** Drops these marks; returns how many there were. */
+  unmarkRequests(ids) {
+    let n = 0;
+    for (const id of ids) {
+      if (!this.requestMarksMap.delete(id)) continue;
+      this.q.unmarkRequest.run(id);
+      n += 1;
+    }
+    return n;
   }
 
   // ----- signed-in browsers -----
