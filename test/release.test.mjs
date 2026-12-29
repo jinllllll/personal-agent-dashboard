@@ -61,7 +61,7 @@ function fixtureHomes(dir) {
     d.close();
   };
   db(path.join(copilotHome, "data.db"), "create table sessions (id text, title text)", [SESSION_ID, "Numbat release train"]);
-  db(path.join(hubHome, "hub.db"), "create table notes (body text)", ["Ask Bilby about the move"]);
+  db(path.join(hubHome, "hub.db"), "create table notes (body text)", ["Ask Bilby about the move"], ["rerun the fixture with 00000000-0000-4000-8000-000000000042 again"]);
   fs.writeFileSync(path.join(hubHome, "token"), HUB_TOKEN);
   // The Secretary's feed (0.17): the people in it are real data too.
   const feed = path.join(copilotHome, "session-state", SESSION_ID, "files", "secretary", "messages.json");
@@ -101,6 +101,8 @@ test("the public-copy gate stops a planted token, email, session id and user-pro
     assert.deepEqual(scan(path.join(dir, "clean"), {
       "readme.md": "A wombat digs. Your sessions are in C:\\Users\\me\\.copilot, or C:\\Users\\<you>\\.copilot.\n",
       "mail.md": "Commits use 1+wombat@users.noreply.github.com, examples use someone@example.com.\n",
+      // A stand-in id that your data quotes (an agent's note about a test) isn't a real session's.
+      "fixture.md": "a stand-in session, 00000000-0000-4000-8000-000000000042, and its folder 00000000-0000-4000-8000-000000000007\n",
     }), []);
   });
 });

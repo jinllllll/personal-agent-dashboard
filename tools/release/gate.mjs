@@ -23,6 +23,9 @@ export const GENERIC_FORBIDDEN = [
 const GENERIC_TITLE = /^(main|master|new session|untitled|chat|session|autopilot|interactive|plan|default|copilot|github copilot|agent-hub|agent hub)$/i;
 
 export const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
+// A stand-in id, as tests and fixtures write them (00000000-0000-4000-8000-…): a random id never starts with 12 zeros,
+// so one quoted in your data (an agent's message about a test, say) isn't taken for a real session's.
+const STAND_IN_ID = /^00000000-0000-/i;
 const HEX8_RE = /(?<![0-9A-Fa-f-])[0-9A-Fa-f]{8}(?![0-9A-Fa-f])/g;
 const WORD_RE = /\b[A-Za-z][a-zA-Z]{2,}\b/g;
 const isWordChar = (c) => c !== undefined && /[A-Za-z0-9_]/.test(c);
@@ -51,7 +54,7 @@ export function realData({ copilotHome, hubHome }) {
   const caps = new Set();
   const lowerCount = new Map();
   const text = (s) => {
-    for (const m of s.matchAll(UUID_RE)) ids.add(m[0].toLowerCase());
+    for (const m of s.matchAll(UUID_RE)) if (!STAND_IN_ID.test(m[0])) ids.add(m[0].toLowerCase());
     for (const m of s.matchAll(WORD_RE)) {
       if (isCap(m[0])) caps.add(m[0]);
       else lowerCount.set(m[0].toLowerCase(), (lowerCount.get(m[0].toLowerCase()) || 0) + 1);

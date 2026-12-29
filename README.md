@@ -1745,6 +1745,8 @@ remotes are backups of it.
 Everything that names you, your hosts or your repos lives in `tools/release/private.json`, which
 git ignores; start from `tools/release/private.example.json`. The gate reads your Copilot app data,
 `hub.db` and the Secretary's feeds of people's requests read-only, to know what not to publish.
+Every id in them counts as a real session's, except stand-in ids that start `00000000-0000-`, the
+form tests and fixtures use, which your agents' messages sometimes quote.
 
 ## Known gaps
 
