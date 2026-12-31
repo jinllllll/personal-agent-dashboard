@@ -735,7 +735,13 @@ kbd { font: 12px var(--font); padding: 2px 6px; border-radius: 6px; background: 
 .pcheck.ghost.s-blocked { color: var(--red); border-color: color-mix(in srgb, var(--red) 40%, transparent); }
 .prio-main { min-width: 0; display: flex; flex-direction: column; gap: 7px; }
 .prio-text { min-height: 24px; display: flex; align-items: center; flex-wrap: wrap; gap: 2px; font-size: 14px; font-weight: 500; line-height: 1.4; word-break: break-word; }
-.prio-t.editable { cursor: text; }
+.prio-t.editable {
+  /* The text is its own Edit button (0.18.1): it reads as plain text, with a quiet pencil on hover or focus. */
+  font: inherit; color: inherit; letter-spacing: inherit; text-align: left; background: none; border: 0; padding: 0; margin: 0;
+  border-radius: 4px; cursor: text;
+}
+.prio-pen { width: 13px; height: 13px; margin-left: 6px; vertical-align: -1px; color: var(--muted); stroke-width: 2; opacity: 0; transition: opacity 0.15s; }
+.prio:hover .prio-pen, .prio-t:focus-visible .prio-pen { opacity: 1; }
 .s-done .prio-t, .s-dropped .prio-t { color: var(--muted); text-decoration: line-through; text-decoration-color: var(--faint); }
 .s-pushed .prio-t, .s-blocked .prio-t { color: var(--text-2); }
 .prio-input { padding: 4px 10px; }

@@ -502,7 +502,8 @@ the curator's session).
   The block stays in `hub.db` and is never logged. Each job ends with a three-line summary
   in Atlas's chat: what it did, what waits on you, what's next.
 - **Your changes:** the plan shows as **Proposed by Atlas**. Change, remove or add anything; your
-  changes (wording, "mine", links, order, removals) stay when Atlas revises the plan.
+  changes (wording, "mine", links, order, removals) stay when Atlas revises the plan. Your wording
+  and "mine" also go with an item carried to a later day, by you, the hub or Atlas.
 - **Agents still need your click:** Atlas's proposed owners show as suggestion chips, so linking
   an agent or starting a new one is still your click.
 - **When Atlas is offline**, the page says so with **Open in Copilot**. Plan by hand if you like
@@ -535,7 +536,11 @@ doc to tomorrow".
   item's own links count, never a name that matches;
 - suggestion chips from the hub, the curator or Atlas, which you accept or dismiss.
 
-Its **⋯** menu links an agent or task, gives it to an agent (New task, prefilled, which links
+**Rewording a priority.** Click its text, or Tab to it and press **Enter**, to edit it in place
+(**Enter** saves, **Esc** cancels); a pencil shows on hover or focus. **Edit**, first in its **⋯**
+menu, does the same. Your wording stays when Atlas revises the plan, and on later days.
+
+Its **⋯** menu also links an agent or task, gives it to an agent (New task, prefilled, which links
 whoever takes it), marks it yours, pushes it to tomorrow or next week, flags **Can't do it** with a
 reason (blocked, needs someone else, no time; then push it or keep it flagged), drops, reorders or
 deletes it.
@@ -1337,6 +1342,8 @@ write through the endpoints below.
   them back. A mark never deletes anything.
 - **What survives a revision:**
   - The user's wording, "mine" and links stay. Their order stays once they've reordered.
+  - So do the wording and "mine" they set on an earlier day's copy of an item carried in (0.18.1):
+    `user_set` lists them, and carrying such an item in under a new `title` keeps their wording.
   - Priorities the user removed aren't added back.
   - The user's own priorities stay.
   - Your untouched proposals, and the hub's untouched picks, that a revision no longer lists are

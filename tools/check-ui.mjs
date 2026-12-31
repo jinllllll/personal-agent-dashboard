@@ -13,6 +13,8 @@
 // Today's Needs you from people (0.17) shows the fixture's Secretary feed: five open rows by priority, waiting, FYI and
 // done folded with counts, a muted line of what the feed checked, and nothing added to the bell or the title. Each row
 // that isn't done has a named Mark done check (0.18) that folds it into Done at once, with Undo; Reopen brings it back.
+// A priority's text is its Edit button (0.18.1), reached by Tab with a pencil on focus or hover, and Edit leads its ⋯
+// menu; Enter and Esc in the editor give focus back.
 // Then the palette, a dialog and the bell must take focus, keep Tab inside and give focus back, and "Skip to content"
 // must lead to the page. Screenshots go to tools/check-ui-shots/ (git-ignored). Without Edge it says so and passes.
 import { spawn } from "node:child_process";
@@ -592,6 +594,108 @@ async function main() {
       await sleep(500);
     }
     if (note.rows !== 3 || note.more !== "3 more on Today") fail("requests", `the morning note shows ${note.rows} requests and “${note.more}”`);
+
+    // Rewording a priority (0.18.1): its text is a button named “Edit …” that Tab reaches right after its check, with a
+    // pencil only on hover or focus. Enter opens the editor; Esc cancels and Enter saves, each with focus back on the
+    // text. Edit leads its ⋯ menu, and Esc after it gives focus back to ⋯.
+    await size(1440, 1200);
+    await go("#/");
+    const prio = await evaluate(() => {
+      const r = document.querySelector(".prios .prio.s-open");
+      const t = r?.querySelector(".prio-t");
+      if (!r || !t) return null;
+      r.scrollIntoView({ block: "center" });
+      return { id: r.dataset.id, tag: t.tagName, tab: t.tabIndex, label: t.getAttribute("aria-label"), title: t.title, text: t.textContent.trim(), pen: getComputedStyle(t.querySelector(".prio-pen")).opacity };
+    });
+    if (!prio) fail("priorities", "no open priority on Today");
+    else {
+      const rowSel = `.prio[data-id="${prio.id}"]`;
+      const focusOn = (sel) => evaluate(`(() => { const a = document.activeElement; return { on: !!a?.matches?.(${JSON.stringify(sel)}), what: a?.getAttribute?.("aria-label") || a?.className || "body", value: a?.value ?? null, text: document.querySelector(${JSON.stringify(`${rowSel} .prio-t`)})?.textContent.trim() || "" }; })()`);
+      if (prio.tag !== "BUTTON" || prio.tab !== 0 || prio.label !== `Edit “${prio.text}”` || prio.title !== "Edit") fail("priorities", `its text isn't an Edit button: ${JSON.stringify(prio)}`);
+      if (prio.pen !== "0") fail("priorities", `the pencil shows before hover or focus (opacity ${prio.pen})`);
+      await evaluate(`document.querySelector(${JSON.stringify(`${rowSel} .pcheck`)}).focus(), true`);
+      await press("Tab");
+      await sleep(300);
+      const onText = await focusOn(`${rowSel} .prio-t:focus-visible`);
+      const pen = await evaluate(`getComputedStyle(document.querySelector(${JSON.stringify(`${rowSel} .prio-pen`)})).opacity`);
+      if (!onText.on || pen !== "1") fail("priorities", `Tab from its check goes to “${onText.what}”, pencil at ${pen}`);
+      await press("Enter");
+      await sleep(400);
+      let s = await focusOn(".prio-input");
+      if (!s.on || s.value !== prio.text) fail("priorities", `Enter on the text doesn't open its editor (focus on “${s.what}”)`);
+      await press("Escape");
+      await sleep(400);
+      s = await focusOn(`${rowSel} .prio-t`);
+      if (!s.on || s.text !== prio.text) fail("priorities", `Esc leaves focus on “${s.what}” and the text “${s.text}”`);
+      const reworded = `${prio.text}, then its notes`;
+      await press("Enter");
+      await sleep(400);
+      await evaluate("document.activeElement.select(), true");
+      await send("Input.insertText", { text: reworded });
+      await press("Enter");
+      for (let i = 0; i < 8; i++) {
+        await sleep(400);
+        s = await focusOn(`${rowSel} .prio-t`);
+        if (s.on && s.text === reworded) break;
+      }
+      if (!s.on || s.text !== reworded) fail("priorities", `Enter doesn't save the new words with focus on them (focus on “${s.what}”, text “${s.text}”)`);
+
+      // The pencil on hover, as a mouse user sees it, then the menu.
+      const clipOf = (sels) => evaluate((list) => {
+        const rects = list.map((sel) => document.querySelector(sel)?.getBoundingClientRect()).filter(Boolean);
+        if (!rects.length) return null;
+        const x = Math.max(0, Math.min(...rects.map((r) => r.left)) - 8);
+        const y = Math.max(0, Math.min(...rects.map((r) => r.top)) - 8);
+        return { x, y, width: Math.max(...rects.map((r) => r.right)) + 8 - x, height: Math.max(...rects.map((r) => r.bottom)) + 8 - y, scale: 1 };
+      }, sels);
+      const capture = async (sels, name) => {
+        const clip = await clipOf(sels);
+        if (!clip) return fail("screenshots", `nothing matches ${sels.join(", ")}`);
+        const { data } = await send("Page.captureScreenshot", { format: "png", clip });
+        fs.writeFileSync(path.join(SHOTS, name), Buffer.from(data, "base64"));
+      };
+      await evaluate("document.activeElement?.blur(), true");
+      const spot = await evaluate(`(() => { const r = document.querySelector(${JSON.stringify(`${rowSel} .prio-t`)}).getBoundingClientRect(); return { x: r.left + 20, y: r.top + r.height / 2 }; })()`);
+      await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: spot.x, y: spot.y });
+      await sleep(400);
+      const hoverPen = await evaluate(`getComputedStyle(document.querySelector(${JSON.stringify(`${rowSel} .prio-pen`)})).opacity`);
+      if (hoverPen !== "1") fail("priorities", `the pencil doesn't show on hover (opacity ${hoverPen})`);
+      await capture([".prio-head", ".prios"], "today-priority-edit-1440.png");
+      await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: 2, y: 2 });
+
+      await evaluate(`(() => { const b = document.querySelector(${JSON.stringify(`${rowSel} .more-btn`)}); b.focus(); b.click(); return true; })()`);
+      await sleep(400);
+      const menu = await evaluate("({ items: [...document.querySelectorAll('.menu .menu-item')].map((b) => b.textContent.trim()), focus: document.activeElement?.textContent.trim() || '' })");
+      if (menu.items[0] !== "Edit" || menu.focus !== "Edit") fail("priorities", `its ⋯ menu starts with “${menu.items[0]}”, focus on “${menu.focus}”`);
+      await capture([".prio-head", rowSel, ".menu"], "today-priority-menu-1440.png");
+      await press("Enter");
+      await sleep(400);
+      s = await focusOn(".prio-input");
+      if (!s.on || s.value !== reworded) fail("priorities", `Edit in its menu doesn't open the editor (focus on “${s.what}”)`);
+      await press("Escape");
+      await sleep(400);
+      s = await focusOn(`${rowSel} .more-btn`);
+      if (!s.on) fail("priorities", `Esc after Edit from the menu leaves focus on “${s.what}”, not ⋯`);
+      // Saving from there keeps focus on ⋯ through the push that renames it.
+      await press("Enter");
+      await sleep(400);
+      await press("Enter");
+      await sleep(400);
+      await evaluate("document.activeElement.select(), true");
+      const again = `${reworded} today`;
+      await send("Input.insertText", { text: again });
+      await press("Enter");
+      for (let i = 0; i < 8; i++) {
+        await sleep(400);
+        s = await focusOn(`${rowSel} .more-btn`);
+        if (s.on && s.text === again) break;
+      }
+      if (!s.on || s.text !== again) fail("priorities", `after saving from the menu, focus is on “${s.what}” (text “${s.text}”), not ⋯`);
+      // And stays there once the hub's next pushes have come.
+      await sleep(1500);
+      s = await focusOn(`${rowSel} .more-btn`);
+      if (!s.on) fail("priorities", `a push after saving from the menu moved focus to “${s.what}”`);
+    }
 
     // Keyboard: skip link, palette, a dialog and the bell.
     await size(1440, 900);

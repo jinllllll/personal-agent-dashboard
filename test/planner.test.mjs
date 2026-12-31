@@ -321,6 +321,52 @@ test("a draft can carry an earlier day's item in; undoing it puts the item back 
   });
 });
 
+test("your wording sticks across days (0.18.1): what you reworded or made yours stays so when the hub, Atlas or you carry it on, and Atlas's revisions leave it alone; it still ages into the Backlog", () => {
+  withPlanner(({ planner, set }) => {
+    const look = (d) => planner.list(day(d)).map((r) => [r.text, r.origin, r.mine, [...r.userSet], [...r.inherited]]);
+    // Monday: Atlas's plan; the user rewords one item and makes the other theirs.
+    set(23, 8, 0);
+    planner.saveDraft(day(23), { items: [item("Write the Q1 doc", { owner: "a1" }), item("Ship billing", { owner: "a1" })] }, { base: 0 });
+    const [doc, billing] = planner.list(day(23));
+    set(23, 8, 30);
+    planner.update(doc.id, { text: "Q1 doc: just the outline" });
+    planner.update(billing.id, { mine: true });
+
+    // Tuesday: the hub carries both in with what the user set. They're still its untouched picks, so Atlas's late
+    // first draft replaces its plan, but can't reword one or take the other off the user.
+    set(24, 9, 0);
+    assert.deepEqual(planner.tick(EMPTY).fallback, { rev: 1, picks: 2 });
+    assert.deepEqual(look(24), [["Q1 doc: just the outline", "hub", false, [], ["text"]], ["Ship billing", "hub", true, [], ["mine"]]]);
+    assert.deepEqual(planner.context(EMPTY).today.priorities.map((p) => p.user_set), [["text"], ["mine"]], "Atlas is told to leave them alone");
+    const [docTue, billingTue] = planner.list(day(24));
+    set(24, 10, 30);
+    const r2 = planner.saveDraft(day(24), { items: [item("Write the Q1 doc", { id: docTue.id, owner: "a1" }), item("Ship billing", { id: billingTue.id, owner: "a1" })] }, { base: 1 });
+    assert.deepEqual([r2.state, r2.basis], ["applied", "replaces"]);
+    assert.deepEqual(look(24).map((x) => x.slice(0, 3)), [["Q1 doc: just the outline", "hub", false], ["Ship billing", "hub", true]]);
+    // A revision may still withdraw a pick it no longer lists, and its undo brings the pick back as it was.
+    set(24, 10, 45);
+    const r3 = planner.saveDraft(day(24), { changes: "Just the doc", items: [item("Write the Q1 doc", { id: docTue.id })] }, { base: 2, promptAt: at(24, 10, 40) });
+    assert.deepEqual([r3.state, look(24).map((x) => x[0]), planner.carryovers(day(24)).map((c) => [c.text, c.mine])],
+      ["applied", ["Q1 doc: just the outline"], [["Ship billing", true]]]);
+    planner.undo(day(24), 3);
+    assert.deepEqual(look(24), [["Q1 doc: just the outline", "hub", false, [], ["text"]], ["Ship billing", "hub", true, [], ["mine"]]]);
+
+    // Wednesday: Atlas carries the doc in under its own title, and the user keeps the other: both stay as the user set them.
+    set(25, 8, 0);
+    planner.saveDraft(day(25), { items: [item("Write the Q1 doc", { id: docTue.id, owner: "a1" })] }, { base: 0 });
+    planner.keep(billingTue.id, day(25));
+    assert.deepEqual(look(25), [["Q1 doc: just the outline", "atlas", false, [], ["text"]], ["Ship billing", "you", true, [], ["mine"]]]);
+
+    // Nobody touched the doc since Monday, so after the hub carries it on Thursday it folds into the Backlog, worded as
+    // the user left it; the one they kept on Wednesday still waits.
+    set(26, 9, 0);
+    planner.tick(EMPTY);
+    set(27, 8, 0);
+    assert.deepEqual(planner.backlog(day(27)).map((r) => [r.text, r.day, [...r.inherited]]), [["Q1 doc: just the outline", day(26), ["text"]]]);
+    assert.deepEqual(planner.carryovers(day(27)).map((r) => [r.text, r.mine, [...r.inherited]]), [["Ship billing", true, ["mine"]]]);
+  });
+});
+
 test("Atlas's schedule: weekday jobs in their windows, curation only after changes, nothing at night, and a passed window is skipped", () => {
   withPlanner(({ planner, set }) => {
     const due = (ctx = {}) => planner.dueTriggers(ctx).map((t) => (t.skip ? `skip ${t.key}` : t.key));

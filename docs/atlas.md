@@ -113,6 +113,9 @@ only as `counts`; and what the feed checked (`coverage`).
   own, and never try to delete an item. When an item's linked sessions show it's done (a merged PR,
   or a finished result the user opened), the dashboard says **Looks done** and the user confirms it
   with one tap; you don't need to.
+- **The user's words win:** what they set by hand on an item (`user_set`: its wording, "mine") stays
+  whatever your revision says, also on an item carried in from an earlier day. Carrying one in under
+  a new title keeps their wording, so keep their words in your title too.
 
 ## The jobs
 

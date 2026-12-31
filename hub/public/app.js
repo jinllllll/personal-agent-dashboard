@@ -538,6 +538,7 @@
     expanded: new Set(),
     feedAll: false, // activity feed: highlights only, or every tool call
     editing: null, // the priority whose text is being edited
+    editFrom: "text", // where its editor was opened: its text, or its ⋯ menu ("more")
     diaryEdit: false,
     reviewEdit: null, // the week whose review text is being edited
     // The one-page home: which of its collapsible parts are open.
@@ -3684,7 +3685,14 @@
     prioCheck(p),
     h("div", { class: "prio-main" },
       ui.editing === p.id ? prioEditor(p) : h("div", { class: "prio-text" },
-        h("span", { class: open ? "prio-t editable" : "prio-t", title: open ? "Click to edit" : null, onclick: open ? () => editPrio(p) : null }, p.text),
+        // An open priority's text is its Edit button (Tab, then Enter), with a quiet pencil on hover or focus.
+        open ? h("button", {
+          class: "prio-t editable",
+          "data-key": `prio-t:${p.id}`,
+          title: "Edit",
+          "aria-label": `Edit “${p.text}”`,
+          onclick: () => editPrio(p),
+        }, p.text, icon("edit", "prio-pen")) : h("span", { class: "prio-t" }, p.text),
         p.carried ? h("span", { class: "tag", title: `From an earlier day${p.origin === "hub" ? "; the hub picked it" : p.origin === "atlas" ? `; ${atlasName()} picked it` : ""}${p.slips > 1 ? `, carried ${p.slips} times` : ""}` }, p.slips > 1 ? `from earlier ×${p.slips}` : "from earlier") : null,
         p.mark ? markTag(p) : null),
       p.why && ui.editing !== p.id ? h("div", { class: "prio-why" }, p.why) : null,
@@ -3692,7 +3700,7 @@
       open ? evidenceChips(p) : null,
       open ? suggestionChips(p) : null),
     h("div", { class: "prio-right" }, ownerChip(p), prioPill(p),
-      h("button", { class: "more-btn", title: "More", "aria-label": `More for “${cut(p.text, 40)}”`, "aria-haspopup": "menu", onclick: (e) => openMenu(e.currentTarget, prioMenu(p, P, rows)) }, icon("more"))));
+      h("button", { class: "more-btn", "data-key": `prio-more:${p.id}`, title: "More", "aria-label": `More for “${cut(p.text, 40)}”`, "aria-haspopup": "menu", onclick: (e) => openMenu(e.currentTarget, prioMenu(p, P, rows)) }, icon("more"))));
   }
 
   // Atlas marked it done or dropped: from the user's own chat with it, or in a revision they applied. Soft: one click undoes it.
@@ -3814,8 +3822,10 @@
     return prioPost(btn, p.id, "suggestion", { key: s.key, accept: true }, s.type === "only_you" ? "Marked as yours" : `Linked to ${cut(s.name, 40)}`);
   }
 
-  function editPrio(p) {
+  /** Opens the inline editor; Enter or Esc puts focus back where it started: the text, or the ⋯ menu ("more"). */
+  function editPrio(p, from = "text") {
     ui.editing = p.id;
+    ui.editFrom = from;
     drafts.set(`prio:${p.id}`, p.text);
     rerender();
     app.querySelector(`[data-k="${CSS.escape(`prio:${p.id}`)}"]`)?.focus();
@@ -3823,24 +3833,28 @@
   function prioEditor(p) {
     const k = `prio:${p.id}`;
     const input = draftInput("input", k, { class: "input prio-input", maxlength: "200", "aria-label": "Priority" });
-    const stop = () => {
+    // `back`: closed from the keyboard, so focus returns; a click elsewhere (blur) leaves it there.
+    const stop = (back = false) => {
       ui.editing = null;
       drafts.delete(k);
       rerender();
+      if (!back) return;
+      // Keyed, so focus stays put when the push with the new words renames them.
+      app.querySelector(`[data-key="${CSS.escape(`${ui.editFrom === "more" ? "prio-more" : "prio-t"}:${p.id}`)}"]`)?.focus({ preventScroll: true });
     };
-    const save = async () => {
+    const save = async (back = false) => {
       const text = input.value.trim();
-      if (!text || text === p.text) return stop();
-      if (await act(null, () => api("PATCH", prioUrl(p.id), { text }))) stop();
+      if (!text || text === p.text) return stop(back);
+      if (await act(null, () => api("PATCH", prioUrl(p.id), { text }))) stop(back);
     };
     input.addEventListener("keydown", (e) => {
       if (e.key === "Enter" && !e.isComposing) {
         e.preventDefault();
-        save();
+        save(true);
       } else if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
-        stop();
+        stop(true);
       }
     });
     // A re-render swaps the input for a fresh one and refocuses that, so only a real blur saves.
@@ -3861,6 +3875,8 @@
     const tomorrow = inSentence(P.push.tomorrow.label);
     const sameDay = P.push.tomorrow.date === P.push.next_week.date;
     return [
+      { ic: "edit", label: "Edit", run: () => editPrio(p, "more") },
+      "-",
       { ic: "link", label: "Link an agent or task…", run: () => openLinkPicker(p) },
       { ic: "send", label: "Give it to an agent…", run: () => openNewTask(p.owner.kind === "agent" ? p.owner.agentKey : null, { text: p.text, priorityId: p.id }) },
       { ic: "user", label: p.mine ? "Not mine after all" : "I'll do it myself", run: () => act(null, () => api("PATCH", prioUrl(p.id), { mine: !p.mine })) },

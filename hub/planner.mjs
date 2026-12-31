@@ -334,8 +334,15 @@ const parse = (json, fallback) => {
     return fallback;
   }
 };
+// What a carried copy takes over from what the user set by hand on its original (0.18.1). In user_json, after what
+// was set on the row itself, prefixed CARRIED.
+const HELD = ["text", "mine"];
+const CARRIED = "carried:";
 function fromRow(r) {
-  return r && {
+  if (!r) return r;
+  const user = parse(r.user_json, []);
+  const marks = Array.isArray(user) ? user.filter((k) => typeof k === "string") : [];
+  return {
     id: r.id,
     day: r.day,
     pos: r.pos,
@@ -343,7 +350,10 @@ function fromRow(r) {
     why: r.why ?? null,
     origin: r.origin || "you",
     // What the user set by hand ("text", "mine", "links"): Atlas's revisions leave those alone.
-    userSet: new Set(parse(r.user_json, [])),
+    userSet: new Set(marks.filter((k) => !k.startsWith(CARRIED))),
+    // What they set by hand on an earlier copy in its chain ("text", "mine"), carried with it: revisions leave those
+    // alone here too, but they don't make this copy one the user touched (see untouched and refDay).
+    inherited: new Set(marks.filter((k) => k.startsWith(CARRIED)).map((k) => k.slice(CARRIED.length))),
     status: r.status,
     mine: !!r.mine,
     links: parse(r.links_json, []),
@@ -370,8 +380,16 @@ function fromRow(r) {
   };
 }
 // Untouched: the user hasn't changed it (wording, "mine", links, status), so a later revision may withdraw it. Links a
-// carried copy inherited from its original don't count: the user set those on the original, which stays.
+// carried copy inherited from its original don't count: the user set those on the original, which stays. Nor do the
+// wording and "mine" a copy inherited.
 const untouched = (p) => p.status === "open" && !p.userSet.size;
+/** user_json: what the user set on the row, then what it inherited (prefixed CARRIED); null for neither. */
+function userJson(p) {
+  const all = [...(p.userSet || []), ...[...(p.inherited || [])].map((k) => `${CARRIED}${k}`)];
+  return all.length ? JSON.stringify(all) : null;
+}
+// Whether the user set this by hand, on this row or on an earlier copy in its chain: a revision leaves it alone.
+const userHas = (p, key) => p.userSet.has(key) || !!p.inherited?.has(key);
 // Atlas's own proposal the user never touched: it doesn't count as planned and doesn't carry over (Atlas can propose
 // it again). An item Atlas or the hub carried in from an earlier day is still the user's.
 const atlasProposal = (p) => p.origin === "atlas" && !p.carriedFrom && untouched(p);
@@ -1164,7 +1182,7 @@ export class Planner {
       p.id, p.day, p.pos, p.text, p.status, p.mine ? 1 : 0, JSON.stringify(p.links), JSON.stringify(p.suggestions),
       JSON.stringify(p.dismissed), p.cant ? JSON.stringify(p.cant) : null, p.pushedTo ?? null, p.carry ?? null,
       p.carriedFrom ?? null, p.originId ?? null, p.slips || 0, p.createdAt, p.updatedAt, p.statusAt ?? null, p.matchedAt ?? null,
-      p.why ?? null, p.origin || "you", p.userSet?.size ? JSON.stringify([...p.userSet]) : null,
+      p.why ?? null, p.origin || "you", userJson(p),
       p.sinceDay ?? null, p.mark ? JSON.stringify(p.mark) : null, p.clearedWeek ?? null,
     );
   }
@@ -1200,6 +1218,7 @@ export class Planner {
       why: extra.why ?? null,
       origin: extra.origin || "you",
       userSet: new Set(),
+      inherited: new Set(extra.inherited || []),
       status: "open",
       mine: !!extra.mine,
       links: extra.links || [],
@@ -1364,14 +1383,16 @@ export class Planner {
   /**
    * Carries an earlier item into `day` as a new copy, counting a slip. The user's keep (origin "you") is a fresh
    * commitment; a copy the hub or Atlas carries in keeps its chain's last-touched day, so untouched items still reach
-   * the Backlog however often they're carried.
+   * the Backlog however often they're carried. What the user set by hand on it goes with it: their wording, which
+   * Atlas's `text` doesn't replace, and "mine".
    */
   keep(id, day, { origin = "you", text, why } = {}) {
     const p = this.need(id);
     if (!this._carriable(p, day)) throw new PlannerError(409, "That item isn't waiting to be carried over.");
-    const copy = this.add(day, text || p.text, {
+    const held = HELD.filter((k) => userHas(p, k));
+    const copy = this.add(day, held.includes("text") ? p.text : text || p.text, {
       mine: p.mine, links: p.links, dismissed: p.dismissed, carriedFrom: p.id, originId: p.originId || p.id, slips: p.slips + 1, origin, why,
-      sinceDay: origin === "you" ? null : refDay(p),
+      sinceDay: origin === "you" ? null : refDay(p), inherited: held,
     });
     if (p.status === "open") {
       // The user's keep moves the original on, and so does carrying a day's item into a later one while that day is
@@ -1726,7 +1747,7 @@ export class Planner {
       let row = item.id ? byId.get(item.id) : null;
       if (row) {
         ops.updated.push({ id: row.id, text: row.text, why: row.why, mine: row.mine, suggestions: row.suggestions });
-        if (!row.userSet.has("text")) row.text = item.title;
+        if (!userHas(row, "text")) row.text = item.title;
         row.why = item.why ?? null;
       } else if (item.id && carry.has(item.id)) {
         row = this.keep(item.id, day, { origin: "atlas", text: item.title, why: item.why ?? null });
@@ -1737,7 +1758,7 @@ export class Planner {
         row = this.add(day, item.title, { origin: "atlas", why: item.why ?? null });
         ops.created.push(row.id);
       }
-      if (!row.userSet.has("mine") && !row.links.length) row.mine = item.owner === "you";
+      if (!userHas(row, "mine") && !row.links.length) row.mine = item.owner === "you";
       row.suggestions = atlasSuggestions(row, item);
       row.matchedAt = now;
       this._write(row);
@@ -1750,7 +1771,7 @@ export class Planner {
     const toMark = new Set(marks.map((m) => m.priorityId));
     for (const r of rows) {
       if (listed.has(r.id) || deferred.has(r.id) || toMark.has(r.id) || !["atlas", "hub"].includes(r.origin) || !untouched(r)) continue;
-      ops.deleted.push({ ...r, userSet: [...r.userSet] });
+      ops.deleted.push({ ...r, userSet: [...r.userSet], inherited: [...r.inherited] });
       this.q.del.run(r.id);
       if (r.carriedFrom) this._uncarry(r.carriedFrom);
     }
@@ -1790,9 +1811,9 @@ export class Planner {
     for (const u of ops.updated || []) {
       const r = this.get(u.id);
       if (!r) continue;
-      if (!r.userSet.has("text")) r.text = u.text;
+      if (!userHas(r, "text")) r.text = u.text;
       r.why = u.why;
-      if (!r.userSet.has("mine") && !r.links.length) r.mine = u.mine;
+      if (!userHas(r, "mine") && !r.links.length) r.mine = u.mine;
       r.suggestions = u.suggestions;
       this._write(r);
     }
@@ -1804,7 +1825,7 @@ export class Planner {
     }
     for (const s of ops.deleted || []) {
       if (this.get(s.id)) continue;
-      this._write({ ...s, userSet: new Set(s.userSet || []) });
+      this._write({ ...s, userSet: new Set(s.userSet || []), inherited: new Set(s.inherited || []) });
       const o = s.carriedFrom ? this.get(s.carriedFrom) : null;
       if (o && !o.carry) {
         o.carry = "kept";
@@ -2425,8 +2446,9 @@ export class Planner {
           ...compact(p, views[i]),
           why: p.why,
           origin: p.origin,
-          // What the user set by hand; a revision must leave these alone (the hub enforces it).
-          user_set: [...p.userSet],
+          // What the user set by hand, here or on an earlier copy it was carried from; a revision must leave these alone
+          // (the hub enforces it).
+          user_set: [...new Set([...p.userSet, ...p.inherited])],
           position: i + 1,
           suggestions: p.suggestions.map(({ key, ...rest }) => rest),
           dismissed: p.dismissed,
